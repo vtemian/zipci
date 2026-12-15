@@ -17,16 +17,32 @@ check_run() {
     pass=$1
     expected=$2
     zipci plan --state "$state/cache" --profile "$profile" > "$state/$pass.json"
-    strace -ff -e trace=execve -o "$state/$pass.trace" zipci run --jobs 2 \
-        --state "$state/cache" --profile "$profile" --artifacts "$state/$pass"
+    if ! strace -ff -e trace=execve -o "$state/$pass.trace" zipci run --jobs 2 \
+        --state "$state/cache" --profile "$profile" --artifacts "$state/$pass" \
+        --report "$state/$pass.report" 2>"$state/$pass.log"; then
+        cat "$state/$pass.log" >&2
+        exit 1
+    fi
+    cat "$state/$pass.log" >&2
     cmp Cargo.toml "$state/$pass/first/manifest"
     test "$(cat "$state/$pass/second/status")" = ready
     if test -d "$state/$pass/consumer"; then
         cmp Cargo.toml "$state/$pass/consumer/result"
     fi
     actual=$(awk '/execve\(.*"--api-sock".* = 0$/ {count++} END {print count+0}' "$state/$pass.trace".*)
-    printf '%s started %s VMs (expected %s)\n' "$pass" "$actual" "$expected"
-    test "$actual" = "$expected"
+    # Trace all VM attempts, including pre-submission failures. The CLI
+    # report counts requested tasks. A full hit must produce zero attempts.
+    retries=$(awk '/^Transient VM startup failure before job submission, retrying in / {n++} END {print n+0}' "$state/$pass.log")
+    python3 - "$state/$pass.report" "$expected" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    run = json.load(f)
+if not run["passed"] or run["executed"] != int(sys.argv[2]):
+    raise SystemExit("unexpected task execution count")
+PY
+    printf '%s started %s VMs (%s tasks, %s startup retries)\n' "$pass" "$actual" "$expected" "$retries"
+    test "$actual" -eq "$((expected + retries))"
+    if test "$expected" -eq 0; then test "$actual" -eq 0; fi
 }
 
 commit_fixture initial
