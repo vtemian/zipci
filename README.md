@@ -207,7 +207,7 @@ zipci plan --rev HEAD --profile "$profile" --state "$state"
 
 | Plan status | Meaning |
 | --- | --- |
-| `hit` | A verified result exists. `source` identifies `local`, `shared` or `observed` reuse. |
+| `hit` | A verified result exists. `source` identifies `local`, `shared`, `observed` or `observed-content` reuse. |
 | `miss` | The final key is known and no reusable result was found. |
 | `pending` | ZipCI needs the output digests of the jobs in `waiting_for`. |
 | `disabled` | The job runs whenever the scheduler reaches it. |
@@ -232,7 +232,24 @@ Set `auto_inputs = true` with `cache = true` for trusted, deterministic jobs tha
 
 Use `--observer FILE` with `run` and `plan` to pin a compatible, trusted static ZipCI binary for observation. Use an administrator-owned regular file protected from writes by the worker. Keep the same observer through host upgrades to preserve eligible cached results. Its SHA-256 is part of the cache key. Replacing it invalidates observed jobs, including exact hits for those jobs. Verify compatibility with a fresh run and a same-size input change after upgrading. The [benchmark driver](scripts/benchmark.py) accepts the same option.
 
-On a full-key miss, a previous observation can permit reuse if all selected paths, sizes and executable bits still match and every file observed as opened or accessed has the same Git ID. A same-size edit to an unread file can then skip the job. The observation index stays local. A changed observer binary invalidates its keys.
+By default, on a full-key miss, a previous observation can permit reuse if all selected paths, sizes and executable bits still match and every file observed as opened or accessed has the same Git ID. A same-size edit to an unread file can then skip the job. The observation index stays local. A changed observer binary invalidates its keys.
+
+A job can also declare files whose sizes it never uses without opening them. For example, a test suite might select all JSON fixtures but open only the ones named by the test.
+
+```toml
+[jobs.catalog]
+command = "node --test tests/catalog.test.mjs"
+inputs = ["tests", "fixtures", "src"]
+cache = true
+auto_inputs = true
+content_only = ["fixtures/catalog.json"]
+```
+
+With this contract, changing the length of an unopened `fixtures/catalog.json` can produce an `observed-content` hit. Opening that file makes its complete Git blob ID mandatory. Paths, executable bits, other file sizes and all observed reads still have to match. The full key and files sent to the VM stay the same. The `observed_hits` total includes both kinds of observation.
+
+Use the same field on YAML tasks. Each distinct selector must match at least one selected file in each expanded job. A directory covers its descendants, including future files. `.` covers the entire selection. Prefer exact paths. Inotify cannot see a metadata-only lookup such as `stat`. Keep the default size check if a test, dependency or tool can use file sizes without opening the files, including through directory summaries or size-based filtering.
+
+To adopt this on a warm cache, run once on the original revision with the same pinned observer. A verified local exact hit can seed the new local index from its matching strict read record. A read-only `plan` cannot seed it. Without a matching record, expect a miss on the first resize. Verify the behavior with a changed unread file and a changed read file against a fresh state. Removing the option restores strict lookup immediately.
 
 Missing watches, overflow, tracked file writes or a lingering process group prevent new observation records. Exact caching still applies. Avoid observation for jobs that detach processes, inherit input descriptors or depend on untracked state. Validate the optimization against uncached runs before relying on it.
 

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
@@ -96,16 +96,48 @@ pub fn index(base: &str, inputs: &[&Blob]) -> String {
     }
     format!("{:x}", h.finalize())
 }
+/// A reviewed content-only input can vary in size when unopened. Hash the
+/// effective per-file policy, so redundant selectors and order don't matter.
+/// A job using this mode must not depend on stat sizes of those files.
+pub fn content_index(base: &str, inputs: &[&Blob], paths: &[String]) -> String {
+    if paths.is_empty() {
+        return index(base, inputs);
+    }
+    let selectors: BTreeSet<_> = paths.iter().map(String::as_str).collect();
+    let all = selectors.contains(".");
+    let mut h = Sha256::new_with_prefix(b"zipci:observed:content-only:v1");
+    mix(&mut h, base.as_bytes());
+    for blob in inputs {
+        let name = blob.entry.path.as_str();
+        let matched = all
+            || selectors.contains(name)
+            || name
+                .match_indices('/')
+                .any(|(i, _)| selectors.contains(&name[..i]));
+        mix(&mut h, name.as_bytes());
+        h.update([u8::from(blob.entry.executable), u8::from(matched)]);
+        if !matched {
+            h.update(blob.entry.size.to_le_bytes());
+        }
+    }
+    format!("{:x}", h.finalize())
+}
+
 fn path(state: &Path, index: &str) -> PathBuf {
     state.join("observed-v1").join(index)
 }
 
-pub fn lookup(state: &Path, index: &str, inputs: &[&Blob]) -> Option<(String, usize)> {
-    let path = path(state, index);
-    if path.symlink_metadata().ok()?.len() > 16 * 1024 * 1024 {
+fn matching_trace(state: &Path, index: &str, inputs: &[&Blob]) -> Option<Trace> {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let file = regular(&path(state, index)).ok()?;
+    if file.metadata().ok()?.len() > LIMIT {
         return None;
     }
-    let record: Trace = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+    let mut bytes = Vec::new();
+    if file.take(LIMIT + 1).read_to_end(&mut bytes).ok()? as u64 > LIMIT {
+        return None;
+    }
+    let record: Trace = serde_json::from_slice(&bytes).ok()?;
     if record.key.len() != 64 || !record.key.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
     }
@@ -115,7 +147,84 @@ pub fn lookup(state: &Path, index: &str, inputs: &[&Blob]) -> Option<(String, us
             return None;
         }
     }
+    Some(record)
+}
+
+pub fn lookup(state: &Path, index: &str, inputs: &[&Blob]) -> Option<(String, usize)> {
+    let record = matching_trace(state, index, inputs)?;
     Some((record.key, record.reads.len()))
+}
+
+/// Seed a newly enabled policy only from the trace for this verified exact
+/// result. A strict topology alone can identify results for other revisions.
+pub fn promote(
+    state: &Path,
+    strict: &str,
+    relaxed: &str,
+    verified_key: &str,
+    inputs: &[&Blob],
+) -> Result<bool> {
+    if strict == relaxed {
+        return Ok(false);
+    }
+    let Some(record) = matching_trace(state, strict, inputs) else {
+        return Ok(false);
+    };
+    if record.key != verified_key
+        || matching_trace(state, relaxed, inputs)
+            .is_some_and(|current| current.key == record.key && current.reads == record.reads)
+    {
+        return Ok(false);
+    }
+    write_trace(state, relaxed, &record)?;
+    Ok(true)
+}
+
+/// Keep one small hint per recipe to avoid hashing the whole selection twice
+/// on every verified exact hit. A hint can only skip a redundant promotion.
+/// Cache lookups never consult it and always calculate their own indices.
+pub fn seed_content(
+    state: &Path,
+    base: &str,
+    selectors: &[String],
+    key: &str,
+    inputs: &[&Blob],
+) -> Result<()> {
+    let dir = state.join("observed-ready-v1");
+    let hint = dir.join(base);
+    let mut sha = Sha256::new_with_prefix(b"zipci:content-ready:v1");
+    mix(&mut sha, key.as_bytes());
+    for selector in selectors {
+        mix(&mut sha, selector.as_bytes());
+    }
+    let tag = sha.finalize();
+    if let Ok(mut file) = regular(&hint) {
+        let mut bytes = [0; 96];
+        if file.read_exact(&mut bytes).is_ok()
+            && bytes[..32] == tag[..]
+            && bytes[32..].iter().all(u8::is_ascii_hexdigit)
+        {
+            let id = std::str::from_utf8(&bytes[32..])?;
+            if lookup(state, id, inputs).is_some_and(|(k, _)| k == key) {
+                return Ok(());
+            }
+        }
+    }
+    let reviewed = content_index(base, inputs, selectors);
+    let ready = lookup(state, &reviewed, inputs).is_some_and(|(k, _)| k == key);
+    if ready || promote(state, &index(base, inputs), &reviewed, key, inputs)? {
+        // Failure to store a hint only costs another scan on the next run.
+        let _ = (|| -> Result<()> {
+            use std::io::Write;
+            fs::create_dir_all(&dir)?;
+            let mut out = tempfile::NamedTempFile::new_in(&dir)?;
+            out.write_all(&tag)?;
+            out.write_all(reviewed.as_bytes())?;
+            out.persist(&hint)?;
+            Ok(())
+        })();
+    }
+    Ok(())
 }
 
 pub fn take(output: &Path) -> Result<Option<Vec<String>>> {
@@ -151,17 +260,22 @@ pub fn save(
             .context("unexpected observation path")?;
         reads.insert(name, inputs[i].oid.clone());
     }
-    let file = path(state, index);
-    let parent = file.parent().unwrap();
-    fs::create_dir_all(parent)?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(
-        &mut temp,
+    write_trace(
+        state,
+        index,
         &Trace {
             key: key.to_owned(),
             reads,
         },
-    )?;
+    )
+}
+
+fn write_trace(state: &Path, index: &str, record: &Trace) -> Result<()> {
+    let file = path(state, index);
+    let parent = file.parent().unwrap();
+    fs::create_dir_all(parent)?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut temp, record)?;
     temp.persist(&file)?;
     Ok(())
 }
@@ -197,6 +311,137 @@ mod tests {
         assert_ne!(id, index("other", &[&a, &b]));
         fs::write(path(d.path(), &id), b"{")?;
         assert!(lookup(d.path(), &id, &[&a, &b]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn content_only_matches_components_and_keeps_topology() {
+        let mut a = file("data/a.json", "first");
+        let mut b = file("database/b.json", "second");
+        let id = |a: &Blob, b: &Blob| content_index("task", &[a, b], &["data".into()]);
+        let strict = index("task", &[&a, &b]);
+        let relaxed = id(&a, &b);
+        let all = content_index("task", &[&a, &b], &[".".into()]);
+        assert_eq!(
+            strict,
+            "e814a525bbd0223588281bfc5092aa5bda41ca19cb9fdfab6bcfc14352482244"
+        );
+        assert_eq!(strict, content_index("task", &[&a, &b], &[]));
+        assert_ne!(strict, relaxed);
+        assert_ne!(relaxed, all);
+        assert_ne!(relaxed, content_index("other", &[&a, &b], &["data".into()]));
+        assert_eq!(
+            relaxed,
+            content_index("task", &[&a, &b], &["data/a.json".into()])
+        );
+        assert_eq!(
+            relaxed,
+            content_index("task", &[&a, &b], &["data/a.json".into(), "data".into()])
+        );
+        a.entry.size += 50;
+        assert_eq!(relaxed, id(&a, &b));
+        assert_ne!(strict, index("task", &[&a, &b]));
+        a.entry.executable = true;
+        assert_ne!(relaxed, id(&a, &b));
+        a.entry.executable = false;
+        assert_ne!(relaxed, id(&file("data/b.json", "first"), &b));
+        assert_ne!(relaxed, content_index("task", &[&a], &["data".into()]));
+        b.entry.size += 1;
+        assert_ne!(relaxed, id(&a, &b));
+        assert_eq!(all, content_index("task", &[&a, &b], &[".".into()]));
+    }
+
+    #[test]
+    fn promotion_requires_a_matching_verified_result_and_is_idempotent() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let a = file("data/a.json", "first");
+        let inputs = [&a];
+        let strict = index("task", &inputs);
+        let relaxed = content_index("task", &inputs, &[".".into()]);
+        let key = "a".repeat(64);
+        let promote_once = || promote(root, &strict, &relaxed, &key, &inputs);
+        assert!(!promote_once()?);
+        assert!(!path(root, &relaxed).exists());
+        save(root, &strict, &key, &inputs, vec!["data/a.json".into()])?;
+        assert!(!promote(root, &strict, &strict, &key, &inputs)?);
+        assert!(!promote(root, &strict, &relaxed, &"b".repeat(64), &inputs)?);
+        assert!(!path(root, &relaxed).exists());
+        assert!(promote_once()?);
+        let dest = path(root, &relaxed);
+        let inode = dest.metadata()?.ino();
+        assert_eq!(fs::read(&dest)?, fs::read(path(root, &strict))?);
+        assert!(!promote_once()?);
+        fs::write(path(root, &strict), b"{")?;
+        assert!(!promote_once()?);
+        assert_eq!(inode, dest.metadata()?.ino());
+        assert_eq!(lookup(root, &relaxed, &inputs), Some((key, 1)));
+        Ok(())
+    }
+
+    #[test]
+    fn exact_hint_never_replaces_validation_or_crosses_policies() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let base = "d".repeat(64);
+        let a = file("data/a.json", "first");
+        let b = file("data/b.json", "second");
+        let inputs = [&a, &b];
+        let key = "a".repeat(64);
+        let strict = index(&base, &inputs);
+        let one = ["data/a.json".into()];
+        let both = ["data".into()];
+        let first = content_index(&base, &inputs, &one);
+        let second = content_index(&base, &inputs, &both);
+        let hint = root.join("observed-ready-v1").join(&base);
+        let seed = |selectors: &[String]| seed_content(root, &base, selectors, &key, &inputs);
+        seed(&one)?;
+        assert!(!hint.exists());
+        save(root, &strict, &key, &inputs, vec!["data/a.json".into()])?;
+        seed(&one)?;
+        assert!(hint.is_file());
+        assert!(path(root, &first).is_file());
+        assert!(!path(root, &second).exists());
+        seed(&both)?;
+        assert!(path(root, &second).is_file());
+        fs::remove_file(path(root, &second))?;
+        seed(&both)?;
+        assert!(path(root, &second).is_file());
+        fs::write(&hint, b"broken")?;
+        seed(&both)?;
+        assert_eq!(hint.metadata()?.len(), 96);
+        fs::remove_file(path(root, &strict))?;
+        fs::remove_file(path(root, &second))?;
+        seed(&both)?;
+        assert!(lookup(root, &second, &inputs).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn size_changes_only_reuse_unread_content() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let mut a = file("read", "opened");
+        let mut b = file("unused", "before");
+        let strict = index("task", &[&a, &b]);
+        let paths = [".".into()];
+        let relaxed = content_index("task", &[&a, &b], &paths);
+        let key = "c".repeat(64);
+        save(root, &strict, &key, &[&a, &b], vec!["read".into()])?;
+        assert!(promote(root, &strict, &relaxed, &key, &[&a, &b])?);
+        b.entry.size += 10;
+        b.oid = "after".into();
+        assert_eq!(relaxed, content_index("task", &[&a, &b], &paths));
+        assert_eq!(lookup(root, &relaxed, &[&a, &b]), Some((key.clone(), 1)));
+        b.entry.size -= 10;
+        a.oid = "changed".into();
+        assert_eq!(strict, index("task", &[&a, &b]));
+        assert!(lookup(root, &relaxed, &[&a, &b]).is_none());
+        assert!(!promote(root, &strict, &relaxed, &key, &[&a, &b])?);
+        a.entry.size += 1;
+        assert_eq!(relaxed, content_index("task", &[&a, &b], &paths));
+        assert!(lookup(root, &relaxed, &[&a, &b]).is_none());
         Ok(())
     }
 }

@@ -38,6 +38,8 @@ struct Task {
     slots: Option<usize>,
     priority: Option<u32>,
     auto_inputs: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    content_only: Vec<String>,
     profile: Option<String>,
     bundles: Option<BTreeMap<String, String>>,
     #[serde(
@@ -352,6 +354,7 @@ impl ActionJob {
             slots: None,
             priority: None,
             auto_inputs: None,
+            content_only: vec![],
             profile: None,
             bundles: None,
             cases: vec![],

@@ -52,6 +52,8 @@ struct Job {
     priority: u32,
     #[serde(default)]
     auto_inputs: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    content_only: Vec<String>,
     #[serde(default)]
     bundles: BTreeMap<String, String>,
     #[serde(
@@ -116,6 +118,17 @@ impl Pipeline {
                 !j.auto_inputs || j.cache,
                 "{name}: auto_inputs requires cache=true"
             );
+            ensure!(
+                j.content_only.is_empty() || j.auto_inputs,
+                "{name}: content_only requires auto_inputs=true"
+            );
+            let mut reviewed = BTreeSet::new();
+            for path in &j.content_only {
+                ensure!(
+                    (path == "." || path_ok(path)) && reviewed.insert(path),
+                    "{name}: invalid or duplicate content_only path {path:?}"
+                );
+            }
             for (file, pin) in &j.bundles {
                 ensure!(
                     file != "observer"
@@ -287,14 +300,20 @@ impl Repository {
     ) -> Result<BTreeMap<&'p [String], Inputs<'r>>> {
         let mut selected = BTreeMap::new();
         for (name, job) in &pipeline.jobs {
-            if let btree_map::Entry::Vacant(slot) = selected.entry(job.inputs.as_slice()) {
-                let blobs = self
-                    .select(&job.inputs)
-                    .with_context(|| format!("job {name}"))?;
-                slot.insert(Inputs {
-                    blobs,
+            let inputs = match selected.entry(job.inputs.as_slice()) {
+                btree_map::Entry::Vacant(slot) => slot.insert(Inputs {
+                    blobs: self
+                        .select(&job.inputs)
+                        .with_context(|| format!("job {name}"))?,
                     root: OnceLock::new(),
-                });
+                }),
+                btree_map::Entry::Occupied(slot) => slot.into_mut(),
+            };
+            for selector in &job.content_only {
+                ensure!(
+                    inputs.includes(selector),
+                    "job {name}: content_only path matched no selected files: {selector:?}"
+                );
             }
         }
         Ok(selected)
@@ -307,6 +326,23 @@ struct Inputs<'a> {
     root: OnceLock<String>,
 }
 impl Inputs<'_> {
+    fn includes(&self, selector: &str) -> bool {
+        if selector == "." {
+            return !self.blobs.is_empty();
+        }
+        if self
+            .blobs
+            .binary_search_by(|b| b.entry.path.as_str().cmp(selector))
+            .is_ok()
+        {
+            return true;
+        }
+        let prefix = format!("{selector}/");
+        let i = self.blobs.partition_point(|b| b.entry.path < prefix);
+        self.blobs
+            .get(i)
+            .is_some_and(|b| b.entry.path.starts_with(&prefix))
+    }
     fn root(&self) -> &str {
         self.root.get_or_init(|| merkle::root(&self.blobs))
     }
@@ -565,6 +601,8 @@ struct Prepared {
     since: Instant,
     index_base: Option<String>,
     index: OnceLock<String>,
+    content_only: Vec<String>,
+    content_index: OnceLock<String>,
 }
 impl Prepared {
     fn new(
@@ -600,7 +638,23 @@ impl Prepared {
             since,
             index_base,
             index: OnceLock::new(),
+            content_only: job.content_only.clone(),
+            content_index: OnceLock::new(),
         })
+    }
+    fn strict_index(&self, inputs: &[&Blob]) -> Option<&str> {
+        let base = self.index_base.as_ref()?;
+        Some(self.index.get_or_init(|| trace::index(base, inputs)))
+    }
+    fn reviewed_index(&self, inputs: &[&Blob]) -> Option<&str> {
+        let base = self.index_base.as_ref()?;
+        if self.content_only.is_empty() {
+            return None;
+        }
+        Some(
+            self.content_index
+                .get_or_init(|| trace::content_index(base, inputs, &self.content_only)),
+        )
     }
     fn lookup(
         &self,
@@ -612,6 +666,15 @@ impl Prepared {
         if let Some(p) = cache_read(&self.path(state))? {
             if let Some(root) = shared.filter(|_| !dry) {
                 store::publish(state, root, &self.key)?
+            }
+            // An opt-in can reuse the complete trace from a verified exact run.
+            // Plans, unobserved products and shared imports cannot seed it.
+            if !dry && !self.content_only.is_empty() {
+                let base = self
+                    .index_base
+                    .as_deref()
+                    .context("missing observation index")?;
+                trace::seed_content(state, base, &self.content_only, &self.key, inputs)?;
             }
             return Ok(Some((p, "local", inputs.len())));
         }
@@ -625,15 +688,20 @@ impl Prepared {
                 return Ok(Some((p, "shared", inputs.len())));
             }
         }
-        // Only a miss needs the input topology. Reuse it across lock retries.
-        let index = self
-            .index_base
-            .as_ref()
-            .map(|base| self.index.get_or_init(|| trace::index(base, inputs)));
-        if let Some((key, count)) = index.and_then(|i| trace::lookup(state, i, inputs)) {
-            if let Some(p) = cache_read(&state.join("objects").join(key))? {
-                return Ok(Some((p, "observed", count)));
+        // Reuse lazy indices across lock retries. Always prefer a strict hit.
+        let observed = |index: &str, source| -> Result<_> {
+            let Some((key, count)) = trace::lookup(state, index, inputs) else {
+                return Ok(None);
+            };
+            Ok(cache_read(&state.join("objects").join(key))?.map(|p| (p, source, count)))
+        };
+        if let Some(strict) = self.strict_index(inputs) {
+            if let Some(hit) = observed(strict, "observed")? {
+                return Ok(Some(hit));
             }
+        }
+        if let Some(reviewed) = self.reviewed_index(inputs) {
+            return observed(reviewed, "observed-content");
         }
         Ok(None)
     }
@@ -679,7 +747,7 @@ fn plan(
             key = Some(item.key);
             if let Some((product, kind, count)) = product {
                 source = Some(kind);
-                if kind == "observed" {
+                if matches!(kind, "observed" | "observed-content") {
                     observed = Some(count);
                 }
                 done.insert(n.to_string(), product);
@@ -815,6 +883,9 @@ impl Run<'_> {
             if let (Some(index), Some(paths)) = (item.index.get(), observation) {
                 eprintln!("{n}: observed {} of {} files", paths.len(), inputs.len());
                 trace::save(self.state, index, &item.key, inputs, paths)?;
+                if let Some(reviewed) = item.content_index.get() {
+                    trace::promote(self.state, index, reviewed, &item.key, inputs)?;
+                }
             } else if job.auto_inputs {
                 eprintln!("{n}: incomplete observation, using exact key only");
             }
@@ -911,7 +982,8 @@ impl Run<'_> {
                         }
                         if let Some((product, source, _)) = product {
                             shared += usize::from(source == "shared");
-                            observed += usize::from(source == "observed");
+                            observed +=
+                                usize::from(matches!(source, "observed" | "observed-content"));
                             let label = if waited {
                                 coalesced += 1;
                                 " after waiting"
@@ -1600,6 +1672,65 @@ auto_inputs=true",
         assert_eq!(&bytes, b"old");
         repo.tree[0].oid = "read-change".into();
         assert_eq!(check(&repo)?["jobs"]["observe"]["status"], "miss");
+        Ok(())
+    }
+
+    #[test]
+    fn only_a_verified_run_can_promote_a_strict_observation() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let root = state.path();
+        fs::create_dir(root.join("objects"))?;
+        let mut repo = input_repo();
+        let base = "[jobs.observe]\ncommand='read-a'\ninputs=['src']\ncache=true\nauto_inputs=true";
+        let strict = Pipeline::parse(base)?;
+        let opted = Pipeline::parse(&format!("{base}\ncontent_only=['src/b']"))?;
+        let (send, receive) = mpsc::channel();
+        let vm = Recorder(send);
+        let host_path = root.join("host-observer");
+        fs::write(&host_path, b"observer")?;
+        let observer = trace::Observer::load(Some(&host_path))?;
+        let options = Options {
+            observer: Some(&observer),
+            ..Options::default()
+        };
+        let execute = |repo: &Repository, pipeline: &Pipeline| {
+            Run {
+                options,
+                repo,
+                vm: &vm,
+                state: root,
+                scratch: root,
+            }
+            .all(pipeline, 1)
+        };
+        let probe = |repo: &Repository, pipeline: &Pipeline| -> Result<_> {
+            Ok(plan(repo, &vm, root, pipeline, options)?["jobs"]["observe"].clone())
+        };
+
+        execute(&repo, &strict)?;
+        assert_eq!(receive.try_recv()?, trace::command("read-a"));
+        assert_eq!(probe(&repo, &opted)?["source"], "local");
+        let mut edited = input_repo();
+        edited.tree[1].entry.size += 3;
+        edited.tree[1].oid = "larger".into();
+        assert_eq!(probe(&edited, &opted)?["status"], "miss");
+
+        execute(&repo, &opted)?;
+        let hit = probe(&edited, &opted)?;
+        assert_eq!(hit["source"], "observed-content");
+        assert_eq!(hit["observed_files"], 1);
+        execute(&edited, &opted)?;
+        assert!(receive.try_recv().is_err());
+        assert_eq!(probe(&edited, &strict)?["status"], "miss");
+
+        // A genuine read change must execute, and the next unread resize
+        // must reuse that new observation, even without an exact warm-up.
+        edited.tree[0].oid = "different".into();
+        assert_eq!(probe(&edited, &opted)?["status"], "miss");
+        execute(&edited, &opted)?;
+        assert_eq!(receive.try_recv()?, trace::command("read-a"));
+        repo.tree[0].oid = "different".into();
+        assert_eq!(probe(&repo, &opted)?["source"], "observed-content");
         Ok(())
     }
 

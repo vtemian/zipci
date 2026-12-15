@@ -1,6 +1,7 @@
 //! Optional Linux guest tracing for deterministic jobs with a private checkout.
 //! This is an optimization hint. The host must still key the entire tree shape,
-//! modes and sizes and use the full input key if the manifest is absent.
+//! and modes. Preserve sizes unless the job explicitly excludes metadata
+//! dependencies on selected files. An absent manifest requires the exact key.
 use anyhow::Result;
 
 #[cfg(not(target_os = "linux"))]

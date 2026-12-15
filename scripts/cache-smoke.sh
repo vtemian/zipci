@@ -87,8 +87,9 @@ check(report["passed"] is True, "run failed")
 check(plan["jobs"].keys() == report["jobs"].keys() == expected.keys(), "wrong job set")
 starts = sum(value == "executed" for value in expected.values())
 check(report["executed"] == starts and report["hits"] == len(expected) - starts, "wrong totals")
-for kind in ("shared", "observed"):
-    check(report[kind + "_hits"] == list(expected.values()).count(kind), f"wrong {kind} total")
+observed = {"observed", "observed-content"}
+check(report["shared_hits"] == list(expected.values()).count("shared"), "wrong shared total")
+check(report["observed_hits"] == sum(x in observed for x in expected.values()), "wrong observed total")
 check(report["waited_hits"] == 0, "unexpected wait in single runner")
 for name, want in expected.items():
     before, after = plan["jobs"][name], report["jobs"][name]
@@ -97,7 +98,7 @@ for name, want in expected.items():
     check(before["status"] == planned, f"{name} expected plan {planned}, got {before}")
     if planned == "hit":
         check(before["source"] == want, f"{name} expected {want} plan hit, got {before}")
-    if want == "observed":
+    if want in observed:
         check(before["observed_files"] == 1 and before["inputs"] == 2, "wrong observed inputs")
     outcome = after["source"] if after["status"] == "hit" else after["status"]
     check(outcome == want, f"{name} expected {want}, got {after}")
@@ -133,3 +134,25 @@ printf 'uvw\n' > "$repo/mutable/unread"
 commit_fixture mutation
 check_run tracked-write worker-a local local executed
 check_run final worker-a local local local
+
+# Promote the strict trace for the exact result already verified on worker-a.
+# Neither the recipe nor its inputs change when enabling this policy.
+sed '/^\[jobs\.produce\]$/a\
+content_only = ["inputs"]
+' "$repo/zipci.toml" > "$work/content.toml"
+mv "$work/content.toml" "$repo/zipci.toml"
+commit_fixture content-policy
+check_run content-promote worker-a local local local
+
+# The default changed-size run above had to execute. The opted-in directory
+# now permits a resize of an unopened file, even across a different full key.
+printf 'longer again\n' > "$repo/inputs/unread"
+commit_fixture content-unread
+check_run content-unread worker-a observed-content local local
+
+# The selected file is also covered by the policy. Its actual content must
+# still invalidate both results. check_run compares both restored artifacts.
+printf 'three\n' > "$repo/inputs/selected"
+commit_fixture content-selected
+check_run content-selected worker-a executed executed local
+check_run content-repeat worker-a local local local
