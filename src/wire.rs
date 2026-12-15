@@ -102,6 +102,7 @@ pub fn receive_files<R: Read>(input: &mut R, root: &Path) -> Result<()> {
     }
     Ok(())
 }
+#[cfg(any(target_os = "linux", test))]
 pub fn send_files<W: Write>(out: &mut W, root: &Path) -> Result<()> {
     let entries = scan(root)?;
     send(out, &entries)?;

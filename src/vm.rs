@@ -17,12 +17,18 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub id: String,
+    #[serde(skip)]
+    cache_identity: String,
     pub firecracker: PathBuf,
     pub snapshot: PathBuf,
     pub memory: PathBuf,
     pub rootfs: PathBuf,
     #[serde(default)]
     pub writable_root: bool,
+    #[serde(default)]
+    pub fixed_root: bool,
+    #[serde(default)]
+    pub https_host: Option<String>,
 }
 impl Profile {
     pub fn load(path: &Path) -> Result<Self> {
@@ -31,6 +37,10 @@ impl Profile {
         ensure!(
             p.id.len() == 64 && p.id.bytes().all(|b| b.is_ascii_hexdigit()),
             "profile id must be a SHA-256 fingerprint"
+        );
+        ensure!(
+            !(p.fixed_root && p.writable_root),
+            "fixed disk must be read-only"
         );
         let parent = path.parent().context("missing profile directory")?;
         for f in [
@@ -41,6 +51,15 @@ impl Profile {
         ] {
             *f = parent.join(&*f);
         }
+        // A snapshot can be served with different disk and tunnel policies.
+        // Keep those executions out of each other's result caches.
+        p.cache_identity = serde_json::to_string(&(
+            wire::VERSION,
+            &p.id,
+            p.writable_root,
+            p.fixed_root,
+            &p.https_host,
+        ))?;
         Ok(p)
     }
 }
@@ -93,6 +112,60 @@ fn connect(path: &Path, deadline: Instant) -> Result<UnixStream> {
                 return Err(e).with_context(|| format!("connect {path:?}"));
             }
             Err(_) => thread::sleep(Duration::from_millis(5)),
+        }
+    }
+}
+
+// An optional single-destination TLS tunnel. The guest has no network interface.
+struct Tunnel {
+    stop: mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Tunnel {
+    fn open(socket: &Path, host: String) -> Result<Self> {
+        use std::net::{Shutdown, TcpStream};
+        use std::os::unix::net::UnixListener;
+        let listener = UnixListener::bind(socket)?;
+        listener.set_nonblocking(true)?;
+        let (stop, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            while rx.recv_timeout(Duration::from_millis(20)).is_err() {
+                let Ok((mut guest, _)) = listener.accept() else {
+                    continue;
+                };
+                let Ok(mut server) = TcpStream::connect((host.as_str(), 443)) else {
+                    continue;
+                };
+                let timeout = Some(Duration::from_secs(20));
+                let _ = server.set_read_timeout(timeout);
+                let _ = server.set_write_timeout(timeout);
+                let _ = guest.set_read_timeout(timeout);
+                let _ = guest.set_write_timeout(timeout);
+                let (Ok(mut upstream), Ok(mut client)) = (server.try_clone(), guest.try_clone())
+                else {
+                    continue;
+                };
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut client, &mut upstream);
+                    let _ = upstream.shutdown(Shutdown::Write);
+                });
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut server, &mut guest);
+                    let _ = guest.shutdown(Shutdown::Write);
+                });
+            }
+        });
+        Ok(Self {
+            stop,
+            worker: Some(worker),
+        })
+    }
+}
+impl Drop for Tunnel {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
         }
     }
 }
@@ -161,7 +234,7 @@ fn reflink(_: &Path, _: &Path) -> Result<()> {
 
 impl Executor for Profile {
     fn identity(&self) -> &str {
-        &self.id
+        &self.cache_identity
     }
 
     fn execute(
@@ -171,12 +244,6 @@ impl Executor for Profile {
         out: &Path,
         send_inputs: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
     ) -> Result<Reply> {
-        let socket_dir = tempfile::Builder::new()
-            .prefix("zipci-")
-            .tempdir_in("/tmp")?;
-        let api_sock = socket_dir.path().join("api");
-        let vsock = socket_dir.path().join("vsock");
-        let log_path = socket_dir.path().join("firecracker.log");
         let disk = if self.writable_root {
             // State/output dir must share a reflink-capable filesystem with the image.
             let dst = out
@@ -189,70 +256,122 @@ impl Executor for Profile {
             self.rootfs.clone()
         };
         let start = Instant::now();
-        let vm = Vm::launch(
-            &self.firecracker,
-            &api_sock,
-            timeout,
-            File::create(&log_path)?,
-        )?;
-        let result = (|| {
-            api(
+        // An exhausted KVM allocation can abort a fresh restore before
+        // the vsock handshake. No retry is safe after sending a request.
+        let mut submitted = false;
+        let mut delays = [0, 250, 1000, 3000].into_iter().peekable();
+        while let Some(delay) = delays.next() {
+            let pause = Duration::from_millis(delay);
+            if start.elapsed() + pause >= timeout {
+                bail!("timeout while restoring snapshot");
+            }
+            if delay != 0 {
+                eprintln!("KVM reported ENOMEM before job submission, retrying in {delay} ms");
+                thread::sleep(pause);
+            }
+            let remaining = timeout
+                .checked_sub(start.elapsed())
+                .context("VM deadline expired")?;
+            let socket_dir = tempfile::Builder::new()
+                .prefix("zipci-")
+                .tempdir_in("/tmp")?;
+            let api_sock = socket_dir.path().join("api");
+            let vsock = socket_dir.path().join("vsock");
+            let _tunnel = self
+                .https_host
+                .as_ref()
+                .map(|host| Tunnel::open(&socket_dir.path().join("vsock_8443"), host.clone()))
+                .transpose()?;
+            let log_path = socket_dir.path().join("firecracker.log");
+            let start = Instant::now();
+            let vm = Vm::launch(
+                &self.firecracker,
                 &api_sock,
-                "/snapshot/load",
-                &json!({
+                remaining,
+                File::create(&log_path)?,
+            )?;
+            let result = (|| {
+                let mut load = json!({
                     "snapshot_path": self.snapshot,
                     "mem_backend": {"backend_type":"File","backend_path": self.memory},
                     "resume_vm": true,
                     "vsock_override":{"uds_path":vsock},
-                    "drive_overrides":[{"drive_id":"rootfs","path_on_host":disk}],
-                }),
-                start + timeout.min(Duration::from_secs(10)),
-            )?;
-            let mut s = connect(&vsock, start + timeout.min(Duration::from_secs(10)))?;
-            s.set_read_timeout(Some(timeout))?;
-            s.set_write_timeout(Some(timeout))?;
-            writeln!(s, "CONNECT {}", wire::PORT)?;
-            let ack = {
-                // Don't read past the mux acknowledgement; the stream is then binary.
-                let mut line = Vec::new();
-                for _ in 0..64 {
-                    let mut b = [0];
-                    s.read_exact(&mut b)?;
-                    line.push(b[0]);
-                    if b[0] == b'\n' {
-                        break;
-                    }
+                });
+                if !self.fixed_root {
+                    load["drive_overrides"] = json!([{"drive_id":"rootfs","path_on_host":disk}]);
                 }
-                line
-            };
-            ensure!(
-                ack.starts_with(b"OK ") && ack.ends_with(b"\n"),
-                "Firecracker vsock handshake failed"
-            );
-            wire::send(
-                &mut s,
-                &Request {
-                    version: wire::VERSION,
-                    command: command.into(),
-                },
-            )?;
-            send_inputs(&mut s)?;
-            let reply: Reply = wire::recv(&mut s)?;
-            if reply.code == 0 {
-                wire::receive_files(&mut s, out)?;
+                api(
+                    &api_sock,
+                    "/snapshot/load",
+                    &load,
+                    start + remaining.min(Duration::from_secs(10)),
+                )?;
+                let mut s = connect(&vsock, start + remaining.min(Duration::from_secs(10)))?;
+                s.set_read_timeout(Some(remaining))?;
+                s.set_write_timeout(Some(remaining))?;
+                writeln!(s, "CONNECT {}", wire::PORT)?;
+                let ack = {
+                    // Don't read past the mux acknowledgement; the stream is then binary.
+                    let mut line = Vec::new();
+                    for _ in 0..64 {
+                        let mut b = [0];
+                        s.read_exact(&mut b)?;
+                        line.push(b[0]);
+                        if b[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    line
+                };
+                ensure!(
+                    ack.starts_with(b"OK ") && ack.ends_with(b"\n"),
+                    "Firecracker vsock handshake failed"
+                );
+                submitted = true;
+                wire::send(
+                    &mut s,
+                    &Request {
+                        version: wire::VERSION,
+                        command: command.into(),
+                    },
+                )?;
+                send_inputs(&mut s)?;
+                let reply: Reply = wire::recv(&mut s)?;
+                if reply.code == 0 {
+                    wire::receive_files(&mut s, out)?;
+                }
+                Ok(reply)
+            })();
+            drop(vm);
+            if result.is_ok() {
+                return result;
             }
-            Ok(reply)
-        })();
-        drop(vm);
-        result.with_context(|| {
             let log = wire::limit_log(log_path).unwrap_or_default();
-            format!(
-                "microVM job failed (elapsed {:?}): {}",
-                start.elapsed(),
-                log.trim()
-            )
-        })
+            if delays.peek().is_none() || !retry_restore(submitted, &log) {
+                return result.with_context(|| {
+                    format!(
+                        "microVM job failed (elapsed {:?}): {}",
+                        start.elapsed(),
+                        log.trim()
+                    )
+                });
+            }
+        }
+        unreachable!()
     }
+}
+
+fn retry_restore(submitted: bool, log: &str) -> bool {
+    !submitted && log.contains("Failure during vcpu run: Out of memory (os error 12)")
+}
+
+#[test]
+fn retry_only_before_submission_on_kvm_allocation_failure() {
+    let oom = "vcpu 0] Failure during vcpu run: Out of memory (os error 12)";
+    assert!(retry_restore(false, oom));
+    assert!(!retry_restore(true, oom));
+    assert!(!retry_restore(false, "bad snapshot"));
+    assert!(!retry_restore(true, "connection reset by peer"));
 }
 
 #[cfg(target_os = "linux")]

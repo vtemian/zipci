@@ -35,6 +35,13 @@ struct Job {
     cache: bool,
     #[serde(default = "timeout_default")]
     timeout_secs: u64,
+    #[serde(default = "one_slot")]
+    slots: usize,
+    #[serde(default)]
+    priority: u32,
+}
+fn one_slot() -> usize {
+    1
 }
 fn timeout_default() -> u64 {
     600
@@ -54,6 +61,7 @@ impl Pipeline {
         );
         for (name, j) in &p.jobs {
             ensure!(name_ok(name), "invalid job name {name:?}");
+            ensure!((1..=64).contains(&j.slots), "{name}: expected 1–64 slots");
             ensure!(
                 !j.command.is_empty() && j.command.len() <= 128 * 1024,
                 "{name}: invalid command length"
@@ -74,18 +82,26 @@ impl Pipeline {
                 );
             }
         }
+        p.order()?;
+        Ok(p)
+    }
+    fn order(&self) -> Result<Vec<&str>> {
+        let mut order = vec![];
         let mut done = BTreeSet::new();
-        while done.len() != p.jobs.len() {
-            let ready: Vec<_> = p
+        while done.len() != self.jobs.len() {
+            let ready: Vec<_> = self
                 .jobs
                 .iter()
-                .filter(|(n, j)| !done.contains(*n) && j.needs.iter().all(|d| done.contains(d)))
-                .map(|(n, _)| n.clone())
+                .filter(|(n, j)| {
+                    !done.contains(n.as_str()) && j.needs.iter().all(|d| done.contains(d.as_str()))
+                })
+                .map(|(n, _)| n.as_str())
                 .collect();
             ensure!(!ready.is_empty(), "pipeline contains a dependency cycle");
+            order.extend(&ready);
             done.extend(ready);
         }
-        Ok(p)
+        Ok(order)
     }
 }
 
@@ -151,6 +167,7 @@ impl Repository {
                 kind: kind.into(),
             });
         }
+        repo.tree.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
         Ok(repo)
     }
     fn config(&self) -> Result<Pipeline> {
@@ -168,35 +185,39 @@ impl Repository {
         Pipeline::parse(std::str::from_utf8(&o.stdout)?)
     }
     fn select<'a>(&'a self, paths: &[String]) -> Result<Vec<&'a Blob>> {
-        let mut found = vec![false; paths.len()];
+        // The repository is sorted by full path once at open. Resolve each
+        // literal path by binary search rather than scanning the tree for
+        // every selector in a generated pipeline.
         let mut blobs = Vec::new();
-        for b in &self.tree {
-            let mut selected = false;
-            for (i, p) in paths.iter().enumerate() {
-                if p == "."
-                    || &b.entry.path == p
-                    || b.entry
-                        .path
-                        .strip_prefix(p)
-                        .is_some_and(|s| s.starts_with('/'))
-                {
-                    selected = true;
-                    found[i] = true;
-                }
-            }
-            if selected {
-                ensure!(
-                    b.kind == "file" && path_ok(&b.entry.path),
-                    "unsupported input: {:?}",
-                    b.entry.path
+        for p in paths {
+            let before = blobs.len();
+            if p == "." {
+                blobs.extend(&self.tree);
+            } else if let Ok(i) = self.tree.binary_search_by(|b| b.entry.path.cmp(p)) {
+                blobs.push(&self.tree[i]);
+            } else {
+                let prefix = format!("{p}/");
+                let i = self.tree.partition_point(|b| b.entry.path < prefix);
+                blobs.extend(
+                    self.tree[i..]
+                        .iter()
+                        .take_while(|b| b.entry.path.starts_with(&prefix)),
                 );
-                blobs.push(b);
             }
+            ensure!(
+                blobs.len() > before,
+                "input matched no tracked files: {p:?}"
+            );
         }
-        for (p, found) in paths.iter().zip(found) {
-            ensure!(found, "input matched no tracked files: {p:?}");
+        for b in &blobs {
+            ensure!(
+                b.kind == "file" && path_ok(&b.entry.path),
+                "unsupported input: {:?}",
+                b.entry.path
+            );
         }
         blobs.sort_by(|a, b| a.entry.path.cmp(&b.entry.path));
+        blobs.dedup_by_key(|b| &b.entry.path);
         Ok(blobs)
     }
 }
@@ -215,10 +236,12 @@ fn cache_key(
 ) -> Result<String> {
     let mut h = Sha256::new();
     for field in [
-        b"zipci:v1".as_slice(),
+        b"zipci:v2".as_slice(),
         name.as_bytes(),
         profile.as_bytes(),
-        &serde_json::to_vec(j)?,
+        // Only the resolved files affect the guest. Different spellings,
+        // order or overlap of input selectors must give the same result.
+        &serde_json::to_vec(&(&j.command, j.timeout_secs))?,
     ] {
         mix(&mut h, field);
     }
@@ -317,11 +340,15 @@ fn transfer(
     result
 }
 fn cache_read(p: &Path) -> Result<Option<Product>> {
-    let digest = match fs::read_to_string(p.join("digest")) {
-        Ok(v) => v.trim().to_owned(),
-        Err(e) if e.kind() == io::ErrorKind::NotFound && !p.exists() => return Ok(None),
-        Err(e) => return Err(e).context("cannot read cache record"),
-    };
+    // Check for absence once. A writer may atomically publish between
+    // calls, in which case the post-lock lookup observes the new result.
+    match p.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        meta => ensure!(meta?.is_dir(), "invalid cache entry: {}", p.display()),
+    }
+    let record = p.join("digest");
+    ensure!(record.symlink_metadata()?.is_file(), "invalid cache record");
+    let digest = fs::read_to_string(&record)?.trim().to_owned();
     ensure!(
         digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
         "malformed cache record"
@@ -331,6 +358,11 @@ fn cache_read(p: &Path) -> Result<Option<Product>> {
         path.symlink_metadata()?.is_dir(),
         "cache outputs are missing"
     );
+    ensure!(
+        wire::tree_digest(&path)? == digest,
+        "cache artifact digest mismatch in {} (remove this entry before retrying)",
+        p.display()
+    );
     Ok(Some(Product { path, digest }))
 }
 struct Run<'a> {
@@ -339,28 +371,130 @@ struct Run<'a> {
     state: &'a Path,
     scratch: &'a Path,
 }
+// Serialize identical misses across concurrent CLI runs. Keep a bounded set
+// of persistent lock files so waiters always lock the same inode.
+fn try_cache_lock(state: &Path, key: &str) -> Result<Option<File>> {
+    use std::os::fd::AsRawFd;
+    let locks = state.join("locks");
+    fs::create_dir_all(&locks)?;
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .open(locks.join(&key[..4]))?;
+    loop {
+        // SAFETY: the File owns a live descriptor until the job returns.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            return Ok(Some(file));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::WouldBlock {
+            return Ok(None);
+        }
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error.into());
+        }
+    }
+}
+
+struct Prepared {
+    key: String,
+    deps: BTreeMap<String, Product>,
+    since: Instant,
+}
+impl Prepared {
+    fn new(
+        name: &str,
+        job: &Job,
+        vm: &dyn Executor,
+        inputs: &[&Blob],
+        done: &BTreeMap<String, Product>,
+    ) -> Result<Self> {
+        let since = Instant::now();
+        let deps = job
+            .needs
+            .iter()
+            .map(|n| (n.clone(), done[n].clone()))
+            .collect();
+        let key = cache_key(name, job, vm.identity(), inputs, &deps)?;
+        Ok(Self { key, deps, since })
+    }
+    fn path(&self, state: &Path) -> PathBuf {
+        state.join("objects").join(&self.key)
+    }
+}
+
+// Read only. An upstream miss can still produce byte-identical artifacts.
+// Defer its dependants until the exact output digests become available.
+fn plan(
+    repo: &Repository,
+    vm: &dyn Executor,
+    state: &Path,
+    pipeline: &Pipeline,
+) -> Result<serde_json::Value> {
+    let mut done = BTreeMap::new();
+    let mut jobs = BTreeMap::new();
+    for n in pipeline.order()? {
+        let job = &pipeline.jobs[n];
+        let inputs = repo
+            .select(&job.inputs)
+            .with_context(|| format!("job {n}"))?;
+        let missing: Vec<_> = job
+            .needs
+            .iter()
+            .filter(|d| !done.contains_key(*d))
+            .collect();
+        let mut key = None;
+        let status = if !job.cache {
+            "disabled"
+        } else if !missing.is_empty() {
+            "pending"
+        } else {
+            let item = Prepared::new(n, job, vm, &inputs, &done)?;
+            let product = cache_read(&item.path(state)).with_context(|| format!("job {n}"))?;
+            key = Some(item.key);
+            if let Some(product) = product {
+                done.insert(n.to_string(), product);
+                "hit"
+            } else {
+                "miss"
+            }
+        };
+        // This projection is comparable even on a worker with no cache.
+        // Include dependency names without guessing their output digests.
+        let mut recipe = Sha256::new();
+        mix(
+            &mut recipe,
+            cache_key(n, job, vm.identity(), &inputs, &BTreeMap::new())?.as_bytes(),
+        );
+        for dep in job.needs.iter().collect::<BTreeSet<_>>() {
+            mix(&mut recipe, dep.as_bytes());
+        }
+        jobs.insert(
+            n,
+            serde_json::json!({
+                "status":status,
+                "inputs":inputs.len(),
+                "recipe":format!("{:x}",recipe.finalize()),
+                "key":key,
+                "waiting_for":missing
+            }),
+        );
+    }
+    Ok(serde_json::json!({"commit":repo.commit,"jobs":jobs}))
+}
+
 impl Run<'_> {
     fn job(
         &self,
         n: &str,
         job: &Job,
         inputs: &[&Blob],
-        deps: BTreeMap<String, Product>,
+        item: Prepared,
+        _lock: Option<File>,
     ) -> Result<Product> {
         let t = Instant::now();
-        let key = cache_key(n, job, self.vm.identity(), inputs, &deps)?;
-        let cache_dir = self.state.join("objects").join(&key);
-        if let Some(p) = if job.cache {
-            cache_read(&cache_dir)?
-        } else {
-            None
-        } {
-            eprintln!(
-                "{n}: cache hit in {:.3} ms",
-                t.elapsed().as_secs_f64() * 1000.0
-            );
-            return Ok(p);
-        }
+        let cache_dir = item.path(self.state);
+        let deps = item.deps;
         eprintln!("{n}: start");
         let stage = tempfile::Builder::new()
             .prefix("job-")
@@ -430,39 +564,99 @@ impl Run<'_> {
         thread::scope(|scope| {
             let (send, receive) = mpsc::channel();
             let mut done = BTreeMap::<String, Product>::new();
-            let mut waiting: BTreeSet<_> = pipeline.jobs.keys().collect();
-            let mut running = 0;
+            // Priority is only a scheduling hint. A narrower worker can
+            // always run an oversized job by giving it the entire budget.
+            let mut waiting: BTreeSet<_> = pipeline
+                .jobs
+                .iter()
+                .map(|(n, job)| (std::cmp::Reverse(job.priority), n))
+                .collect();
+            let mut occupied = 0;
             let mut failed = None;
-            while !waiting.is_empty() || running > 0 {
-                while running < max && failed.is_none() {
-                    let Some(&next) = waiting
-                        .iter()
-                        .find(|&&n| pipeline.jobs[n].needs.iter().all(|d| done.contains_key(d)))
-                    else {
+            let mut blocked = BTreeMap::<&String, Prepared>::new();
+            let mut launched = 0;
+            let mut shared = 0;
+            const RETRY: Duration = Duration::from_millis(50);
+            while !waiting.is_empty() || occupied > 0 {
+                // A competing run may own a key for minutes. Keep other
+                // ready jobs runnable, even with a single execution slot.
+                let mut visited = BTreeSet::new();
+                while occupied < max && failed.is_none() {
+                    let Some(&choice @ (_, next)) = waiting.iter().find(|&&(_, n)| {
+                        !visited.contains(n)
+                            && pipeline.jobs[n].slots.min(max) <= max - occupied
+                            && pipeline.jobs[n].needs.iter().all(|d| done.contains_key(d))
+                    }) else {
                         break;
                     };
-                    waiting.remove(next);
+                    visited.insert(next);
                     let job = &pipeline.jobs[next];
                     let inputs = &selected[next];
-                    let deps = job
-                        .needs
-                        .iter()
-                        .map(|n| (n.clone(), done[n].clone()))
-                        .collect();
+                    let prior = blocked.remove(next);
+                    let waited = prior.is_some();
+                    let item = match prior {
+                        Some(item) => item,
+                        None => Prepared::new(next, job, self.vm, inputs, &done)?,
+                    };
+                    let mut lock = None;
+                    if job.cache {
+                        let path = item.path(self.state);
+                        let mut product =
+                            cache_read(&path).with_context(|| format!("job {next}"))?;
+                        if product.is_none() {
+                            lock = try_cache_lock(self.state, &item.key)?;
+                            if lock.is_none() {
+                                if !waited {
+                                    eprintln!("{next}: waiting for shared cache key");
+                                }
+                                blocked.insert(next, item);
+                                continue;
+                            }
+                            product = cache_read(&path).with_context(|| format!("job {next}"))?;
+                        }
+                        if let Some(product) = product {
+                            let label = if waited {
+                                shared += 1;
+                                " after waiting"
+                            } else {
+                                ""
+                            };
+                            eprintln!(
+                                "{next}: cache hit{label} in {:.3} ms",
+                                item.since.elapsed().as_secs_f64() * 1000.0
+                            );
+                            done.insert(next.clone(), product);
+                            waiting.remove(&choice);
+                            continue;
+                        }
+                    }
+                    waiting.remove(&choice);
                     let send = send.clone();
                     scope.spawn(move || {
                         let result = self
-                            .job(next, job, inputs, deps)
+                            .job(next, job, inputs, item, lock)
                             .with_context(|| format!("job {next}"));
                         let _ = send.send((next, result));
                     });
-                    running += 1;
+                    occupied += job.slots.min(max);
+                    launched += 1;
                 }
-                if running == 0 {
+                if occupied == 0 {
+                    if failed.is_none() && !blocked.is_empty() {
+                        thread::sleep(RETRY);
+                        continue;
+                    }
                     break;
                 }
-                let (name, result) = receive.recv()?;
-                running -= 1;
+                let (name, result) = if occupied < max && !blocked.is_empty() && failed.is_none() {
+                    match receive.recv_timeout(RETRY) {
+                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        other => other?,
+                    }
+                } else {
+                    receive.recv()?
+                };
+                occupied -= pipeline.jobs[name].slots.min(max);
                 match result {
                     Ok(product) => {
                         done.insert(name.clone(), product);
@@ -480,11 +674,15 @@ impl Run<'_> {
                 done.len() == pipeline.jobs.len(),
                 "scheduler stopped before all jobs finished"
             );
+            eprintln!(
+                "{} cache hits ({shared} shared), {launched} executed",
+                done.len() - launched
+            );
             Ok(done)
         })
     }
 }
-const HELP: &str = "zipci <run|check> [--repo DIR] [--rev COMMIT]\n  run also requires --profile FILE; options: --state DIR --jobs N --artifacts DIR\nzipci guest\nzipci fingerprint FILE [FILE ...]";
+const HELP: &str = "zipci <run|plan|check|graph> [--pipeline FILE] [--target JOB] [--repo DIR] [--rev COMMIT]\n  run and plan require --profile FILE and accept --state DIR\n  run also accepts --jobs N --artifacts DIR\nzipci guest\nzipci fingerprint FILE [FILE ...]";
 fn cli() -> Result<()> {
     let mut args = env::args().skip(1);
     let Some(action) = args.next() else {
@@ -516,13 +714,23 @@ fn cli() -> Result<()> {
         println!("{:x}", h.finalize());
         return Ok(());
     }
-    ensure!(action == "run" || action == "check", "{HELP}");
+    ensure!(
+        matches!(action.as_str(), "run" | "plan" | "check" | "graph"),
+        "{HELP}"
+    );
     let mut cfg = BTreeMap::new();
     while let Some(k) = args.next() {
         ensure!(
             matches!(
                 k.as_str(),
-                "--repo" | "--rev" | "--profile" | "--state" | "--jobs" | "--artifacts"
+                "--target"
+                    | "--pipeline"
+                    | "--repo"
+                    | "--rev"
+                    | "--profile"
+                    | "--state"
+                    | "--jobs"
+                    | "--artifacts"
             ),
             "unknown flag {k}"
         );
@@ -533,7 +741,35 @@ fn cli() -> Result<()> {
         Path::new(cfg.get("--repo").map_or(".", String::as_str)),
         cfg.get("--rev").map_or("HEAD", String::as_str),
     )?;
-    let pipeline = repo.config()?;
+    let mut pipeline = match cfg.get("--pipeline") {
+        Some(file) => Pipeline::parse(&fs::read_to_string(file)?)?,
+        None => repo.config()?,
+    };
+    if let Some(target) = cfg.get("--target") {
+        ensure!(
+            pipeline.jobs.contains_key(target),
+            "unknown target {target}"
+        );
+        let mut pending = vec![target.clone()];
+        let mut required = BTreeSet::new();
+        while let Some(name) = pending.pop() {
+            if required.insert(name.clone()) {
+                pending.extend(pipeline.jobs[&name].needs.iter().cloned());
+            }
+        }
+        pipeline.jobs.retain(|name, _| required.contains(name));
+    }
+    if action == "graph" {
+        println!("digraph zipci {{");
+        for (name, job) in &pipeline.jobs {
+            println!(r#"  "{name}";"#);
+            for dep in &job.needs {
+                println!(r#"  "{dep}" -> "{name}";"#);
+            }
+        }
+        println!("}}");
+        return Ok(());
+    }
     if action == "check" {
         for (name, job) in &pipeline.jobs {
             repo.select(&job.inputs)
@@ -557,6 +793,13 @@ fn cli() -> Result<()> {
         PathBuf::from(env::var_os("HOME").context("HOME is unset; specify --state")?)
             .join(".cache/zipci")
     };
+    if action == "plan" {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&plan(&repo, &profile, &state, &pipeline)?)?
+        );
+        return Ok(());
+    }
     fs::create_dir_all(state.join("objects"))?;
     let state = state.canonicalize()?;
     let scratch = tempfile::Builder::new().prefix("run-").tempdir_in(&state)?;
@@ -702,13 +945,198 @@ cache = true
         commit("unrelated")?;
         execute("v1")?;
         assert_eq!(fake.0.load(Ordering::SeqCst), 2);
+        // Change upstream selection without changing produced bytes. The
+        // dependent's key cannot be decided until the producer finishes.
+        let mut config = Repository::open(p, "HEAD")?.config()?;
+        config
+            .jobs
+            .get_mut("a")
+            .unwrap()
+            .inputs
+            .push("irrelevant".into());
+        let repo = Repository::open(p, "HEAD")?;
+        let report = plan(&repo, &fake, state.path(), &config)?;
+        assert_eq!(report["jobs"]["a"]["status"], "miss");
+        assert_eq!(report["jobs"]["b"]["status"], "pending");
+        let scratch = tempfile::tempdir_in(state.path())?;
+        let r = Run {
+            repo: &repo,
+            vm: &fake,
+            state: state.path(),
+            scratch: scratch.path(),
+        };
+        r.all(&config, 2)?;
+        assert_eq!(fake.0.load(Ordering::SeqCst), 3);
+        // Overlapping selectors and changes to their order are immaterial.
+        config.jobs.get_mut("a").unwrap().inputs =
+            vec!["irrelevant".into(), "selected".into(), "selected".into()];
+        let report = plan(&repo, &fake, state.path(), &config)?;
+        assert_eq!(report["jobs"]["a"]["status"], "hit");
+        assert_eq!(report["jobs"]["b"]["status"], "hit");
         fs::write(p.join("selected"), "v2")?;
         git(p, &["add", "selected"])?;
         commit("change input")?;
         execute("v2")?;
-        assert_eq!(fake.0.load(Ordering::SeqCst), 4);
+        assert_eq!(fake.0.load(Ordering::SeqCst), 5);
+        let done = r.all(&config, 2)?;
+        fs::write(done["a"].path.join("result"), "corrupted")?;
+        assert!(plan(&repo, &fake, state.path(), &config).is_err());
+        assert!(r.all(&config, 2).is_err());
+        assert_eq!(fake.0.load(Ordering::SeqCst), 5);
         Ok(())
     }
+    struct Recorder(mpsc::Sender<String>);
+    impl Executor for Recorder {
+        fn identity(&self) -> &str {
+            "fixture"
+        }
+        fn execute(
+            &self,
+            command: &str,
+            _: Duration,
+            _: &Path,
+            _: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
+        ) -> Result<wire::Reply> {
+            self.0.send(command.into())?;
+            Ok(wire::Reply {
+                code: i32::from(command == "fail"),
+                log: String::new(),
+            })
+        }
+    }
+
+    #[test]
+    fn lock_waiter_does_not_consume_only_slot_and_rechecks_after_publication() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let root = state.path();
+        fs::create_dir(root.join("objects"))?;
+        let repo = Repository {
+            path: root.to_owned(),
+            commit: "unused".into(),
+            tree: vec![],
+        };
+        let pipeline = Pipeline::parse(
+            "[jobs.a]
+command='a'
+inputs=[]
+cache=true
+[jobs.b]
+command='b'
+inputs=[]
+cache=true",
+        )?;
+        let (send, receive) = mpsc::channel();
+        let recorder = Recorder(send);
+        let run = Run {
+            repo: &repo,
+            vm: &recorder,
+            state: root,
+            scratch: root,
+        };
+        let item = Prepared::new("a", &pipeline.jobs["a"], &recorder, &[], &BTreeMap::new())?;
+        let lock = try_cache_lock(root, &item.key)?.unwrap();
+        assert!(try_cache_lock(root, &item.key)?.is_none());
+        thread::scope(|scope| -> Result<()> {
+            let other = scope.spawn(|| run.all(&pipeline, 1));
+            // Always release the lock on timeout, so regressions fail without hanging.
+            let first = receive.recv_timeout(Duration::from_secs(5));
+            let published = run.job("a", &pipeline.jobs["a"], &[], item, Some(lock))?;
+            assert_eq!(first?, "b");
+            assert_eq!(receive.recv_timeout(Duration::from_secs(5))?, "a");
+            assert_eq!(other.join().unwrap()?["a"].path, published.path);
+            assert!(receive.try_recv().is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn failures_are_never_published_or_used_by_dependants() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let root = state.path();
+        fs::create_dir(root.join("objects"))?;
+        let repo = Repository {
+            path: root.to_owned(),
+            commit: "unused".into(),
+            tree: vec![],
+        };
+        let pipeline = Pipeline::parse(
+            "[jobs.a]
+command='fail'
+inputs=[]
+cache=true
+[jobs.b]
+command='b'
+inputs=[]
+cache=true
+needs=['a']",
+        )?;
+        let (send, receive) = mpsc::channel();
+        let recorder = Recorder(send);
+        let run = Run {
+            repo: &repo,
+            vm: &recorder,
+            state: root,
+            scratch: root,
+        };
+        for _ in 0..2 {
+            assert!(run.all(&pipeline, 2).is_err());
+            assert_eq!(receive.try_recv()?, "fail");
+            assert!(receive.try_recv().is_err());
+            assert_eq!(fs::read_dir(root.join("objects"))?.count(), 0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn priority_and_slots_change_order_without_invalidating_results() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let root = state.path();
+        fs::create_dir(root.join("objects"))?;
+        let repo = Repository {
+            path: root.to_owned(),
+            commit: "unused".into(),
+            tree: vec![],
+        };
+        let mut pipeline = Pipeline::parse(
+            "[jobs.a]
+command='a'
+inputs=[]
+cache=true
+[jobs.b]
+command='b'
+inputs=[]
+cache=true
+slots=5
+priority=10",
+        )?;
+        let (send, receive) = mpsc::channel();
+        let recorder = Recorder(send);
+        let run = Run {
+            repo: &repo,
+            vm: &recorder,
+            state: root,
+            scratch: root,
+        };
+        run.all(&pipeline, 2)?;
+        assert_eq!(receive.try_recv()?, "b");
+        assert_eq!(receive.try_recv()?, "a");
+        let job = pipeline.jobs.get_mut("b").unwrap();
+        job.priority = 0;
+        job.slots = 1;
+        run.all(&pipeline, 2)?;
+        assert!(receive.try_recv().is_err());
+        assert!(
+            Pipeline::parse(
+                "[jobs.a]
+command='a'
+inputs=[]
+slots=0"
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
     #[test]
     fn rejects_cycles() {
         assert!(Pipeline::parse("[jobs.a]\ncommand='true'\ninputs=[]\nneeds=['b']\n[jobs.b]\ncommand='true'\ninputs=[]\nneeds=['a']").is_err());

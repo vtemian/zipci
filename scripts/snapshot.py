@@ -19,7 +19,7 @@ def api(sock, method, path, body):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(str(sock))
         client = http.client.HTTPConnection("localhost", timeout=10)
-        connection.settimeout(10)
+        connection.settimeout(60)
         client.sock = connection
         client.request(method, path, json.dumps(body), {"Content-Type": "application/json"})
         response = client.getresponse()
@@ -46,12 +46,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "kernel", "rootfs", "lock", "destination"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--fixed-root", action="store_true", help="use a permanent read-only disk path with Firecracker v1.18.0")
+    parser.add_argument("--cpus", type=int, default=1)
+    parser.add_argument("--memory", type=int, default=128)
     args = parser.parse_args()
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         parser.error("requires Linux x86_64 KVM")
     os.umask(0o077)
     lock = json.loads(args.lock.read_text())
-    if lock["firecracker_commit"] != PIN:
+    if lock["firecracker_commit"] != ("v1.18.0" if args.fixed_root else PIN):
         parser.error("incompatible Firecracker revision")
     dest = args.destination.absolute()
     if dest.exists():
@@ -60,29 +63,36 @@ def main():
         bundle = Path(temp) / "bundle"
         bundle.mkdir()
         for name in ("binary", "kernel", "rootfs"):
-            shutil.copyfile(getattr(args, name), bundle / name)
+            if args.fixed_root and name == "rootfs":
+                (bundle / name).symlink_to(args.rootfs.resolve(strict=True))
+            else:
+                shutil.copyfile(getattr(args, name), bundle / name)
             if digest(bundle / name) != lock[name]:
                 raise ValueError("input hash mismatch: " + name)
         (bundle / "binary").chmod(0o500)
-        (bundle / "rootfs").chmod(0o400)
+        if not args.fixed_root:
+            (bundle / "rootfs").chmod(0o400)
         sock = Path(temp) / "api"
         log = Path(temp) / "boot.log"
         with log.open("wb") as output:
             proc = subprocess.Popen([bundle / "binary", "--api-sock", sock],
-                                    stdout=output, stderr=subprocess.STDOUT)
+                                    stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT)
             try:
                 wait(proc, sock.exists)
-                api(sock, "PUT", "/machine-config", {"vcpu_count": 1, "mem_size_mib": 128})
+                api(sock, "PUT", "/machine-config", {"vcpu_count": args.cpus, "mem_size_mib": args.memory})
                 api(sock, "PUT", "/boot-source", {"kernel_image_path": str(bundle / "kernel"),
                     "boot_args": "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/init"})
                 api(sock, "PUT", "/drives/rootfs", {"drive_id": "rootfs",
-                    "path_on_host": str(bundle / "rootfs"), "is_root_device": True, "is_read_only": True})
+                    "path_on_host": str((bundle / "rootfs").resolve()), "is_root_device": True, "is_read_only": True})
                 api(sock, "PUT", "/vsock", {"guest_cid": 3, "uds_path": str(Path(temp) / "vsock")})
                 api(sock, "PUT", "/actions", {"action_type": "InstanceStart"})
                 wait(proc, lambda: b"ZIPCI_READY v1" in log.read_bytes())
                 api(sock, "PATCH", "/vm", {"state": "Paused"})
                 api(sock, "PUT", "/snapshot/create", {"snapshot_type": "Full",
                     "snapshot_path": str(bundle / "state"), "mem_file_path": str(bundle / "memory")})
+            except Exception:
+                print(log.read_bytes()[-2000:].decode(errors="replace"))
+                raise
             finally:
                 proc.kill()
                 proc.wait()
@@ -97,7 +107,12 @@ def main():
         (bundle / "profile.toml").write_text(
             f'id = "{fingerprint.hexdigest()}"\nfirecracker = "binary"\nsnapshot = "state"\n'
             'memory = "memory"\nrootfs = "rootfs"\n')
+        if args.fixed_root:
+            with (bundle / "profile.toml").open("a") as profile:
+                profile.write("fixed_root = true\n")
         for path in bundle.iterdir():
+            if path.is_symlink():
+                continue
             path.chmod(0o555 if path.name == "binary" else 0o444)
         bundle.rename(dest)
         dest.chmod(0o555)
