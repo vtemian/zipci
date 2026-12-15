@@ -247,7 +247,6 @@ impl Executor for Profile {
         let start = Instant::now();
         // KVM allocation and vsock setup can fail before the handshake.
         // Never retry after beginning to send a request.
-        let mut submitted = false;
         let mut delays = [0, 250, 1000, 3000].into_iter().peekable();
         let mut attempt = 0;
         while let Some(delay) = delays.next() {
@@ -295,7 +294,8 @@ impl Executor for Profile {
                 remaining,
                 File::create(&log_path)?,
             )?;
-            let result = (|| {
+            let mut phase = RestorePhase::Startup;
+            let result: Result<Reply> = (|| {
                 let mut load = json!({
                     "snapshot_path": self.snapshot,
                     "mem_backend": {"backend_type":"File","backend_path": self.memory},
@@ -315,6 +315,7 @@ impl Executor for Profile {
                 // the entire line and write it before any further syscalls.
                 let hello = format!("CONNECT {}\n", wire::PORT);
                 let mut s = connect(&vsock, start + remaining.min(Duration::from_secs(10)))?;
+                phase = RestorePhase::Handshake;
                 s.write_all(hello.as_bytes())?;
                 s.set_read_timeout(Some(remaining))?;
                 s.set_write_timeout(Some(remaining))?;
@@ -335,7 +336,7 @@ impl Executor for Profile {
                     ack.starts_with(b"OK ") && ack.ends_with(b"\n"),
                     "Firecracker vsock handshake failed"
                 );
-                submitted = true;
+                phase = RestorePhase::Submitted;
                 wire::send(
                     &mut s,
                     &Request {
@@ -355,7 +356,12 @@ impl Executor for Profile {
                 return result;
             }
             let log = wire::limit_log(log_path).unwrap_or_default();
-            if delays.peek().is_none() || !retry_restore(submitted, &log) {
+            let kind = result
+                .as_ref()
+                .err()
+                .and_then(|e| e.downcast_ref::<std::io::Error>())
+                .map(std::io::Error::kind);
+            if delays.peek().is_none() || !retry_restore(phase, kind, &log) {
                 return result.with_context(|| {
                     format!(
                         "microVM job failed (elapsed {:?}): {}",
@@ -369,9 +375,21 @@ impl Executor for Profile {
     }
 }
 
-fn retry_restore(submitted: bool, log: &str) -> bool {
-    !submitted
-        && (log.contains("Failure during vcpu run: Out of memory (os error 12)")
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum RestorePhase {
+    Startup,
+    Handshake,
+    Submitted,
+}
+
+fn retry_restore(phase: RestorePhase, kind: Option<std::io::ErrorKind>, log: &str) -> bool {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    // The VMM can close the socket before its vsock error reaches the log.
+    // Retry transport errors only while exchanging CONNECT and its reply.
+    phase != RestorePhase::Submitted
+        && ((phase == RestorePhase::Handshake
+            && matches!(kind, Some(BrokenPipe | ConnectionReset | UnexpectedEof)))
+            || log.contains("Failure during vcpu run: Out of memory (os error 12)")
             || log.lines().any(|line| {
                 line.contains("vsock: error adding local-init connection: UnixRead(")
                     && line.contains("kind: WouldBlock")
@@ -379,17 +397,34 @@ fn retry_restore(submitted: bool, log: &str) -> bool {
 }
 
 #[test]
+fn handshake_disconnects_are_recoverable_only_before_the_first_request_byte() {
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, PermissionDenied, UnexpectedEof};
+    for kind in [BrokenPipe, ConnectionReset, UnexpectedEof] {
+        assert!(retry_restore(RestorePhase::Handshake, Some(kind), ""));
+        assert!(!retry_restore(RestorePhase::Submitted, Some(kind), ""));
+        assert!(!retry_restore(RestorePhase::Startup, Some(kind), ""));
+    }
+    assert!(!retry_restore(
+        RestorePhase::Handshake,
+        Some(PermissionDenied),
+        ""
+    ));
+}
+
+#[test]
 fn retry_only_transient_vsock_setup_failures_before_submission() {
     let race =
         "vsock: error adding local-init connection: UnixRead(Os { code: 11, kind: WouldBlock })";
-    assert!(retry_restore(false, race));
-    assert!(!retry_restore(true, race));
+    assert!(retry_restore(RestorePhase::Startup, None, race));
+    assert!(!retry_restore(RestorePhase::Submitted, None, race));
     assert!(!retry_restore(
-        false,
+        RestorePhase::Startup,
+        None,
         "unrelated read error: kind: WouldBlock"
     ));
     assert!(!retry_restore(
-        false,
+        RestorePhase::Startup,
+        None,
         &race.replace("WouldBlock", "InvalidInput")
     ));
 }
@@ -397,10 +432,14 @@ fn retry_only_transient_vsock_setup_failures_before_submission() {
 #[test]
 fn retry_only_before_submission_on_kvm_allocation_failure() {
     let oom = "vcpu 0] Failure during vcpu run: Out of memory (os error 12)";
-    assert!(retry_restore(false, oom));
-    assert!(!retry_restore(true, oom));
-    assert!(!retry_restore(false, "bad snapshot"));
-    assert!(!retry_restore(true, "connection reset by peer"));
+    assert!(retry_restore(RestorePhase::Startup, None, oom));
+    assert!(!retry_restore(RestorePhase::Submitted, None, oom));
+    assert!(!retry_restore(RestorePhase::Startup, None, "bad snapshot"));
+    assert!(!retry_restore(
+        RestorePhase::Submitted,
+        None,
+        "connection reset by peer"
+    ));
 }
 
 #[cfg(target_os = "linux")]
