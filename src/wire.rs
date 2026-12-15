@@ -117,15 +117,33 @@ pub fn send_files<W: Write>(out: &mut W, root: &Path) -> Result<()> {
     Ok(())
 }
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
-    fn walk(root: &Path, folder: &Path, out: &mut Vec<Entry>, depth: usize) -> Result<()> {
+    scan_files(root, false)
+}
+
+// Only the host's immutable content store creates these links. Never
+// accept linked files on the guest side of the transfer boundary.
+pub fn scan_cache(root: &Path) -> Result<Vec<Entry>> {
+    scan_files(root, true)
+}
+
+fn scan_files(root: &Path, cached: bool) -> Result<Vec<Entry>> {
+    fn walk(
+        root: &Path,
+        folder: &Path,
+        out: &mut Vec<Entry>,
+        depth: usize,
+        cached: bool,
+    ) -> Result<()> {
         ensure!(depth <= 128, "directory nesting exceeds limit");
         for item in fs::read_dir(folder)? {
             let item = item?;
             let path = item.path();
             let m = item.path().symlink_metadata()?;
             if m.is_dir() {
-                walk(root, &path, out, depth + 1)?;
-            } else if m.is_file() && m.nlink() == 1 {
+                walk(root, &path, out, depth + 1, cached)?;
+            } else if m.is_file()
+                && (m.nlink() == 1 || (cached && matches!(m.mode() & 0o7777, 0o400 | 0o500)))
+            {
                 ensure!(out.len() < MAX_FILES, "too many files");
                 let p = path
                     .strip_prefix(root)?
@@ -147,7 +165,7 @@ pub fn scan(root: &Path) -> Result<Vec<Entry>> {
         "artifact root is not a directory"
     );
     let mut entries = vec![];
-    walk(root, root, &mut entries, 0)?;
+    walk(root, root, &mut entries, 0, cached)?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     validate_entries(&entries)?;
     Ok(entries)
@@ -157,8 +175,14 @@ pub fn mix(h: &mut Sha256, data: &[u8]) {
     h.update(data);
 }
 pub fn tree_digest(root: &Path) -> Result<String> {
+    digest_entries(root, scan(root)?)
+}
+pub fn tree_digest_cache(root: &Path) -> Result<String> {
+    digest_entries(root, scan_cache(root)?)
+}
+fn digest_entries(root: &Path, entries: Vec<Entry>) -> Result<String> {
     let mut h = Sha256::new();
-    for e in scan(root)? {
+    for e in entries {
         mix(&mut h, e.path.as_bytes());
         h.update(e.size.to_le_bytes());
         h.update([u8::from(e.executable)]);
@@ -170,9 +194,9 @@ pub fn tree_digest(root: &Path) -> Result<String> {
     Ok(format!("{:x}", h.finalize()))
 }
 
-pub fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+pub fn copy_tree_cache(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir(dst)?;
-    for e in scan(src)? {
+    for e in scan_cache(src)? {
         reader_to_file(&mut File::open(src.join(&e.path))?, &dst.join(&e.path), &e)?;
     }
     Ok(())

@@ -2,6 +2,13 @@ use anyhow::{Result, ensure};
 use serde_json::Value;
 use std::{fs, path::Path, process::Command};
 
+// Cross-built tests may run on a worker without the build machine's paths.
+fn binary() -> Command {
+    Command::new(
+        std::env::var_os("ZIPCI_TEST_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_zipci").into()),
+    )
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<()> {
     let output = Command::new("git")
         .current_dir(dir)
@@ -58,7 +65,7 @@ inputs=[]
                 "a".repeat(64)
             ),
         )?;
-        let output = Command::new(env!("CARGO_BIN_EXE_zipci"))
+        let output = binary()
             .current_dir(root)
             .args(["plan", "--profile", "profile", "--state", "missing"])
             .output()?;
@@ -91,5 +98,60 @@ inputs=[]
     git(root, &["update-index", "--chmod=+x", "src/file"])?;
     git(root, &["commit", "-qm", "mode"])?;
     assert_ne!(before["a"]["key"], plan("")?["a"]["key"]);
+    Ok(())
+}
+
+#[test]
+fn cli_yaml_named_profile_is_scoped_to_its_task() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q"])?;
+    fs::write(
+        root.join("zipci.yml"),
+        r#"
+tasks:
+  build:
+    run: make
+    cache: true
+    profile: high
+  lint:
+    run: lint
+    cache: true
+"#,
+    )?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "YAML"])?;
+    fs::create_dir_all(root.join("profiles/high"))?;
+    let profile = |id: &str| {
+        format!(
+            "id='{}'\nfirecracker='fc'\nsnapshot='s'\nmemory='m'\nrootfs='r'\n",
+            id.repeat(64)
+        )
+    };
+    fs::write(root.join("profile"), profile("a"))?;
+    let args = ["plan", "--profile", "profile", "--state", "missing"];
+    let missing = binary().current_dir(root).args(args).output()?;
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("--profiles"));
+    let plan = |id| -> Result<Value> {
+        fs::write(root.join("profiles/high/profile.toml"), profile(id))?;
+        let output = binary()
+            .current_dir(root)
+            .args(args)
+            .args(["--profiles", "profiles"])
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice::<Value>(&output.stdout)?["jobs"].take())
+    };
+    let before = plan("b")?;
+    let after = plan("c")?;
+    assert_eq!(before["build"]["profile"], "high");
+    assert_ne!(before["build"]["key"], after["build"]["key"]);
+    assert_eq!(before["lint"]["key"], after["lint"]["key"]);
+    assert!(!root.join("missing").exists());
     Ok(())
 }

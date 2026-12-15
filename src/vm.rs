@@ -244,31 +244,36 @@ impl Executor for Profile {
         out: &Path,
         send_inputs: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
     ) -> Result<Reply> {
-        let disk = if self.writable_root {
-            // State/output dir must share a reflink-capable filesystem with the image.
-            let dst = out
-                .parent()
-                .context("output has no parent")?
-                .join("job-rootfs");
-            reflink(&self.rootfs, &dst)?;
-            dst
-        } else {
-            self.rootfs.clone()
-        };
         let start = Instant::now();
-        // An exhausted KVM allocation can abort a fresh restore before
-        // the vsock handshake. No retry is safe after sending a request.
+        // KVM allocation and vsock setup can fail before the handshake.
+        // Never retry after beginning to send a request.
         let mut submitted = false;
         let mut delays = [0, 250, 1000, 3000].into_iter().peekable();
+        let mut attempt = 0;
         while let Some(delay) = delays.next() {
+            attempt += 1;
             let pause = Duration::from_millis(delay);
             if start.elapsed() + pause >= timeout {
                 bail!("timeout while restoring snapshot");
             }
             if delay != 0 {
-                eprintln!("KVM reported ENOMEM before job submission, retrying in {delay} ms");
+                eprintln!(
+                    "Transient VM startup failure before job submission, retrying in {delay} ms"
+                );
                 thread::sleep(pause);
             }
+            // A failed attempt may have dirtied a writable disk during resume.
+            let disk = if self.writable_root {
+                // State/output dir must share a reflink-capable filesystem with the image.
+                let dst = out
+                    .parent()
+                    .context("output has no parent")?
+                    .join(format!("job-rootfs-{attempt}"));
+                reflink(&self.rootfs, &dst)?;
+                dst
+            } else {
+                self.rootfs.clone()
+            };
             let remaining = timeout
                 .checked_sub(start.elapsed())
                 .context("VM deadline expired")?;
@@ -306,10 +311,13 @@ impl Executor for Profile {
                     &load,
                     start + remaining.min(Duration::from_secs(10)),
                 )?;
+                // Firecracker reads CONNECT immediately after accept. Preformat
+                // the entire line and write it before any further syscalls.
+                let hello = format!("CONNECT {}\n", wire::PORT);
                 let mut s = connect(&vsock, start + remaining.min(Duration::from_secs(10)))?;
+                s.write_all(hello.as_bytes())?;
                 s.set_read_timeout(Some(remaining))?;
                 s.set_write_timeout(Some(remaining))?;
-                writeln!(s, "CONNECT {}", wire::PORT)?;
                 let ack = {
                     // Don't read past the mux acknowledgement; the stream is then binary.
                     let mut line = Vec::new();
@@ -362,7 +370,28 @@ impl Executor for Profile {
 }
 
 fn retry_restore(submitted: bool, log: &str) -> bool {
-    !submitted && log.contains("Failure during vcpu run: Out of memory (os error 12)")
+    !submitted
+        && (log.contains("Failure during vcpu run: Out of memory (os error 12)")
+            || log.lines().any(|line| {
+                line.contains("vsock: error adding local-init connection: UnixRead(")
+                    && line.contains("kind: WouldBlock")
+            }))
+}
+
+#[test]
+fn retry_only_transient_vsock_setup_failures_before_submission() {
+    let race =
+        "vsock: error adding local-init connection: UnixRead(Os { code: 11, kind: WouldBlock })";
+    assert!(retry_restore(false, race));
+    assert!(!retry_restore(true, race));
+    assert!(!retry_restore(
+        false,
+        "unrelated read error: kind: WouldBlock"
+    ));
+    assert!(!retry_restore(
+        false,
+        &race.replace("WouldBlock", "InvalidInput")
+    ));
 }
 
 #[test]

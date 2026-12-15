@@ -19,7 +19,7 @@ def api(sock, method, path, body):
     with socket.socket(socket.AF_UNIX) as connection:
         connection.connect(str(sock))
         client = http.client.HTTPConnection("localhost", timeout=10)
-        connection.settimeout(60)
+        connection.settimeout(300 if path == "/snapshot/create" else 60)
         client.sock = connection
         client.request(method, path, json.dumps(body), {"Content-Type": "application/json"})
         response = client.getresponse()
