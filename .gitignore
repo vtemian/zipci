@@ -1,0 +1,7 @@
+/target/
+*.img
+*.ext4
+*.mem
+*.snap
+/zipci.local.toml
+/.zipci/

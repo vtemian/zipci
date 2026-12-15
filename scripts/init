@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+/bin/busybox mount -t tmpfs -o mode=1777,size=80m tmpfs /tmp
+exec /bin/zipci guest

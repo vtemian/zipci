@@ -1,0 +1,9 @@
+[jobs.first]
+command = 'cat Cargo.toml > "$ZIPCI_OUT/manifest"'
+inputs = ["Cargo.toml"]
+cache = true
+
+[jobs.second]
+command = 'printf "ready\n" > "$ZIPCI_OUT/status"'
+inputs = []
+cache = true
