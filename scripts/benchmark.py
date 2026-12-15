@@ -80,6 +80,8 @@ def benchmark(args):
         state.mkdir(mode=0o700)
         command = [args.zipci, "run", *selection, "--state", state,
                    "--profile", args.profile, "--jobs", str(args.jobs)]
+        if args.observer:
+            command.extend(["--observer", args.observer])
         if args.profiles:
             command.extend(["--profiles", args.profiles])
         if args.bundles:
@@ -105,6 +107,7 @@ def main():
     parser.add_argument("--repo", default=".")
     parser.add_argument("--profile", required=True)
     parser.add_argument("--profiles")
+    parser.add_argument("--observer", help="compatible guest observer for auto_inputs jobs")
     parser.add_argument("--bundles")
     parser.add_argument("--pipeline", help="use this fixed local pipeline for every revision")
     parser.add_argument("--target")

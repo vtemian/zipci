@@ -7,30 +7,70 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    env, fs, io,
+    env, fs,
+    io::{self, Read},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::OnceLock,
 };
 
 const MARKER: &str = ".zipci-reads-v1";
 
-pub fn fingerprint(path: &Path) -> Result<String> {
+fn regular(path: &Path) -> Result<fs::File> {
     ensure!(
         path.symlink_metadata()?.is_file(),
         "expected a regular file: {}",
         path.display()
     );
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "expected a regular file");
+    Ok(file)
+}
+
+pub fn fingerprint(path: &Path) -> Result<String> {
     let mut sha = Sha256::new();
-    io::copy(&mut fs::File::open(path)?, &mut sha)?;
+    io::copy(&mut regular(path)?, &mut sha)?;
     Ok(format!("{:x}", sha.finalize()))
 }
-pub fn observer_id() -> Result<&'static str> {
-    static ID: OnceLock<String> = OnceLock::new();
-    if let Some(id) = ID.get() {
-        return Ok(id);
+
+// Pin one observer per invocation. Send the exact bytes used for its digest
+// even if the host file is replaced after the pre-launch verification.
+pub struct Observer {
+    path: PathBuf,
+    pub id: String,
+    bytes: Vec<u8>,
+}
+impl Observer {
+    pub fn load(path: Option<&Path>) -> Result<Self> {
+        let path = match path {
+            Some(p) => p.to_owned(),
+            None => env::current_exe()?,
+        };
+        let file = regular(&path)?;
+        let size = file.metadata()?.len();
+        ensure!(
+            size <= crate::wire::MAX_BYTES,
+            "observer exceeds transfer limit"
+        );
+        let mut bytes = Vec::new();
+        file.take(size + 1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64 == size, "observer binary changed");
+        Ok(Self {
+            path,
+            id: format!("{:x}", Sha256::digest(&bytes)),
+            bytes,
+        })
     }
-    let _ = ID.set(fingerprint(&env::current_exe()?)?);
-    Ok(ID.get().unwrap())
+
+    pub fn verified_bytes(&self) -> Result<&[u8]> {
+        ensure!(
+            fingerprint(&self.path)? == self.id,
+            "observer binary changed"
+        );
+        Ok(&self.bytes)
+    }
 }
 
 pub fn command(raw: &str) -> String {

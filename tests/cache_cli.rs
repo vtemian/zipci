@@ -102,6 +102,82 @@ inputs=[]
 }
 
 #[test]
+fn cli_observer_identity_follows_bytes_only_for_auto_inputs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    git(root, &["init", "-q"])?;
+    fs::write(
+        root.join("zipci.toml"),
+        r#"
+[jobs.auto]
+command="true"
+inputs=[]
+cache=true
+auto_inputs=true
+[jobs.explicit]
+command="true"
+inputs=[]
+cache=true
+"#,
+    )?;
+    git(root, &["add", "."])?;
+    git(root, &["commit", "-qm", "observer"])?;
+    fs::write(
+        root.join("profile"),
+        format!(
+            "id='{}'\nfirecracker='absent'\nsnapshot='s'\nmemory='m'\nrootfs='r'\n",
+            "a".repeat(64)
+        ),
+    )?;
+    let invoke = |action: &str, extra: &[&str]| {
+        binary()
+            .current_dir(root)
+            .args([action, "--profile", "profile", "--state", "state"])
+            .args(extra)
+            .output()
+    };
+    let plan = |extra: &[&str]| -> Result<Value> {
+        let output = invoke("plan", extra)?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice::<Value>(&output.stdout)?["jobs"].take())
+    };
+    let initial = plan(&[])?;
+    fs::copy(binary().get_program(), root.join("copy"))?;
+    let args = ["--observer", "copy"];
+    assert_eq!(plan(&args)?, initial);
+    // Seed valid empty results. A miss would attempt to launch the absent VM.
+    for name in ["auto", "explicit"] {
+        let obj = root
+            .join("state/objects")
+            .join(initial[name]["key"].as_str().unwrap());
+        fs::create_dir_all(obj.join("outputs"))?;
+        fs::write(
+            obj.join("digest"),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        )?;
+    }
+    let run = invoke("run", &args)?;
+    ensure!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    fs::write(root.join("copy"), "different binary")?;
+    let changed = plan(&args)?;
+    assert_ne!(changed["auto"]["key"], initial["auto"]["key"]);
+    assert_eq!(changed["auto"]["status"], "miss");
+    assert_eq!(changed["explicit"]["key"], initial["explicit"]["key"]);
+    assert_eq!(changed["explicit"]["status"], "hit");
+    std::os::unix::fs::symlink("copy", root.join("link"))?;
+    assert!(plan(&["--observer", "link"]).is_err());
+    Ok(())
+}
+
+#[test]
 fn cli_yaml_named_profile_is_scoped_to_its_task() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

@@ -12,14 +12,14 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map},
     env, fs,
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
-    sync::mpsc,
+    sync::{OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -264,6 +264,37 @@ impl Repository {
         blobs.dedup_by_key(|b| &b.entry.path);
         Ok(blobs)
     }
+
+    // Share selections only within this pipeline and immutable Git revision.
+    fn selections<'r, 'p>(
+        &'r self,
+        pipeline: &'p Pipeline,
+    ) -> Result<BTreeMap<&'p [String], Inputs<'r>>> {
+        let mut selected = BTreeMap::new();
+        for (name, job) in &pipeline.jobs {
+            if let btree_map::Entry::Vacant(slot) = selected.entry(job.inputs.as_slice()) {
+                let blobs = self
+                    .select(&job.inputs)
+                    .with_context(|| format!("job {name}"))?;
+                slot.insert(Inputs {
+                    blobs,
+                    root: OnceLock::new(),
+                });
+            }
+        }
+        Ok(selected)
+    }
+}
+
+#[derive(Default)]
+struct Inputs<'a> {
+    blobs: Vec<&'a Blob>,
+    root: OnceLock<String>,
+}
+impl Inputs<'_> {
+    fn root(&self) -> &str {
+        self.root.get_or_init(|| merkle::root(&self.blobs))
+    }
 }
 
 #[derive(Clone)]
@@ -275,7 +306,8 @@ fn cache_key(
     name: &str,
     j: &Job,
     profile: &str,
-    blobs: &[&Blob],
+    observer: Option<&trace::Observer>,
+    inputs: &Inputs<'_>,
     needs: &BTreeMap<String, Product>,
 ) -> Result<String> {
     let mut h = Sha256::new();
@@ -293,12 +325,12 @@ fn cache_key(
         mix(&mut h, b"zipci:extensions:v1");
         mix(&mut h, &serde_json::to_vec(&j.bundles)?);
         if j.auto_inputs {
-            mix(&mut h, trace::observer_id()?.as_bytes());
+            mix(&mut h, observer.context("missing observer")?.id.as_bytes());
         }
-        mix(&mut h, merkle::root(blobs).as_bytes());
+        mix(&mut h, inputs.root().as_bytes());
     } else {
         // Preserve the v2 cache keys of explicitly scoped jobs.
-        for b in blobs {
+        for b in &inputs.blobs {
             mix(&mut h, b.entry.path.as_bytes());
             mix(&mut h, b.oid.as_bytes());
             h.update([u8::from(b.entry.executable)]);
@@ -310,21 +342,20 @@ fn cache_key(
     }
     Ok(format!("{:x}", h.finalize()))
 }
+#[derive(Clone)]
 enum Source<'a> {
     Git(&'a Blob),
     File(PathBuf),
+    Observer(&'a [u8]),
 }
 fn transfer(
     repo: &Repository,
     blobs: &[&Blob],
     needs: &BTreeMap<String, Product>,
-    extra: &[(Entry, PathBuf)],
+    extra: &[(Entry, Source<'_>)],
     s: &mut UnixStream,
 ) -> Result<()> {
-    let mut files = vec![];
-    for (entry, path) in extra {
-        files.push((entry.clone(), Source::File(path.clone())));
-    }
+    let mut files = extra.to_vec();
     for blob in blobs {
         let mut entry = blob.entry.clone();
         entry.path = format!("src/{}", entry.path);
@@ -361,6 +392,7 @@ fn transfer(
         });
         for (e, source) in files {
             match source {
+                Source::Observer(bytes) => s.write_all(bytes)?,
                 Source::File(path) => {
                     ensure!(
                         io::copy(&mut File::open(path)?.take(e.size), s)? == e.size,
@@ -425,6 +457,7 @@ fn cache_read(p: &Path) -> Result<Option<Product>> {
 }
 #[derive(Clone, Copy, Default)]
 struct Options<'a> {
+    observer: Option<&'a trace::Observer>,
     shared: Option<&'a Path>,
     bundles: Option<&'a Path>,
     report: Option<&'a Path>,
@@ -440,21 +473,20 @@ impl<'a> Options<'a> {
                 .with_context(|| format!("unavailable profile {name}"))?),
         }
     }
-    fn extras(&self, job: &Job) -> Result<Vec<(Entry, PathBuf)>> {
+    fn extras(&self, job: &Job) -> Result<Vec<(Entry, Source<'a>)>> {
         let mut files = vec![];
         if job.auto_inputs {
-            let path = env::current_exe()?;
-            ensure!(
-                trace::fingerprint(&path)? == trace::observer_id()?,
-                "observer binary changed"
-            );
+            let bytes = self
+                .observer
+                .context("missing observer")?
+                .verified_bytes()?;
             files.push((
                 Entry {
                     path: "deps/.zipci/observer".into(),
-                    size: path.metadata()?.len(),
+                    size: bytes.len() as u64,
                     executable: true,
                 },
-                path,
+                Source::Observer(bytes),
             ));
         }
         for (name, pin) in &job.bundles {
@@ -472,7 +504,7 @@ impl<'a> Options<'a> {
                     size: path.metadata()?.len(),
                     executable: false,
                 },
-                path,
+                Source::File(path),
             ));
         }
         Ok(files)
@@ -514,14 +546,16 @@ struct Prepared {
     key: String,
     deps: BTreeMap<String, Product>,
     since: Instant,
-    index: Option<String>,
+    index_base: Option<String>,
+    index: OnceLock<String>,
 }
 impl Prepared {
     fn new(
         name: &str,
         job: &Job,
         vm: &dyn Executor,
-        inputs: &[&Blob],
+        observer: Option<&trace::Observer>,
+        inputs: &Inputs<'_>,
         done: &BTreeMap<String, Product>,
     ) -> Result<Self> {
         let since = Instant::now();
@@ -530,12 +564,16 @@ impl Prepared {
             .iter()
             .map(|n| (n.clone(), done[n].clone()))
             .collect();
-        let key = cache_key(name, job, vm.identity(), inputs, &deps)?;
-        let index = if job.auto_inputs {
-            Some(trace::index(
-                &cache_key(name, job, vm.identity(), &[], &deps)?,
-                inputs,
-            ))
+        let key = cache_key(name, job, vm.identity(), observer, inputs, &deps)?;
+        let index_base = if job.auto_inputs {
+            Some(cache_key(
+                name,
+                job,
+                vm.identity(),
+                observer,
+                &Inputs::default(),
+                &deps,
+            )?)
         } else {
             None
         };
@@ -543,7 +581,8 @@ impl Prepared {
             key,
             deps,
             since,
-            index,
+            index_base,
+            index: OnceLock::new(),
         })
     }
     fn lookup(
@@ -569,11 +608,12 @@ impl Prepared {
                 return Ok(Some((p, "shared", inputs.len())));
             }
         }
-        if let Some((key, count)) = self
-            .index
-            .as_deref()
-            .and_then(|i| trace::lookup(state, i, inputs))
-        {
+        // Only a miss needs the input topology. Reuse it across lock retries.
+        let index = self
+            .index_base
+            .as_ref()
+            .map(|base| self.index.get_or_init(|| trace::index(base, inputs)));
+        if let Some((key, count)) = index.and_then(|i| trace::lookup(state, i, inputs)) {
             if let Some(p) = cache_read(&state.join("objects").join(key))? {
                 return Ok(Some((p, "observed", count)));
             }
@@ -595,14 +635,13 @@ fn plan(
     options: Options<'_>,
 ) -> Result<serde_json::Value> {
     let estimates = history::estimates(state, pipeline);
+    let selected = repo.selections(pipeline)?;
     let mut done = BTreeMap::new();
     let mut jobs = BTreeMap::new();
     for n in pipeline.order()? {
         let job = &pipeline.jobs[n];
         let vm = options.executor(job, vm)?;
-        let inputs = repo
-            .select(&job.inputs)
-            .with_context(|| format!("job {n}"))?;
+        let inputs = &selected[job.inputs.as_slice()];
         let missing: Vec<_> = job
             .needs
             .iter()
@@ -616,9 +655,9 @@ fn plan(
         } else if !missing.is_empty() {
             "pending"
         } else {
-            let item = Prepared::new(n, job, vm, &inputs, &done)?;
+            let item = Prepared::new(n, job, vm, options.observer, inputs, &done)?;
             let product = item
-                .lookup(state, options.shared, &inputs, true)
+                .lookup(state, options.shared, &inputs.blobs, true)
                 .with_context(|| format!("job {n}"))?;
             key = Some(item.key);
             if let Some((product, kind, count)) = product {
@@ -637,7 +676,15 @@ fn plan(
         let mut recipe = Sha256::new();
         mix(
             &mut recipe,
-            cache_key(n, job, vm.identity(), &inputs, &BTreeMap::new())?.as_bytes(),
+            cache_key(
+                n,
+                job,
+                vm.identity(),
+                options.observer,
+                inputs,
+                &BTreeMap::new(),
+            )?
+            .as_bytes(),
         );
         for dep in job.needs.iter().collect::<BTreeSet<_>>() {
             mix(&mut recipe, dep.as_bytes());
@@ -648,10 +695,10 @@ fn plan(
                 "status":status,
                 "source":source,
                 "profile":job.profile,
-                "tree":merkle::root(&inputs),
+                "tree":inputs.root(),
                 "observed_files":observed,
                 "estimate_ms":estimates[n],
-                "inputs":inputs.len(),
+                "inputs":inputs.blobs.len(),
                 "recipe":format!("{:x}",recipe.finalize()),
                 "key":key,
                 "waiting_for":missing
@@ -738,7 +785,7 @@ impl Run<'_> {
             if let Some(shared) = self.options.shared {
                 store::publish(self.state, shared, &item.key)?;
             }
-            if let (Some(index), Some(paths)) = (&item.index, observation) {
+            if let (Some(index), Some(paths)) = (item.index.get(), observation) {
                 eprintln!("{n}: observed {} of {} files", paths.len(), inputs.len());
                 trace::save(self.state, index, &item.key, inputs, paths)?;
             } else if job.auto_inputs {
@@ -751,18 +798,7 @@ impl Run<'_> {
     }
 
     fn all(&self, pipeline: &Pipeline, max: usize) -> Result<BTreeMap<String, Product>> {
-        let selected = pipeline
-            .jobs
-            .iter()
-            .map(|(n, j)| {
-                Ok((
-                    n,
-                    self.repo
-                        .select(&j.inputs)
-                        .with_context(|| format!("job {n}"))?,
-                ))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
+        let selected = self.repo.selections(pipeline)?;
         let report_file = self
             .options
             .report
@@ -804,7 +840,7 @@ impl Run<'_> {
                     };
                     visited.insert(next);
                     let job = &pipeline.jobs[next];
-                    let inputs = &selected[next];
+                    let inputs = &selected[job.inputs.as_slice()];
                     let prior = blocked.remove(next);
                     let waited = prior.is_some();
                     let item = match prior {
@@ -813,6 +849,7 @@ impl Run<'_> {
                             next,
                             job,
                             self.options.executor(job, self.vm)?,
+                            self.options.observer,
                             inputs,
                             &done,
                         )?,
@@ -820,7 +857,7 @@ impl Run<'_> {
                     let mut lock = None;
                     if job.cache {
                         let lookup = || {
-                            item.lookup(self.state, self.options.shared, inputs, false)
+                            item.lookup(self.state, self.options.shared, &inputs.blobs, false)
                                 .with_context(|| format!("job {next}"))
                         };
                         let mut product = lookup()?;
@@ -859,7 +896,7 @@ impl Run<'_> {
                     scope.spawn(move || {
                         let scheduled = started.elapsed();
                         let result = self
-                            .job(next, job, inputs, item, lock)
+                            .job(next, job, &inputs.blobs, item, lock)
                             .with_context(|| format!("job {next}"));
                         let _ = send.send((next, result, scheduled, started.elapsed()));
                     });
@@ -915,7 +952,7 @@ impl Run<'_> {
         })
     }
 }
-const HELP: &str = "zipci <run|plan|check|graph|diff> [--pipeline FILE] [--target JOB] [--repo DIR] [--rev COMMIT]\n  run and plan require --profile FILE and accept --state DIR --shared-cache DIR --bundles DIR --profiles DIR\n  run also accepts --jobs N --artifacts DIR --report FILE\n  diff requires --base COMMIT\nzipci import FILE [--cache] [--baked]\nzipci listen --repo OWNER/REPO --ref refs/heads/main --listen 127.0.0.1:8080 --secret-file PATH --handler PATH\nzipci guest\nzipci fingerprint FILE [FILE ...]";
+const HELP: &str = "zipci <run|plan|check|graph|diff> [--pipeline FILE] [--target JOB] [--repo DIR] [--rev COMMIT]\n  run and plan require --profile FILE and accept --state DIR --shared-cache DIR --bundles DIR --profiles DIR --observer FILE\n  run also accepts --jobs N --artifacts DIR --report FILE\n  diff requires --base COMMIT\nzipci import FILE [--cache] [--baked]\nzipci listen --repo OWNER/REPO --ref refs/heads/main --listen 127.0.0.1:8080 --secret-file PATH --handler PATH\nzipci guest\nzipci fingerprint FILE [FILE ...]";
 fn cli() -> Result<()> {
     let mut args = env::args().skip(1);
     let Some(action) = args.next() else {
@@ -991,6 +1028,7 @@ fn cli() -> Result<()> {
                     | "--artifacts"
                     | "--shared-cache"
                     | "--bundles"
+                    | "--observer"
                     | "--report"
                     | "--base"
             ),
@@ -1067,10 +1105,7 @@ fn cli() -> Result<()> {
         return Ok(());
     }
     if action == "check" {
-        for (name, job) in &pipeline.jobs {
-            repo.select(&job.inputs)
-                .with_context(|| format!("job {name}"))?;
-        }
+        repo.selections(&pipeline)?;
         println!("{} jobs valid for {}", pipeline.jobs.len(), repo.commit);
         return Ok(());
     }
@@ -1107,7 +1142,16 @@ fn cli() -> Result<()> {
         ensure!(path.starts_with(&root), "profile {name} outside --profiles");
         profiles.insert(name.clone(), Profile::load(&path)?);
     }
+    let observer = if pipeline.jobs.values().any(|j| j.auto_inputs) {
+        Some(
+            trace::Observer::load(cfg.get("--observer").map(Path::new))
+                .context("loading observer")?,
+        )
+    } else {
+        None
+    };
     let options = Options {
+        observer: observer.as_ref(),
         profiles: Some(&profiles),
         shared: cfg.get("--shared-cache").map(Path::new),
         bundles: cfg.get("--bundles").map(Path::new),
@@ -1323,6 +1367,156 @@ cache = true
         assert_eq!(fake.0.load(Ordering::SeqCst), 5);
         Ok(())
     }
+    fn input_repo() -> Repository {
+        Repository {
+            path: PathBuf::new(),
+            commit: "fixture".into(),
+            tree: [("src/a", "first"), ("src/b", "second")]
+                .into_iter()
+                .map(|(path, oid)| Blob {
+                    entry: Entry {
+                        path: path.into(),
+                        executable: false,
+                        size: 3,
+                    },
+                    oid: oid.into(),
+                    kind: "file".into(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn shared_selectors_preserve_explicit_and_bundled_keys() -> Result<()> {
+        let repo = input_repo();
+        let pipeline = Pipeline::parse(
+            "[jobs.a]
+command='test'
+inputs=['src']
+cache=true
+[jobs.b]
+command='test'
+inputs=['src']
+cache=true
+[jobs.b.bundles]
+archive='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
+        )?;
+        let selected = repo.selections(&pipeline)?;
+        assert_eq!(selected.len(), 1);
+        let inputs = &selected[pipeline.jobs["a"].inputs.as_slice()];
+        let key = |n: &str| {
+            cache_key(
+                n,
+                &pipeline.jobs[n],
+                "fixture",
+                None,
+                inputs,
+                &BTreeMap::new(),
+            )
+        };
+        assert_eq!(
+            key("a")?,
+            "93740a8ac0e835d69510dc5a5c592be06d836f7898f39515c84457a495d37a60"
+        );
+        assert!(inputs.root.get().is_none());
+        assert_eq!(
+            key("b")?,
+            "d58fa05707ad5aec4f3c212f416e74593df4e1e47826ae32be9aaf968af0922d"
+        );
+        let second = &selected[pipeline.jobs["b"].inputs.as_slice()];
+        assert!(std::ptr::eq(inputs, second));
+        assert_eq!(second.root.get().unwrap(), &merkle::root(&inputs.blobs));
+        Ok(())
+    }
+
+    #[test]
+    fn observation_index_is_lazy_and_reusable_only_for_unchanged_reads() -> Result<()> {
+        let state = tempfile::tempdir()?;
+        let root = state.path();
+        fs::create_dir(root.join("objects"))?;
+        let mut repo = input_repo();
+        let pipeline = Pipeline::parse(
+            "[jobs.observe]
+command='read-a'
+inputs=['src']
+cache=true
+auto_inputs=true",
+        )?;
+        let job = &pipeline.jobs["observe"];
+        let (send, receive) = mpsc::channel();
+        let vm = Recorder(send);
+        let host_path = root.join("host-observer");
+        fs::write(&host_path, b"old")?;
+        let observer = trace::Observer::load(Some(&host_path))?;
+        let options = Options {
+            observer: Some(&observer),
+            ..Options::default()
+        };
+        let run = Run {
+            options,
+            repo: &repo,
+            vm: &vm,
+            state: root,
+            scratch: root,
+        };
+        run.all(&pipeline, 1)?;
+        assert_eq!(receive.try_recv()?, trace::command("read-a"));
+
+        let selected = repo.selections(&pipeline)?;
+        let inputs = &selected[job.inputs.as_slice()];
+        let item = Prepared::new(
+            "observe",
+            job,
+            &vm,
+            options.observer,
+            inputs,
+            &BTreeMap::new(),
+        )?;
+        let empty = tempfile::tempdir()?;
+        let local = item.lookup(root, None, &inputs.blobs, true)?.unwrap();
+        assert_eq!(local.1, "local");
+        let shared = item
+            .lookup(empty.path(), Some(root), &inputs.blobs, true)?
+            .unwrap();
+        assert_eq!(shared.1, "shared");
+        assert!(item.index.get().is_none());
+        assert!(
+            item.lookup(empty.path(), None, &inputs.blobs, true)?
+                .is_none()
+        );
+        assert!(item.index.get().is_some());
+
+        let check = |repo: &Repository| plan(repo, &vm, root, &pipeline, options);
+        repo.tree[1].oid = "unread-change".into();
+        let report = check(&repo)?;
+        assert_eq!(report["jobs"]["observe"]["source"], "observed");
+        assert_eq!(report["jobs"]["observe"]["observed_files"], 1);
+        let extra = options.extras(job)?;
+        fs::write(&host_path, b"new")?;
+        assert!(options.extras(job).is_err());
+        let replacement = trace::Observer::load(Some(&host_path))?;
+        let updated = Options {
+            observer: Some(&replacement),
+            ..options
+        };
+        let report = plan(&repo, &vm, root, &pipeline, updated)?;
+        assert_eq!(report["jobs"]["observe"]["status"], "miss");
+
+        // A replacement after verification cannot affect the bytes sent.
+        let (mut host, mut guest) = UnixStream::pair()?;
+        transfer(&repo, &[], &BTreeMap::new(), &extra, &mut host)?;
+        let entries: Vec<Entry> = wire::recv(&mut guest)?;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].path, "deps/.zipci/observer");
+        assert!(entries[0].executable);
+        let mut bytes = [0; 3];
+        guest.read_exact(&mut bytes)?;
+        assert_eq!(&bytes, b"old");
+        repo.tree[0].oid = "read-change".into();
+        assert_eq!(check(&repo)?["jobs"]["observe"]["status"], "miss");
+        Ok(())
+    }
+
     struct Recorder(mpsc::Sender<String>);
     impl Executor for Recorder {
         fn identity(&self) -> &str {
@@ -1332,10 +1526,13 @@ cache = true
             &self,
             command: &str,
             _: Duration,
-            _: &Path,
+            out: &Path,
             _: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
         ) -> Result<wire::Reply> {
             self.0.send(command.into())?;
+            if command == trace::command("read-a") {
+                fs::write(out.join(".zipci-reads-v1"), r#"["src/a"]"#)?;
+            }
             Ok(wire::Reply {
                 code: i32::from(command == "fail"),
                 log: String::new(),
@@ -1372,7 +1569,14 @@ cache=true",
             state: root,
             scratch: root,
         };
-        let item = Prepared::new("a", &pipeline.jobs["a"], &recorder, &[], &BTreeMap::new())?;
+        let item = Prepared::new(
+            "a",
+            &pipeline.jobs["a"],
+            &recorder,
+            None,
+            &Inputs::default(),
+            &BTreeMap::new(),
+        )?;
         let lock = try_cache_lock(root, &item.key)?.unwrap();
         assert!(try_cache_lock(root, &item.key)?.is_none());
         thread::scope(|scope| -> Result<()> {
