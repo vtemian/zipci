@@ -26,6 +26,21 @@ zipci run --rev HEAD --profile "$profile" --state "$state" \
 
 Use new paths for the artifact directory and JSON report on each run. The report includes the commit, overall verdict, execution and hit counts, elapsed milliseconds and per-job results. Repeat with the same state to reuse successful cacheable jobs.
 
+### Benchmark your pipeline
+
+On a KVM worker, pick two reviewed commits and a profile that already contains the required tools. [The benchmark driver](scripts/benchmark.py) requires Python 3.11+ on the host. **It executes real jobs**, including any job with side effects. Select a deterministic test target when your workflow also deploys or publishes.
+
+```sh
+python3 scripts/benchmark.py --profile "$profile" --jobs 4 \
+  --rev HEAD~1 --repeats 3 --change HEAD
+```
+
+The driver pins each revision and checks the graph, then runs the baseline once with an empty result cache. It repeats that revision, runs each `--change` in order using the same state and removes the private temporary directory. Jobs with caching disabled still execute. Each JSON sample includes the commit, job count, hits, executions, runner time and wall time through CLI exit. Medians group the samples by phase.
+
+The host already has the Git objects, snapshot and tools. These measurements exclude fetch, scheduling delays before invocation and preflight checks. For a hosted comparison, also measure submission through completion from the same client. Keep test commands, input changes and cache state aligned. Record runner resources, check the test counts and report startup separately from execution.
+
+[The example pipeline](examples/benchmark.toml) runs the same test command as the `benchmark-tests` job in [GitHub Actions](.github/workflows/test.yml). It needs Git and Python 3.11+ inside the guest, plus an executable temporary directory. Run it from this checkout with `python3 scripts/benchmark.py --profile "$profile" --pipeline examples/benchmark.toml`. A fixed `--pipeline` overrides the tracked workflow for every revision. A full checkout on Actions and a selected workspace in ZipCI have different setup costs.
+
 ## Define a pipeline
 
 Commit one of `zipci.toml`, `zipci.yml` or `zipci.yaml` at the repository root. See [the TOML example](zipci.toml) or try this YAML pipeline.

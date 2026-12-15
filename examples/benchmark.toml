@@ -1,0 +1,4 @@
+[jobs.benchmark-tests]
+command = "python3 tests/test_benchmark.py"
+inputs = ["scripts/benchmark.py", "tests/test_benchmark.py"]
+cache = true
