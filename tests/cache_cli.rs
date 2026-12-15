@@ -146,7 +146,8 @@ cache=true
         Ok(serde_json::from_slice::<Value>(&output.stdout)?["jobs"].take())
     };
     let initial = plan(&[])?;
-    fs::copy(binary().get_program(), root.join("copy"))?;
+    // The installed binary may be sealed read-only. This fixture mutates its own bytes.
+    fs::write(root.join("copy"), fs::read(binary().get_program())?)?;
     let args = ["--observer", "copy"];
     assert_eq!(plan(&args)?, initial);
     // Seed valid empty results. A miss would attempt to launch the absent VM.

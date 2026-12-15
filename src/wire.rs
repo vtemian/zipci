@@ -32,7 +32,7 @@ pub struct Reply {
     pub log: String,
 }
 
-pub fn send<W: Write, T: Serialize>(out: &mut W, value: &T) -> Result<()> {
+pub fn send<W: Write + ?Sized, T: Serialize>(out: &mut W, value: &T) -> Result<()> {
     let v = serde_json::to_vec(value)?;
     ensure!(v.len() <= MAX_HEADER, "frame exceeds protocol limit");
     out.write_all(&(v.len() as u32).to_be_bytes())?;
@@ -102,7 +102,6 @@ pub fn receive_files<R: Read>(input: &mut R, root: &Path) -> Result<()> {
     }
     Ok(())
 }
-#[cfg(any(target_os = "linux", test))]
 pub fn send_files<W: Write>(out: &mut W, root: &Path) -> Result<()> {
     let entries = scan(root)?;
     send(out, &entries)?;

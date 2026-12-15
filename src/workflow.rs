@@ -40,6 +40,13 @@ struct Task {
     auto_inputs: Option<bool>,
     profile: Option<String>,
     bundles: Option<BTreeMap<String, String>>,
+    #[serde(
+        default,
+        deserialize_with = "crate::cases::nonempty",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    cases: Vec<crate::cases::Case>,
+    discover: Option<crate::cases::Discover>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -347,6 +354,8 @@ impl ActionJob {
             auto_inputs: None,
             profile: None,
             bundles: None,
+            cases: vec![],
+            discover: None,
         })
     }
 }

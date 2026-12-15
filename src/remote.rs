@@ -1,0 +1,527 @@
+//! One job per trusted worker process. The operator supplies the executable
+//! and profile paths. Only a profile name crosses the wire before verification.
+use crate::{
+    name_ok,
+    vm::{Executor, Profile},
+    wire::{self, Entry, Reply},
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs,
+    io::{self, BufWriter, Read, Write},
+    os::unix::process::CommandExt,
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
+
+const PROTOCOL: u32 = 1;
+const CACHED_PROTOCOL: u32 = 2;
+
+fn protocol(cache: Option<&str>) -> u32 {
+    if cache.is_some() {
+        CACHED_PROTOCOL
+    } else {
+        PROTOCOL
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Hello {
+    version: u32,
+    named: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+enum Response {
+    Ready { version: u32, identity: String },
+    Reply(Reply),
+    Error(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Job {
+    command: String,
+    timeout_ms: u64,
+}
+
+pub(crate) fn path_ok(s: &str) -> bool {
+    s.starts_with('/')
+        && s.len() <= 4096
+        && s[1..].split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+        })
+}
+
+// OpenSSH joins command arguments for the remote shell. Restrict its entire
+// command line to fixed flags and simple absolute paths, including in tests.
+pub fn validate(host: &str, program: &str, profile: &str, profiles: Option<&str>) -> Result<()> {
+    ensure!(
+        host.len() <= 253
+            && host
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && host
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
+        "invalid worker host alias"
+    );
+    ensure!(
+        path_ok(program) && path_ok(profile) && profiles.is_none_or(path_ok),
+        "worker paths must be simple absolute paths"
+    );
+    Ok(())
+}
+
+fn select(profile: &str, profiles: Option<&str>, named: Option<&str>) -> Result<Profile> {
+    let Some(name) = named else {
+        return Profile::load(Path::new(profile));
+    };
+    ensure!(name_ok(name), "invalid worker profile name");
+    let root =
+        Path::new(profiles.context("named worker profile requires --profiles")?).canonicalize()?;
+    let path = root.join(name).join("profile.toml").canonicalize()?;
+    ensure!(path.starts_with(&root), "worker profile outside --profiles");
+    Profile::load(&path)
+}
+
+// Validate the frame before forwarding it. No worker-side source checkout or
+// input staging is needed. The guest still validates its own input stream.
+fn relay(input: &mut impl Read, guest: &mut impl Write) -> Result<()> {
+    let entries: Vec<Entry> = wire::recv(input)?;
+    wire::validate_entries(&entries)?;
+    let len = entries.iter().map(|e| e.size).sum();
+    wire::send(guest, &entries)?;
+    ensure!(
+        io::copy(&mut input.take(len), guest)? == len,
+        "truncated worker input"
+    );
+    Ok(())
+}
+
+fn serve(
+    profile: &str,
+    profiles: Option<&str>,
+    cache: Option<&str>,
+    input: &mut impl Read,
+    output: &mut impl Write,
+) -> Result<()> {
+    let hello: Hello = wire::recv(input)?;
+    let version = protocol(cache);
+    ensure!(hello.version == version, "worker protocol mismatch");
+    let vm = select(profile, profiles, hello.named.as_deref())?;
+    wire::send(
+        output,
+        &Response::Ready {
+            version,
+            identity: vm.identity().to_owned(),
+        },
+    )?;
+    output.flush()?;
+
+    let job: Job = wire::recv(input)?;
+    ensure!(
+        (1..=128 * 1024).contains(&job.command.len()),
+        "invalid worker command"
+    );
+    ensure!(
+        (1..=86_400_000).contains(&job.timeout_ms),
+        "invalid worker timeout"
+    );
+    let deadline = Instant::now() + Duration::from_millis(job.timeout_ms);
+    let batch = cache
+        .map(|root| crate::input_cache::receive(Path::new(root), input, output))
+        .transpose()?;
+    let stage = tempfile::Builder::new().prefix("zipci-worker-").tempdir()?;
+    let out = stage.path().join("outputs");
+    fs::create_dir(&out)?;
+    let reply = vm.execute(
+        &job.command,
+        deadline.saturating_duration_since(Instant::now()),
+        &out,
+        &mut |guest| match &batch {
+            Some(batch) => batch.relay(guest),
+            None => relay(input, guest),
+        },
+    )?;
+    let success = reply.code == 0;
+    wire::send(output, &Response::Reply(reply))?;
+    if success {
+        wire::send_files(output, &out)?;
+    }
+    output.flush()?;
+    Ok(())
+}
+
+pub fn worker(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let (mut profile, mut profiles, mut cache) = (None, None, None);
+    while let Some(flag) = args.next() {
+        let slot = match flag.as_str() {
+            "--profile" => &mut profile,
+            "--profiles" => &mut profiles,
+            "--input-cache" => &mut cache,
+            _ => bail!("unknown worker option {flag}"),
+        };
+        let value = args.next().context("missing worker path")?;
+        ensure!(
+            path_ok(&value),
+            "worker paths must be simple absolute paths"
+        );
+        ensure!(
+            slot.replace(value).is_none(),
+            "duplicate worker option {flag}"
+        );
+    }
+    let profile = profile.context("worker requires --profile FILE")?;
+    let mut output = BufWriter::new(io::stdout().lock());
+    let result = serve(
+        &profile,
+        profiles.as_deref(),
+        cache.as_deref(),
+        &mut io::stdin().lock(),
+        &mut output,
+    );
+    if let Err(e) = &result {
+        let _ = wire::send(
+            &mut output,
+            &Response::Error(e.to_string().chars().take(1024).collect()),
+        );
+        let _ = output.flush();
+    }
+    result
+}
+
+pub struct Remote<'a> {
+    pub host: &'a str,
+    pub program: &'a str,
+    pub profile: &'a str,
+    pub profiles: Option<&'a str>,
+    pub input_cache: Option<&'a str>,
+    pub named: Option<&'a str>,
+    pub identity: &'a str,
+}
+
+impl Remote<'_> {
+    fn process(&self) -> Result<Command> {
+        validate(self.host, self.program, self.profile, self.profiles)?;
+        if let Some(name) = self.named {
+            ensure!(
+                name_ok(name) && self.profiles.is_some(),
+                "invalid or unavailable named worker profile"
+            );
+        }
+        let mut cmd = if self.host == "local" {
+            Command::new(self.program)
+        } else {
+            let mut ssh = Command::new("ssh");
+            ssh.args([
+                "-T",
+                "-a",
+                "-x",
+                "-e",
+                "none",
+                "-oBatchMode=yes",
+                "-oStrictHostKeyChecking=yes",
+                "-oUpdateHostKeys=no",
+                "-oClearAllForwardings=yes",
+                "-oTunnel=no",
+                "-oControlMaster=no",
+                "-oControlPath=none",
+                "-oPermitLocalCommand=no",
+                "-oConnectionAttempts=1",
+                "-oConnectTimeout=10",
+                "--",
+                self.host,
+                self.program,
+            ]);
+            ssh
+        };
+        cmd.args(["worker", "--profile", self.profile]);
+        if let Some(root) = self.profiles {
+            cmd.args(["--profiles", root]);
+        }
+        if let Some(path) = self.input_cache {
+            ensure!(path_ok(path), "invalid worker input cache path");
+            cmd.args(["--input-cache", path]);
+        }
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .process_group(0);
+        Ok(cmd)
+    }
+
+    fn exchange(
+        &self,
+        input: &mut impl Read,
+        mut output: impl Write,
+        command: &str,
+        deadline: Instant,
+        out: &Path,
+        send_inputs: &mut dyn FnMut(&mut dyn Write) -> Result<()>,
+    ) -> Result<Reply> {
+        wire::send(
+            &mut output,
+            &Hello {
+                version: protocol(self.input_cache),
+                named: self.named.map(str::to_owned),
+            },
+        )?;
+        output.flush()?;
+        match wire::recv(input).context("worker handshake failed")? {
+            Response::Ready { version, identity } => {
+                ensure!(
+                    version == protocol(self.input_cache),
+                    "worker protocol mismatch"
+                );
+                ensure!(
+                    identity == self.identity,
+                    "worker profile identity mismatch"
+                );
+            }
+            Response::Error(e) => bail!("worker handshake: {e}"),
+            _ => bail!("expected worker handshake"),
+        }
+        let timeout_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis() as u64;
+        ensure!(timeout_ms > 0, "worker handshake timed out");
+        wire::send(
+            &mut output,
+            &Job {
+                command: command.to_owned(),
+                timeout_ms,
+            },
+        )?;
+        if self.input_cache.is_some() {
+            crate::input_cache::send(input, &mut output, send_inputs)
+                .context("negotiating worker input cache")?;
+        } else {
+            send_inputs(&mut output)?;
+        }
+        output.flush()?;
+        drop(output);
+        let reply = match wire::recv(input).context("missing worker reply")? {
+            Response::Reply(reply) => reply,
+            Response::Error(e) => bail!("worker execution failed: {e}"),
+            _ => bail!("expected worker reply"),
+        };
+        if reply.code == 0 {
+            wire::receive_files(input, out)?;
+        }
+        ensure!(
+            input.read(&mut [0])? == 0,
+            "unexpected trailing worker data"
+        );
+        Ok(reply)
+    }
+
+    pub fn execute(
+        &self,
+        command: &str,
+        timeout: Duration,
+        out: &Path,
+        send_inputs: &mut dyn FnMut(&mut dyn Write) -> Result<()>,
+    ) -> Result<Reply> {
+        ensure!(
+            (1..=86_400_000).contains(&timeout.as_millis()),
+            "invalid worker timeout"
+        );
+        let deadline = Instant::now() + timeout;
+        let mut child = self.process()?.spawn().context("start worker transport")?;
+        let stdin = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        thread::scope(|scope| {
+            let (done, rx) = mpsc::channel();
+            let guard = scope.spawn(move || supervise(child, deadline, rx));
+            let result = self.exchange(
+                &mut stdout,
+                BufWriter::new(stdin),
+                command,
+                deadline,
+                out,
+                send_inputs,
+            );
+            let _ = done.send(result.is_ok());
+            let status = guard
+                .join()
+                .map_err(|_| anyhow::anyhow!("worker watchdog panicked"))??;
+            let reply = result?;
+            ensure!(status.success(), "worker transport exited with {status}");
+            Ok(reply)
+        })
+    }
+}
+
+// Own the child independently of blocking input or output. Never wait with
+// a mutex held. Poll only after stdout has closed, in case the worker stalls
+// between its final write and exit. On failure there is no automatic replay.
+fn supervise(mut child: Child, deadline: Instant, rx: mpsc::Receiver<bool>) -> Result<ExitStatus> {
+    let remaining = || deadline.saturating_duration_since(Instant::now());
+    let timeout = match rx.recv_timeout(remaining()) {
+        Ok(true) => loop {
+            if let Some(status) = child.try_wait()? {
+                return Ok(status);
+            }
+            if remaining().is_zero() {
+                break true;
+            }
+            thread::sleep(remaining().min(Duration::from_millis(1)));
+        },
+        Err(mpsc::RecvTimeoutError::Timeout) => true,
+        Ok(false) | Err(mpsc::RecvTimeoutError::Disconnected) => false,
+    };
+    // SAFETY: this unreaped child leads a private process group created by
+    // process_group(0). Also stop a local worker's VMM on cancellation.
+    unsafe {
+        libc::kill(-(child.id() as i32), libc::SIGKILL);
+    }
+    let _ = child.kill();
+    let status = child.wait()?;
+    ensure!(!timeout, "worker transport timed out");
+    Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn remote() -> Remote<'static> {
+        Remote {
+            host: "builder-1",
+            program: "/opt/zipci/bin/zipci",
+            profile: "/images/default/profile.toml",
+            profiles: Some("/images"),
+            input_cache: None,
+            named: Some("test"),
+            identity: "expected",
+        }
+    }
+
+    #[test]
+    fn only_fixed_flags_and_operator_paths_reach_ssh() -> Result<()> {
+        let config = remote();
+        for host in ["", "-option", "name@host", "host/other", "host\n"] {
+            assert!(validate(host, config.program, config.profile, None).is_err());
+        }
+        for path in [
+            "zipci",
+            "/bin/../zipci",
+            "/bad path",
+            "/a;cmd",
+            "/$(cmd)",
+            "/a'/b",
+        ] {
+            assert!(validate("local", path, config.profile, None).is_err());
+            assert!(validate("worker", config.program, config.profile, Some(path)).is_err());
+        }
+        let cmd = config.process()?;
+        assert_eq!(cmd.get_program(), "ssh");
+        let args: Vec<_> = cmd.get_args().map(|s| s.to_str().unwrap()).collect();
+        for required in [
+            "-T",
+            "-a",
+            "-x",
+            "-oStrictHostKeyChecking=yes",
+            "-oBatchMode=yes",
+            "-oClearAllForwardings=yes",
+        ] {
+            assert!(args.contains(&required));
+        }
+        assert!(!args.contains(&"test"));
+        let local = Remote {
+            host: "local",
+            ..config
+        }
+        .process()?;
+        assert_eq!(local.get_program(), config.program);
+        Ok(())
+    }
+
+    #[test]
+    fn mismatched_profile_stops_before_command_or_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut reply = vec![];
+        wire::send(
+            &mut reply,
+            &Response::Ready {
+                version: PROTOCOL,
+                identity: "wrong".into(),
+            },
+        )?;
+        let mut sent = vec![];
+        let error = remote()
+            .exchange(
+                &mut &reply[..],
+                &mut sent,
+                "must stay local",
+                Instant::now() + Duration::from_secs(5),
+                dir.path(),
+                &mut |_| panic!("sent inputs"),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("profile identity mismatch"));
+        let mut bytes = &sent[..];
+        let hello: Hello = wire::recv(&mut bytes)?;
+        assert_eq!(hello.named.as_deref(), Some("test"));
+        assert!(bytes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn malformed_input_is_rejected_before_forwarding() -> Result<()> {
+        for (path, size) in [("../escape", 1), ("src/a", wire::MAX_BYTES + 1)] {
+            let mut input = vec![];
+            wire::send(
+                &mut input,
+                &[Entry {
+                    path: path.into(),
+                    size,
+                    executable: false,
+                }],
+            )?;
+            let mut guest = vec![];
+            assert!(relay(&mut &input[..], &mut guest).is_err());
+            assert!(guest.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn worker_profile_name_cannot_escape_operator_directory() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("profiles");
+        fs::create_dir_all(dir.join("valid"))?;
+        let body = format!(
+            "id='{}'\nfirecracker='fc'\nsnapshot='s'\nmemory='m'\nrootfs='r'",
+            "b".repeat(64)
+        );
+        fs::write(dir.join("valid/profile.toml"), &body)?;
+        fs::write(root.path().join("profile.toml"), body)?;
+        std::os::unix::fs::symlink(root.path(), dir.join("escape"))?;
+        let profiles = dir.to_str();
+        assert!(select("unused", profiles, Some("valid")).is_ok());
+        assert!(select("unused", profiles, Some("..")).is_err());
+        assert!(select("unused", profiles, Some("escape")).is_err());
+        assert!(select("unused", None, Some("valid")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn deadline_cancels_stalled_process() -> Result<()> {
+        let child = Command::new("sleep").arg("10").process_group(0).spawn()?;
+        let (_tx, rx) = mpsc::channel();
+        let error = supervise(child, Instant::now(), rx).unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        Ok(())
+    }
+}

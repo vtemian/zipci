@@ -88,6 +88,101 @@ TOML uses `[jobs.build]` and `command`. YAML uses `tasks` and `run`. Each job ru
 
 `--jobs` sets a slot budget of 1–64, default 2. A job costs one slot unless it sets `slots`. A larger job can take the entire budget. The scheduler prefers higher `priority`, then the longest estimated remaining chain of dependent jobs. It learns durations from successful executions in local state. Unknown durations appear as `estimate_ms: 0` in plans. Scheduling hints leave cache keys unchanged and provide no resource isolation.
 
+### Cache individual tests
+
+Use `cases` for named tests or `discover` for tracked test files. Each member gets a separate cache entry, workspace and result. A miss restores one VM. Choose cases for expensive, independently runnable tests. When setup dominates, keep related tests in the same file or shard.
+
+```toml
+[jobs.unit]
+cache = true
+inputs = ["src", "tests/__init__.py"]
+command = 'python -m unittest "$ZIPCI_TEST"'
+cases = [
+    { name = "parse", test = "tests.test_parse.Parser.test_empty", inputs = ["tests/test_parse.py"] },
+    { name = "write", test = "tests.test_write.Writer.test_new", inputs = ["tests/test_write.py"] },
+]
+
+[jobs.verify]
+inputs = []
+needs = ["unit"]
+command = 'echo "Both tests passed"'
+```
+
+ZipCI exports the selector as `ZIPCI_TEST`. Quote it as one argument. Use a runner that fails when a selector matches nothing, or verify its output explicitly. ZipCI checks that the command references the variable and relies on its exit status. It cannot infer whether a test framework actually selected a test.
+
+- `zipci check` validates the expanded graph. `--target unit` selects both members. `--target unit__parse` selects one. Each selection includes its prerequisites.
+- Shared inputs belong to the suite. Add the test file and any private fixtures to each case. Changing a common module can rerun every member. When two cases read the same test file, editing that file invalidates both. Changing just one selector leaves its sibling eligible for reuse.
+- A downstream `needs = ["unit"]` waits for every member. Outputs are available under `$ZIPCI_DEPS/unit__parse` and `$ZIPCI_DEPS/unit__write`. Reports and plans include a `suites` map for expanded jobs.
+- Keep case names stable. Explicit identifiers take the form `suite__case`, with at most 64 letters, digits, hyphens or underscores. The limit is 256 job definitions and 4,096 jobs after expansion.
+
+For automatic discovery, this YAML creates one job per tracked file matching the literal suffix anywhere under `tests` at the selected Git revision. The selector is the repository-relative file path, which ZipCI includes in the job's inputs. Generated identifiers include a path hash, so adding a file leaves the other names stable.
+
+```yaml
+tasks:
+  unit:
+    cache: true
+    inputs: [src, tests/conftest.py]
+    discover: {dir: tests, suffix: ".spec.py"}
+    run: 'python -m pytest -q -- "$ZIPCI_TEST"'
+```
+
+Use either `cases` or `discover`. Empty suites fail validation. YAML defaults to the full tree, so specify common inputs explicitly. Include all configuration, fixtures and support files needed for representative results. The fixed-selector history comparison script understands explicit cases and rejects dynamic discovery.
+
+### Distribute jobs over SSH
+
+The coordinator reads Git, resolves the graph, checks the cache, schedules misses and stores verified outputs. Each miss opens one SSH session, checks the worker's snapshot identity and streams the selected files to Firecracker. A warm run needs no worker connections. The coordinator can run on macOS or Linux. Workers require Linux KVM, a compatible snapshot and the same ZipCI release.
+
+1. Provision the [snapshot](#snapshot-recipe-2026-12-15) on each compatible host. Use a dedicated, unprivileged worker account with KVM access. Verify the sealed files and protect them against replacement. Copy the trusted profile manifest to the coordinator. It only needs the manifest for remote jobs.
+2. Configure SSH aliases, identities and known host keys on the coordinator. Use simple aliases such as `ci-east`, with the username in SSH config. Verify batch access before submitting work. Keep the worker inventory and SSH configuration under operator control, outside the checkout.
+3. Save a private TOML inventory, for example `/etc/zipci/workers.toml`.
+
+```toml
+[[workers]]
+name = "east"
+host = "ci-east"
+program = "/usr/local/bin/zipci"
+profile = "/srv/zipci/base/profile.toml"
+slots = 4
+
+[[workers]]
+name = "west"
+host = "ci-west"
+program = "/usr/local/bin/zipci"
+profile = "/srv/zipci/base/profile.toml"
+slots = 4
+```
+
+```sh
+umask 077
+zipci run --workers /etc/zipci/workers.toml \
+  --profile /etc/zipci/base/profile.toml \
+  --state "$HOME/.cache/zipci/example" --report first.json
+```
+
+Run a disposable end-to-end check with `python3 scripts/worker-smoke.py --workers /etc/zipci/workers.toml --profile /etc/zipci/base/profile.toml`. It discovers two test files, checks artifact transfer to a dependent job, verifies a warm replay and edits a single file. The guest needs `cat` and `sort`.
+
+With a pool, the default global budget is the sum of worker slots up to 64. Use `--jobs` to cap it. Each job must fit a single worker. Reservations last through output receipt and cache publication. A worker name appears on executed and failed jobs in the report. The reserved host `local` invokes the given worker program directly on the coordinator, still using Firecracker. Omit `--workers` for the in-process executor. The [benchmark tool](scripts/benchmark.py) accepts `--workers` and defaults to two slots unless you pass `--jobs`.
+
+For named snapshots, supply `--profiles DIR` on the coordinator and `profiles = "/srv/zipci/profiles"` on each eligible worker. Each configured directory must contain the same named manifests. A worker without `profiles` only receives default-profile jobs. With `auto_inputs`, use `--observer FILE` to provide a pinned Linux guest executable when the coordinator binary is incompatible. The coordinator also supplies pinned bundles. Writable disks require worker scratch space on the same reflink-capable filesystem.
+
+**Trust boundary.** Only use workers trusted with all selected source, artifacts and results. SSH uses strict host-key checking, batch mode and no forwarding. ZipCI checks the declared snapshot fingerprint and disk/network policy before transmitting the command or source. Provisioning must verify actual image bytes. Program and profile paths must be simple absolute paths without spaces or shell syntax. The worker command uses binary standard input and output, so keep login banners and wrapper diagnostics off standard output.
+
+A failed connection, mismatched profile or truncated transfer fails the job. The coordinator never resubmits an uncertain execution. Inspect a disconnected worker before rerunning side effects. Keep host-level limits on each worker. Slot budgets apply per coordinator invocation and cannot prevent oversubscription across separate invocations. Each miss pays for a fresh SSH session and file transfer. Benchmark your actual network and test durations before distributing small jobs.
+
+#### Reuse inputs on a worker
+
+For a high-latency link or large shared files, add this optional entry to each applicable `[[workers]]` block.
+
+```toml
+input_cache = "/var/lib/zipci/example/inputs"
+```
+
+Create the directory on the worker first, owned by its service account with mode `0700`. Use a separate directory for each repository and trust boundary. The directory retains private source, dependency artifacts, observers and bundles by content hash. Protect the parent directories and monitor disk usage. There is no automatic eviction. Remove obsolete entries only while that worker is idle.
+
+On a result miss, the coordinator hashes the input files and sends a manifest. The worker requests missing SHA-256 blobs and verifies bytes before passing the files to the guest. Different jobs can reuse identical content, including a common file with different executable permissions. A corrupt blob fails the run. The job still runs in a fresh VM even if all its input files are present. A result hit bypasses this exchange entirely.
+
+This option trades local hashing and temporary disk space for lower network traffic. Budget for the full input set in temporary storage on the coordinator and worker. The default streams files without retaining them on the worker. Compare the two modes with fresh result caches and inspect the transfer byte counts in the run log.
+
 ### Profiles and pinned files
 
 `--profile FILE` sets the required default snapshot. Add `--profiles DIR` to allow named profiles. A job with `profile = "build"` in TOML or `profile: build` in YAML selects `DIR/build/profile.toml`. Treat the directory as an administrator-controlled allowlist.

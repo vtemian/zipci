@@ -29,6 +29,7 @@ assert Path(args["--profile"]).read_text() == "private-profile"
 if "--pipeline" in args:
     assert Path(args["--profiles"]).is_dir() and Path(args["--bundles"]).is_dir()
     assert args["--jobs"] == "4"
+    assert args["--workers"] == "worker inventory"
     assert args["--observer"] == "observer binary"
 assert "--shared-cache" not in args
 state, report = Path(args["--state"]), Path(args["--report"])
@@ -100,7 +101,7 @@ class Benchmark(unittest.TestCase):
 
     def test_baseline_repeats_and_ordered_changes(self):
         out = self.invoke("--pipeline", "pipeline file", "--target", "private-job",
-                          "--jobs", "4", "--observer", "observer binary", "--profiles", ".", "--bundles", str(self.root),
+                          "--jobs", "4", "--workers", "worker inventory", "--observer", "observer binary", "--profiles", ".", "--bundles", str(self.root),
                           "--repeats", "2", "--change", "HEAD", "--change", "HEAD~1")
         rows = out["samples"]
         self.assertEqual([x["phase"] for x in rows],

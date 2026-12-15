@@ -46,6 +46,7 @@ class Compare(unittest.TestCase):
         self.assertEqual(result.returncode == 0, success, result.stderr)
         if success:
             return json.loads(result.stdout)
+        return result.stderr
 
     def test_literal_boundaries_rename_and_empty_commit(self):
         (self.repo / "src-other").write_text("b")
@@ -76,6 +77,75 @@ class Compare(unittest.TestCase):
         result = self.compare()
         self.assertEqual(result["first_parent_changes"], 1)
         self.assertEqual(result["candidate"]["by_job"]["build"], 1)
+
+    def test_cases_inherit_inputs_and_match_after_expansion(self):
+        manifest = (
+            '[jobs.unit]\ncommand="test -n $ZIPCI_TEST"\ncache=true\ninputs=["shared"]\n'
+            'cases=[{name="a",test="pkg.a",inputs=["src/a","shared"]},'
+            '{name="b",test="pkg.b",inputs=["src/b"]}]\n'
+        )
+        self.before.write_text(manifest)
+        self.after.write_text(manifest)
+        (self.repo / "src/a").write_text("edit")
+        self.commit()
+        self.git("mv", "src/a", "src/b")
+        self.commit()
+        (self.repo / "shared").write_text("both")
+        self.commit()
+        info = self.compare("--details")
+        self.assertEqual(info["candidate"]["jobs"], 2)
+        self.assertEqual(info["candidate"]["by_job"], {"unit__a": 3, "unit__b": 2})
+        self.assertEqual(info["candidate"]["changes_touching_all"], 2)
+        rename = self.git("rev-parse", "HEAD^").decode().strip()
+        self.assertEqual(info["changes"][rename]["candidate"], ["unit__a", "unit__b"])
+        filtered = self.compare("--prefix", "unit__b")
+        self.assertEqual(filtered["baseline"]["by_job"], {"unit__b": 2})
+
+    def test_case_errors_and_dynamic_discovery(self):
+        self.commit()
+        for fields, message in [
+            ('cases=[]', "nonempty list"),
+            ('cases=[{name="a",test="pkg.a",inputs=["../escape"]}]', "invalid input path"),
+            ('cases=[{name="a",test="pkg.a",inputs="src"}]', "case input list"),
+            ('cases=[{test="pkg.a"}]', "named case"),
+            ('cases=[{name="a",test="pkg.a"},{name="a",test="pkg.b"}]', "duplicate expanded job"),
+            ('cases=[{name="a",test="pkg.a"}]\n[jobs.unit__a]\ninputs=[]\ncommand="x"',
+             "duplicate expanded job"),
+            ('discover={dir="src",suffix=".py"}', "Use explicit cases"),
+        ]:
+            with self.subTest(fields=fields):
+                self.after.write_text(
+                    '[jobs.unit]\ncommand="test -n $ZIPCI_TEST"\ncache=true\ninputs=[]\n' + fields
+                )
+                self.assertIn(message, self.compare(success=False))
+
+    def test_yaml_cases_and_discovery(self):
+        try:
+            import yaml  # noqa: F401
+        except ImportError:
+            self.skipTest("PyYAML is optional")
+        self.after = self.root / "pipeline.yaml"
+        self.after.write_text("""tasks:
+  unit:
+    run: "test -n $ZIPCI_TEST"
+    cache: true
+    inputs: []
+    cases:
+      - {name: a, test: pkg.a, inputs: [src/a]}
+      - {name: b, test: pkg.b, inputs: [src/b]}
+      - {name: common, test: pkg.common}
+  full:
+    run: "test -n $ZIPCI_TEST"
+    cache: true
+    cases:
+      - {name: c, test: pkg.c, inputs: [src/b]}
+""")
+        (self.repo / "src/a").write_text("edit")
+        self.commit()
+        self.assertEqual(self.compare()["candidate"]["by_job"],
+                         {"unit__a": 1, "unit__b": 0, "unit__common": 0, "full__c": 1})
+        self.after.write_text("tasks: {unit: {run: x, discover: {dir: src, suffix: .py}}}")
+        self.assertIn("discover", self.compare(success=False))
 
     def test_yaml_default_scope(self):
         try:

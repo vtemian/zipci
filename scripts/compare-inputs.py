@@ -31,6 +31,30 @@ def changes(repo, rev, count):
         yield child, [name.decode() for name in names.split(b"\0") if name]
 
 
+def job_inputs(name, spec, yaml_input):
+    """Expand fixed case selectors before filtering on the generated job names."""
+    if "discover" in spec:
+        raise ValueError(f"{name}: discover can change the job set across commits. "
+                         "Use explicit cases for a fixed input comparison.")
+    inputs = spec.get("inputs", ["."] if yaml_input else None)
+    if not isinstance(inputs, list):
+        raise ValueError(f"{name}: expected an input list")
+    if "cases" not in spec:
+        yield name, inputs
+        return
+    cases = spec["cases"]
+    if not isinstance(cases, list) or not cases:
+        raise ValueError(f"{name}: expected a nonempty list of cases")
+    for case in cases:
+        if not isinstance(case, dict) or not isinstance(case.get("name"), str) or not case["name"]:
+            raise ValueError(f"{name}: expected a named case")
+        expanded = f"{name}__{case['name']}"
+        extra = case.get("inputs", [])
+        if not isinstance(extra, list):
+            raise ValueError(f"{expanded}: expected a case input list")
+        yield expanded, inputs + extra
+
+
 class Projection:
     def __init__(self, path, prefix):
         data = path.read_bytes()
@@ -53,21 +77,21 @@ class Projection:
         self.index = defaultdict(set)
         self.counts = {}
         self.any = self.all = 0
-        for name, spec in jobs.items():
-            if not isinstance(name, str) or not isinstance(spec, dict):
+        for job, spec in jobs.items():
+            if not isinstance(job, str) or not isinstance(spec, dict):
                 raise ValueError(f"{path}: expected named jobs")
-            if not name.startswith(prefix):
-                continue
-            inputs = spec.get("inputs", ["."] if yaml_input else None)
-            if not isinstance(inputs, list):
-                raise ValueError(f"{name}: expected an input list")
-            self.counts[name] = 0
-            for selector in inputs:
-                if not isinstance(selector, str) or (
-                    selector != "." and any(p in ("", ".", "..") for p in selector.split("/"))
-                ):
-                    raise ValueError(f"{name}: invalid input path")
-                self.index[selector].add(name)
+            for name, inputs in job_inputs(job, spec, yaml_input):
+                if not name.startswith(prefix):
+                    continue
+                if name in self.counts or (name != job and name in jobs):
+                    raise ValueError(f"{path}: duplicate expanded job {name}")
+                self.counts[name] = 0
+                for selector in inputs:
+                    if not isinstance(selector, str) or (
+                        selector != "." and any(p in ("", ".", "..") for p in selector.split("/"))
+                    ):
+                        raise ValueError(f"{name}: invalid input path")
+                    self.index[selector].add(name)
         if not self.counts:
             raise ValueError(f"{path}: no jobs match the selected prefix")
 
@@ -98,7 +122,7 @@ def main():
     parser.add_argument("--repo", type=Path, default=Path("."))
     parser.add_argument("--rev", default="HEAD")
     parser.add_argument("--count", type=int, default=100)
-    parser.add_argument("--prefix", default="", help="select job names starting with this string")
+    parser.add_argument("--prefix", default="", help="select expanded job names starting with this string")
     parser.add_argument("--details", action="store_true", help="include matching jobs by commit")
     args = parser.parse_args()
     if not 1 <= args.count <= 10000:

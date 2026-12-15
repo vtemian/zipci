@@ -1,11 +1,15 @@
+mod cases;
 mod history;
 mod hook;
+mod input_cache;
 mod merkle;
 mod observe;
+mod remote;
 mod store;
 mod trace;
 mod vm;
 mod wire;
+mod workers;
 mod workflow;
 
 use anyhow::{Context, Result, ensure};
@@ -16,7 +20,6 @@ use std::{
     env, fs,
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
-    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
     sync::{OnceLock, mpsc},
@@ -31,7 +34,7 @@ use wire::{Entry, mix, path_ok};
 struct Pipeline {
     jobs: BTreeMap<String, Job>,
 }
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Job {
     command: String,
@@ -51,6 +54,13 @@ struct Job {
     auto_inputs: bool,
     #[serde(default)]
     bundles: BTreeMap<String, String>,
+    #[serde(
+        default,
+        deserialize_with = "crate::cases::nonempty",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    cases: Vec<crate::cases::Case>,
+    discover: Option<crate::cases::Discover>,
 }
 fn one_slot() -> usize {
     1
@@ -79,6 +89,11 @@ impl Pipeline {
             !p.jobs.is_empty() && p.jobs.len() <= 256,
             "expected 1–256 jobs"
         );
+        p.validate()?;
+        Ok(p)
+    }
+    fn validate(&self) -> Result<()> {
+        let p = self;
         for (name, j) in &p.jobs {
             if let Some(profile) = &j.profile {
                 ensure!(name_ok(profile), "{name}: invalid profile name");
@@ -119,7 +134,7 @@ impl Pipeline {
             }
         }
         p.order()?;
-        Ok(p)
+        Ok(())
     }
     fn order(&self) -> Result<Vec<&str>> {
         let mut order = vec![];
@@ -353,7 +368,7 @@ fn transfer(
     blobs: &[&Blob],
     needs: &BTreeMap<String, Product>,
     extra: &[(Entry, Source<'_>)],
-    s: &mut UnixStream,
+    s: &mut dyn Write,
 ) -> Result<()> {
     let mut files = extra.to_vec();
     for blob in blobs {
@@ -462,6 +477,8 @@ struct Options<'a> {
     bundles: Option<&'a Path>,
     report: Option<&'a Path>,
     profiles: Option<&'a BTreeMap<String, Profile>>,
+    pool: Option<&'a workers::Pool>,
+    suites: Option<&'a BTreeMap<String, Vec<String>>>,
 }
 impl<'a> Options<'a> {
     fn executor(&self, job: &Job, default: &'a dyn Executor) -> Result<&'a dyn Executor> {
@@ -705,7 +722,11 @@ fn plan(
             }),
         );
     }
-    Ok(serde_json::json!({"commit":repo.commit,"jobs":jobs}))
+    let mut report = serde_json::json!({"commit":repo.commit,"jobs":jobs});
+    if let Some(suites) = options.suites {
+        report["suites"] = serde_json::to_value(suites)?;
+    }
+    Ok(report)
 }
 
 impl Run<'_> {
@@ -716,6 +737,7 @@ impl Run<'_> {
         inputs: &[&Blob],
         item: Prepared,
         _lock: Option<File>,
+        worker: Option<&workers::Worker>,
     ) -> Result<Product> {
         let t = Instant::now();
         let cache_dir = item.path(self.state);
@@ -732,12 +754,17 @@ impl Run<'_> {
             .tempdir_in(self.scratch)?;
         let output = stage.path().join("outputs");
         fs::create_dir(&output)?;
-        let reply = self.options.executor(job, self.vm)?.execute(
-            &command,
-            Duration::from_secs(job.timeout_secs),
-            &output,
-            &mut |s| transfer(self.repo, inputs, &deps, &extras, s),
-        )?;
+        let executor = self.options.executor(job, self.vm)?;
+        let timeout = Duration::from_secs(job.timeout_secs);
+        let mut send = |s: &mut dyn Write| transfer(self.repo, inputs, &deps, &extras, s);
+        let reply = if let Some(w) = worker {
+            eprintln!("{n}: worker {}", w.name);
+            w.bind(job.profile.as_deref(), executor.identity())
+                .execute(&command, timeout, &output, &mut send)
+                .with_context(|| format!("worker {}", w.name))?
+        } else {
+            executor.execute(&command, timeout, &output, &mut |s| send(s))?
+        };
         let log: String = reply
             .log
             .chars()
@@ -819,6 +846,7 @@ impl Run<'_> {
             let started = Instant::now();
             let mut report = BTreeMap::new();
             let mut occupied = 0;
+            let mut capacity = workers::Capacity::new(self.options.pool);
             let mut failed = None;
             let mut blocked = BTreeMap::<&String, Prepared>::new();
             let mut launched = 0;
@@ -831,11 +859,20 @@ impl Run<'_> {
                 // ready jobs runnable, even with a single execution slot.
                 let mut visited = BTreeSet::new();
                 while occupied < max && failed.is_none() {
-                    let Some(&choice @ (_, next)) = waiting.iter().find(|&&(_, n)| {
-                        !visited.contains(n)
-                            && pipeline.jobs[n].slots.min(max) <= max - occupied
-                            && pipeline.jobs[n].needs.iter().all(|d| done.contains_key(d))
-                    }) else {
+                    let Some((choice @ (_, next), index)) =
+                        waiting.iter().find_map(|&candidate @ (_, n)| {
+                            let j = &pipeline.jobs[n];
+                            if visited.contains(n)
+                                || j.slots.min(max) > max - occupied
+                                || !j.needs.iter().all(|d| done.contains_key(d))
+                            {
+                                return None;
+                            }
+                            capacity
+                                .available(j.slots, j.profile.is_some())
+                                .map(|i| (candidate, i))
+                        })
+                    else {
                         break;
                     };
                     visited.insert(next);
@@ -893,12 +930,20 @@ impl Run<'_> {
                     }
                     waiting.remove(&choice);
                     let send = send.clone();
+                    let worker = capacity.reserve(index, job.slots);
                     scope.spawn(move || {
                         let scheduled = started.elapsed();
                         let result = self
-                            .job(next, job, &inputs.blobs, item, lock)
+                            .job(next, job, &inputs.blobs, item, lock, worker)
                             .with_context(|| format!("job {next}"));
-                        let _ = send.send((next, result, scheduled, started.elapsed()));
+                        let _ = send.send((
+                            next,
+                            result,
+                            scheduled,
+                            started.elapsed(),
+                            index,
+                            worker.map(|w| w.name.as_str()),
+                        ));
                     });
                     occupied += job.slots.min(max);
                     launched += 1;
@@ -910,7 +955,7 @@ impl Run<'_> {
                     }
                     break;
                 }
-                let (name, result, begin, end) =
+                let (name, result, begin, end, index, worker) =
                     if occupied < max && !blocked.is_empty() && failed.is_none() {
                         match receive.recv_timeout(RETRY) {
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -920,7 +965,17 @@ impl Run<'_> {
                         receive.recv()?
                     };
                 occupied -= pipeline.jobs[name].slots.min(max);
-                report.insert(name.clone(),serde_json::json!({"status":if result.is_ok(){"executed"}else{"failed"},"start_ms":begin.as_millis(),"elapsed_ms":(end-begin).as_millis(),"digest":result.as_ref().ok().map(|p|&p.digest)}));
+                capacity.release(index, pipeline.jobs[name].slots);
+                let mut row = serde_json::json!({
+                    "status": if result.is_ok() {"executed"} else {"failed"},
+                    "start_ms": begin.as_millis(),
+                    "elapsed_ms": (end-begin).as_millis(),
+                    "digest": result.as_ref().ok().map(|p|&p.digest)
+                });
+                if let Some(worker) = worker {
+                    row["worker"] = worker.into();
+                }
+                report.insert(name.clone(), row);
                 match result {
                     Ok(product) => {
                         done.insert(name.clone(), product);
@@ -932,10 +987,16 @@ impl Run<'_> {
                 }
             }
             if let Some(mut out) = report_file {
-                serde_json::to_writer_pretty(
-                    &mut out,
-                    &serde_json::json!({"commit":self.repo.commit,"jobs":report,"executed":launched,"hits":report.len()-launched,"shared_hits":shared,"observed_hits":observed,"waited_hits":coalesced,"elapsed_ms":started.elapsed().as_millis(),"passed":failed.is_none() && done.len()==pipeline.jobs.len()}),
-                )?;
+                let mut summary = serde_json::json!({
+                    "commit":self.repo.commit,"jobs":report,"executed":launched,
+                    "hits":report.len()-launched,"shared_hits":shared,"observed_hits":observed,
+                    "waited_hits":coalesced,"elapsed_ms":started.elapsed().as_millis(),
+                    "passed":failed.is_none() && done.len()==pipeline.jobs.len()
+                });
+                if let Some(suites) = self.options.suites {
+                    summary["suites"] = serde_json::to_value(suites)?;
+                }
+                serde_json::to_writer_pretty(&mut out, &summary)?;
             }
             if let Some(e) = failed {
                 return Err(e);
@@ -952,7 +1013,7 @@ impl Run<'_> {
         })
     }
 }
-const HELP: &str = "zipci <run|plan|check|graph|diff> [--pipeline FILE] [--target JOB] [--repo DIR] [--rev COMMIT]\n  run and plan require --profile FILE and accept --state DIR --shared-cache DIR --bundles DIR --profiles DIR --observer FILE\n  run also accepts --jobs N --artifacts DIR --report FILE\n  diff requires --base COMMIT\nzipci import FILE [--cache] [--baked]\nzipci listen --repo OWNER/REPO --ref refs/heads/main --listen 127.0.0.1:8080 --secret-file PATH --handler PATH\nzipci guest\nzipci fingerprint FILE [FILE ...]";
+const HELP: &str = "zipci <run|plan|check|graph|diff> [--pipeline FILE] [--target JOB] [--repo DIR] [--rev COMMIT]\n  run and plan require --profile FILE and accept --state DIR --shared-cache DIR --bundles DIR --profiles DIR --observer FILE\n  run also accepts --jobs N --artifacts DIR --report FILE\n  run and plan accept --workers FILE\n  diff requires --base COMMIT\nzipci worker --profile FILE [--profiles DIR] [--input-cache DIR]  (stdio transport)\nzipci import FILE [--cache] [--baked]\nzipci listen --repo OWNER/REPO --ref refs/heads/main --listen 127.0.0.1:8080 --secret-file PATH --handler PATH\nzipci guest\nzipci fingerprint FILE [FILE ...]";
 fn cli() -> Result<()> {
     let mut args = env::args().skip(1);
     let Some(action) = args.next() else {
@@ -966,6 +1027,9 @@ fn cli() -> Result<()> {
     if action == "--version" {
         println!("zipci {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if action == "worker" {
+        return remote::worker(args);
     }
     if action == "listen" {
         return hook::listen(args);
@@ -1023,6 +1087,7 @@ fn cli() -> Result<()> {
                     | "--rev"
                     | "--profile"
                     | "--profiles"
+                    | "--workers"
                     | "--state"
                     | "--jobs"
                     | "--artifacts"
@@ -1045,12 +1110,19 @@ fn cli() -> Result<()> {
         Some(file) => Pipeline::from_file(file, &fs::read_to_string(file)?)?,
         None => repo.config()?,
     };
+    let mut suites = cases::expand(&mut pipeline, &repo)?;
+    if !suites.is_empty() {
+        pipeline.validate()?;
+    }
     if let Some(target) = cfg.get("--target") {
         ensure!(
-            pipeline.jobs.contains_key(target),
+            pipeline.jobs.contains_key(target) || suites.contains_key(target),
             "unknown target {target}"
         );
-        let mut pending = vec![target.clone()];
+        let mut pending = suites
+            .get(target)
+            .cloned()
+            .unwrap_or_else(|| vec![target.clone()]);
         let mut required = BTreeSet::new();
         while let Some(name) = pending.pop() {
             if required.insert(name.clone()) {
@@ -1058,6 +1130,10 @@ fn cli() -> Result<()> {
             }
         }
         pipeline.jobs.retain(|name, _| required.contains(name));
+        suites.retain(|_, names| {
+            names.retain(|n| required.contains(n));
+            !names.is_empty()
+        });
     }
     if action == "diff" {
         let before = Repository::open(&repo.path, cfg.get("--base").context("--base required")?)?;
@@ -1112,11 +1188,18 @@ fn cli() -> Result<()> {
     let profile = Profile::load(Path::new(
         cfg.get("--profile").context("--profile required")?,
     ))?;
+    let pool = cfg
+        .get("--workers")
+        .map(|p| workers::Pool::load(Path::new(p)))
+        .transpose()?;
+    if let Some(workers) = &pool {
+        workers.check(&pipeline)?;
+    }
     let max = cfg
         .get("--jobs")
         .map(|n| n.parse())
         .transpose()?
-        .unwrap_or(2);
+        .unwrap_or_else(|| pool.as_ref().map_or(2, workers::Pool::limit));
     ensure!((1..=64).contains(&max), "--jobs must be 1–64");
     let state: PathBuf = if let Some(s) = cfg.get("--state") {
         s.into()
@@ -1153,6 +1236,8 @@ fn cli() -> Result<()> {
     let options = Options {
         observer: observer.as_ref(),
         profiles: Some(&profiles),
+        pool: pool.as_ref(),
+        suites: (!suites.is_empty()).then_some(&suites),
         shared: cfg.get("--shared-cache").map(Path::new),
         bundles: cfg.get("--bundles").map(Path::new),
         report: cfg.get("--report").map(Path::new),
@@ -1211,6 +1296,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::net::UnixStream;
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct Fake(AtomicUsize);
     impl Executor for Fake {
@@ -1583,7 +1669,7 @@ cache=true",
             let other = scope.spawn(|| run.all(&pipeline, 1));
             // Always release the lock on timeout, so regressions fail without hanging.
             let first = receive.recv_timeout(Duration::from_secs(5));
-            let published = run.job("a", &pipeline.jobs["a"], &[], item, Some(lock))?;
+            let published = run.job("a", &pipeline.jobs["a"], &[], item, Some(lock), None)?;
             assert_eq!(first?, "b");
             assert_eq!(receive.recv_timeout(Duration::from_secs(5))?, "a");
             assert_eq!(other.join().unwrap()?["a"].path, published.path);

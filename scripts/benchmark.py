@@ -80,6 +80,8 @@ def benchmark(args):
         state.mkdir(mode=0o700)
         command = [args.zipci, "run", *selection, "--state", state,
                    "--profile", args.profile, "--jobs", str(args.jobs)]
+        if args.workers:
+            command.extend(["--workers", args.workers])
         if args.observer:
             command.extend(["--observer", args.observer])
         if args.profiles:
@@ -107,6 +109,7 @@ def main():
     parser.add_argument("--repo", default=".")
     parser.add_argument("--profile", required=True)
     parser.add_argument("--profiles")
+    parser.add_argument("--workers", help="trusted worker inventory used by zipci run")
     parser.add_argument("--observer", help="compatible guest observer for auto_inputs jobs")
     parser.add_argument("--bundles")
     parser.add_argument("--pipeline", help="use this fixed local pipeline for every revision")
