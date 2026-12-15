@@ -243,6 +243,19 @@ mod linux {
         use super::*;
         use std::{os::unix::fs::symlink, path::PathBuf};
 
+        // Open writable fixture files only in a dedicated child. A parallel
+        // test can fork while fs::write holds a descriptor in this process.
+        // Its inherited copy may delay IN_CLOSE_WRITE until after watches
+        // are active, or make a freshly written script fail with ETXTBSY.
+        fn write_source(path: &Path, contents: &str) -> Result<()> {
+            let status = Command::new("/bin/sh")
+                .args(["-ec", r#"printf '%s' "$1" > "$2""#, "fixture", contents])
+                .arg(path)
+                .status()?;
+            ensure!(status.success(), "writing fixture: {status}");
+            Ok(())
+        }
+
         fn fixture() -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
             let dir = tempfile::tempdir()?;
             let src = dir.path().join("src");
@@ -250,7 +263,7 @@ mod linux {
             fs::create_dir_all(src.join("nested"))?;
             fs::create_dir(&out)?;
             for name in ["nested/input", "unused", "a file"] {
-                fs::write(src.join(name), name)?;
+                write_source(&src.join(name), name)?;
             }
             Ok((dir, src, out))
         }
@@ -275,7 +288,7 @@ mod linux {
         #[test]
         fn tracks_executable_and_input_redirect_without_data_reads() -> Result<()> {
             let (_dir, src, out) = fixture()?;
-            fs::write(src.join("script"), "#!/bin/sh\n: < nested/input\n")?;
+            write_source(&src.join("script"), "#!/bin/sh\n: < nested/input\n")?;
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(src.join("script"), fs::Permissions::from_mode(0o755))?;
             run("./script", &src, &out)?;
