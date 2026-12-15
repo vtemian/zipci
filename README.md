@@ -84,6 +84,18 @@ zipci plan --rev HEAD --profile "$profile" --state "$state"
 
 Compare `tree` for the Merkle root of the selected Git paths, object IDs and executable bits. Compare `recipe` to include job name, command, timeout, dependency names, snapshot fingerprint, runtime policy and any pinned files. The final `key` includes actual upstream artifact digests. If a rebuilt library produces identical files, downstream tests can reuse their previous results.
 
+### Compare input sets before rolling out a change
+
+[compare-inputs.py](scripts/compare-inputs.py) applies two fixed pipeline files to local Git history. Use Python 3.11 or newer. YAML files also require PyYAML. Validate both pipelines with `zipci check` first.
+
+```sh
+python3 scripts/compare-inputs.py before.toml after.toml --repo . --rev HEAD --count 100
+```
+
+The JSON counts how many first-parent changes touch each job, any job and every job. Use `--prefix test_` to focus on a suite or `--details` to see job names per commit. Renames include both paths. A short history yields fewer comparisons. Each job counts once per change, including jobs with caching disabled.
+
+This read-only projection helps identify broad selectors. It omits command changes, runtime dependencies, observed reads, dependency outputs and cache availability. Validate any narrower selection by running the same tests and checking their IDs, verdicts and artifacts against a complete workspace.
+
 ### Optional input observation
 
 Set `auto_inputs = true` with `cache = true` for trusted, deterministic jobs that read a private checkout. The Linux runner sends a copy of itself to the guest, so use a guest-compatible static binary and a kernel with inotify. Reserve `$ZIPCI_OUT/.zipci-reads-v1` for the observer.

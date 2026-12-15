@@ -11,4 +11,5 @@ jobs:
           persist-credentials: false
       - run: cargo fmt --check
       - run: cargo test --locked
+      - run: python3 tests/test_compare_inputs.py
       - run: cargo run --locked -- check
