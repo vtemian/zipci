@@ -110,9 +110,14 @@ fn render(job: &mut ActionJob, row: &Row<'_>) -> Result<()> {
     inspect(&serde_yaml_ng::to_value(job)?, false)
 }
 
-pub(super) fn expand(jobs: BTreeMap<String, ActionJob>) -> Result<BTreeMap<String, ActionJob>> {
+pub(super) fn expand(
+    jobs: BTreeMap<String, ActionJob>,
+) -> Result<BTreeMap<String, (String, ActionJob)>> {
     if jobs.values().all(|job| job.strategy.is_none()) {
-        return Ok(jobs);
+        return Ok(jobs
+            .into_iter()
+            .map(|(name, job)| (name.clone(), (name, job)))
+            .collect());
     }
     let mut output = BTreeMap::new();
     let mut names = BTreeMap::new();
@@ -138,14 +143,14 @@ pub(super) fn expand(jobs: BTreeMap<String, ActionJob>) -> Result<BTreeMap<Strin
                 .checked_sub(serde_json::to_vec(&variant)?.len())
                 .context("expanded matrix is too large")?;
             ensure!(
-                output.insert(id.clone(), variant).is_none(),
+                output.insert(id.clone(), (name.clone(), variant)).is_none(),
                 "matrix job name collision"
             );
             ids.push(id);
         }
         names.insert(name, ids);
     }
-    for job in output.values_mut() {
+    for (_, job) in output.values_mut() {
         let mut needs = Vec::new();
         for dependency in &job.needs {
             let ids = names.get(dependency).context("unknown job dependency")?;

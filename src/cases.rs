@@ -28,6 +28,105 @@ pub(crate) struct Discover {
     pub suffix: String,
 }
 
+/// A checked-in assignment describes measured case costs, never a fixed list
+/// of files. Discovery still applies at the requested Git revision.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Shards {
+    pub count: usize,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timings_ms: BTreeMap<String, u64>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Group {
+    pub indexes: Vec<usize>,
+    pub estimate_ms: u64,
+}
+
+impl Shards {
+    pub fn assign(&self, cases: &[Case]) -> Result<Vec<Group>> {
+        ensure!((1..=64).contains(&self.count), "expected 1–64 shards");
+        ensure!(
+            self.timings_ms.len() <= MAX_JOBS
+                && self.timings_ms.iter().all(|(name, ms)| {
+                    name_ok(name) && (1..=crate::history::MAX_MS).contains(ms)
+                }),
+            "expected case names and positive timings of at most one day"
+        );
+        ensure!(!cases.is_empty(), "shards require cases or discover");
+        // Use the median of measured, currently selected cases as the cost
+        // of a new case. With no observations every case has equal weight.
+        let mut measured: Vec<_> = cases
+            .iter()
+            .filter_map(|case| self.timings_ms.get(&case.name).copied())
+            .collect();
+        measured.sort_unstable();
+        let fallback = measured.get(measured.len() / 2).copied().unwrap_or(1);
+        let mut order: Vec<_> = cases
+            .iter()
+            .enumerate()
+            .map(|(index, case)| {
+                let time = self.timings_ms.get(&case.name).copied().unwrap_or(fallback);
+                (std::cmp::Reverse(time), &case.name, index)
+            })
+            .collect();
+        order.sort_unstable();
+        let mut groups: Vec<_> = (0..self.count.min(cases.len()))
+            .map(|_| Group {
+                indexes: Vec::new(),
+                estimate_ms: 0,
+            })
+            .collect();
+        for (std::cmp::Reverse(time), _, index) in order {
+            // At most 64 lanes. A linear scan also makes ties deterministic.
+            let lane = groups
+                .iter_mut()
+                .min_by_key(|g| (g.estimate_ms, g.indexes.len()))
+                .unwrap();
+            lane.estimate_ms += time;
+            lane.indexes.push(index);
+        }
+        // Timing updates alone should not change command strings and keys.
+        for group in &mut groups {
+            group.indexes.sort_unstable_by_key(|&i| &cases[i].name);
+            if measured.is_empty() {
+                group.estimate_ms = 0;
+            }
+        }
+        Ok(groups)
+    }
+}
+
+/// Quote whole arguments even for hostile filenames. A fresh shell isolates
+/// each case's variables, cwd, exit status, traps and exit/exec commands.
+/// The shared workspace is intentional and makes grouping an opt-in change.
+fn shard(mut job: Job, cases: &[Case], group: Group) -> Job {
+    let mut command = String::from("result=0\nfor pair in");
+    for i in group.indexes {
+        let case = &cases[i];
+        job.inputs.extend(case.inputs.iter().cloned());
+        let selector = case.test.replace('\'', "'\\''");
+        command.push_str(&format!(" '{}:{selector}'", case.name));
+    }
+    let body = job.command.replace('\'', "'\\''");
+    command.push_str(&format!(
+        r#"; do
+    out="$ZIPCI_OUT/${{pair%%:*}}"
+    if command -v mkdir >/dev/null; then
+        mkdir -p "$out"
+    else
+        /bin/busybox mkdir -p "$out"
+    fi
+    ZIPCI_OUT="$out" ZIPCI_TEST="${{pair#*:}}" /bin/sh -ec '{body}' || result=$?
+done
+exit "$result""#
+    ));
+    job.command = command;
+    job.inputs.sort_unstable();
+    job.inputs.dedup();
+    job
+}
 /// Omitted cases describe a normal job. An explicitly empty suite is an error.
 pub(crate) fn nonempty<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Case>, D::Error> {
     let cases = Vec::<Case>::deserialize(d)?;
@@ -38,7 +137,12 @@ pub(crate) fn nonempty<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Case>, D::
 }
 
 impl Discover {
-    fn collect(&self, repo: &Repository, suite: &str, limit: usize) -> Result<Vec<Case>> {
+    pub(crate) fn collect(
+        &self,
+        repo: &Repository,
+        suite: &str,
+        limit: usize,
+    ) -> Result<Vec<Case>> {
         ensure!(
             (self.dir == "." || path_ok(&self.dir))
                 && !self.suffix.trim().is_empty()
@@ -162,13 +266,14 @@ pub(crate) fn expand(
     if pipeline
         .jobs
         .values()
-        .all(|job| job.cases.is_empty() && job.discover.is_none())
+        .all(|job| job.cases.is_empty() && job.discover.is_none() && job.shards.is_none())
     {
         return Ok(suites);
     }
 
     // Only replace the pipeline after the complete expansion succeeds.
     let mut templates = pipeline.jobs.clone();
+    let mut assignments = BTreeMap::new();
     let mut reserved: BTreeSet<_> = templates.keys().cloned().collect();
     for (name, job) in &mut templates {
         if let Some(discover) = job.discover.take() {
@@ -179,7 +284,26 @@ pub(crate) fn expand(
             remaining = remaining
                 .checked_sub(job.cases.len() - 1)
                 .with_context(|| format!("{name}: expansion exceeds {MAX_JOBS} jobs"))?;
-            suites.insert(name.clone(), members(name, job, &mut reserved)?);
+            let mut ids = members(name, job, &mut reserved)?;
+            if let Some(shards) = job.shards.take() {
+                let groups = shards.assign(&job.cases)?;
+                ids.clear();
+                for part in 1..=groups.len() {
+                    let child = format!("{name}__shard_{part}");
+                    ensure!(
+                        name_ok(&child) && reserved.insert(child.clone()),
+                        "{name}: duplicate or overlong shard name {child}"
+                    );
+                    ids.push(child);
+                }
+                assignments.insert(name.clone(), groups);
+            }
+            suites.insert(name.clone(), ids);
+        } else {
+            ensure!(
+                job.shards.is_none(),
+                "{name}: shards require cases or discover"
+            );
         }
     }
 
@@ -189,7 +313,7 @@ pub(crate) fn expand(
         // Remove the list before cloning, avoiding quadratic copies and
         // keeping unselected sibling cases out of each job's metadata.
         let cases = std::mem::take(&mut job.cases);
-        let copies = cases.len().max(1);
+        let copies = suites.get(&name).map_or(1, Vec::len);
         charge(&mut inputs, job.inputs.len(), copies, "input count")?;
         charge(&mut bytes, serde_json::to_vec(&job)?.len(), copies, "size")?;
         for parent in std::mem::take(&mut job.needs) {
@@ -201,6 +325,28 @@ pub(crate) fn expand(
         }
         if cases.is_empty() {
             jobs.insert(name, job);
+            continue;
+        }
+        if let Some(groups) = assignments.remove(&name) {
+            for (group, child) in groups.into_iter().zip(&suites[&name]) {
+                for &i in &group.indexes {
+                    let case = &cases[i];
+                    charge(&mut inputs, case.inputs.len(), 1, "input count")?;
+                    charge(&mut bytes, serde_json::to_vec(case)?.len(), 1, "size")?;
+                }
+                let member = shard(job.clone(), &cases, group);
+                ensure!(
+                    member.command.len() < 128 * 1024,
+                    "{child}: shard command too long, increase shard count"
+                );
+                charge(
+                    &mut bytes,
+                    member.command.len() - job.command.len(),
+                    1,
+                    "size",
+                )?;
+                jobs.insert(child.clone(), member);
+            }
             continue;
         }
         for (case, child) in cases.into_iter().zip(&suites[&name]) {
@@ -255,6 +401,96 @@ mod tests {
         "#,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn sharded_execution_quotes_selectors_keeps_outputs_and_propagates_failures() -> Result<()> {
+        let mut p: Pipeline = toml::from_str(
+            r#"
+            [jobs.unit]
+            inputs = ["common"]
+            cache = true
+            command = '''printf '%s' "$ZIPCI_TEST" > "$ZIPCI_OUT/value"
+if [ "$ZIPCI_TEST" = "early" ]; then exit 7; fi'''
+            cases = [
+              {name = "first", test = "early", inputs = ["a"]},
+              {name = "last", test = "O'Brien:$(touch hacked); $HOME", inputs = ["b"]},
+            ]
+            shards = {count = 1}
+            [jobs.report]
+            command = "publish"
+            inputs = []
+            needs = ["unit"]
+        "#,
+        )?;
+        let repo = repository(&["common", "a", "b"]);
+        let suites = expand(&mut p, &repo)?;
+        assert_eq!(suites["unit"], ["unit__shard_1"]);
+        assert_eq!(p.jobs["report"].needs, ["unit__shard_1"]);
+        let group = &p.jobs["unit__shard_1"];
+        assert_eq!(group.inputs, ["a", "b", "common"]);
+        assert!(group.shards.is_none() && group.cases.is_empty());
+        let dir = tempfile::tempdir()?;
+        let status = Command::new("/bin/sh")
+            .args(["-ec", &group.command])
+            .current_dir(dir.path())
+            .env("ZIPCI_OUT", dir.path())
+            .status()?;
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("first/value"))?,
+            "early"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("last/value"))?,
+            "O'Brien:$(touch hacked); $HOME"
+        );
+        assert!(!dir.path().join("hacked").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn assignment_is_deterministic_bounded_and_covers_each_case_once() -> Result<()> {
+        let cases: Vec<Case> = (0..97)
+            .map(|i| Case {
+                name: format!("case_{i}"),
+                test: i.to_string(),
+                inputs: vec![],
+            })
+            .collect();
+        let mut costs = Shards {
+            count: 0,
+            timings_ms: BTreeMap::from([
+                ("case_0".into(), 300),
+                ("case_1".into(), 20),
+                ("case_2".into(), 40),
+                ("stale".into(), 1000),
+            ]),
+        };
+        assert!(costs.assign(&cases).is_err());
+        for count in 1..=64 {
+            costs.count = count;
+            let bins = costs.assign(&cases)?;
+            assert_eq!(bins.len(), count);
+            assert!(bins.iter().all(|bin| !bin.indexes.is_empty()));
+            assert_eq!(
+                bins.iter().map(|b| b.estimate_ms).sum::<u64>(),
+                300 + 20 + 40 + 94 * 40
+            );
+            let mut ids = bins
+                .iter()
+                .flat_map(|b| b.indexes.iter().copied())
+                .collect::<Vec<_>>();
+            ids.sort_unstable();
+            assert_eq!(ids, (0..97).collect::<Vec<_>>());
+        }
+        assert_eq!(costs.assign(&cases[..3])?.len(), 3);
+        costs.count = 65;
+        assert!(costs.assign(&cases).is_err());
+        costs.count = 2;
+        costs.timings_ms.insert("case_0".into(), 0);
+        assert!(costs.assign(&cases).is_err());
+        Ok(())
     }
 
     #[test]

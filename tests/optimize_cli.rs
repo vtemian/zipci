@@ -1,0 +1,369 @@
+use anyhow::{Result, ensure};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{fs, path::PathBuf, process::Command};
+
+struct Fixture(tempfile::TempDir);
+
+const SUITE: &str = r#"
+[jobs.build]
+command="true"
+cache=true
+inputs=["src"]
+
+[jobs.unit]
+command='cargo test "$ZIPCI_TEST" && cat "${ZIPCI_DEPS}/build/version"'
+inputs=["src"]
+cache=true
+cases=[
+    {name="a", test="unit::a",inputs=["tests/a.rs"]},
+    {name="b", test="unit::b",inputs=["tests/b.rs"]},
+    {name="c", test="unit::c",inputs=["tests/c.rs"]},
+    {name="d", test="unit::d",inputs=["tests/d.rs"]},
+]
+
+[jobs.report]
+command="true"
+needs=["unit"]
+inputs=[]
+"#;
+
+impl Fixture {
+    fn repo(&self) -> PathBuf {
+        self.0.path().join("repo")
+    }
+
+    fn git(&self, args: &[&str]) -> Result<()> {
+        let out = Command::new("git")
+            .current_dir(self.repo())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["-c", "user.name=ZipCI", "-c", "user.email=ci@example.org"])
+            .args(args)
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    }
+
+    fn commit(&self) -> Result<()> {
+        self.git(&["add", "-A"])?;
+        self.git(&["commit", "-qm", "test fixture"])
+    }
+
+    fn new(pipeline: &str) -> Result<Self> {
+        let fixture = Self(tempfile::tempdir()?);
+        fs::create_dir_all(fixture.repo().join("src"))?;
+        fs::create_dir_all(fixture.repo().join("tests"))?;
+        fixture.git(&["init", "-q"])?;
+        for name in [
+            "src/lib.rs",
+            "Cargo.toml",
+            "Cargo.lock",
+            "tests/a.rs",
+            "tests/b.rs",
+            "tests/c.rs",
+            "tests/d.rs",
+        ] {
+            fs::write(fixture.repo().join(name), "fixture")?;
+        }
+        fs::write(fixture.repo().join("zipci.toml"), pipeline)?;
+        fixture.commit()?;
+        Ok(fixture)
+    }
+
+    fn command(&self, action: &str) -> Command {
+        let mut cmd = Command::new(
+            std::env::var_os("ZIPCI_TEST_BIN")
+                .unwrap_or_else(|| env!("CARGO_BIN_EXE_zipci").into()),
+        );
+        cmd.current_dir(self.0.path())
+            .args(["client", action, "--repo", "repo"]);
+        cmd
+    }
+
+    fn optimize(&self, args: &[&str], success: bool) -> Result<Value> {
+        let out = self
+            .command("optimize")
+            .args(["--json", "--state", "state"])
+            .args(args)
+            .output()?;
+        ensure!(
+            out.status.success() == success,
+            "optimize {args:?} stdout {} stderr {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let report: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(report["ok"], success);
+        Ok(report)
+    }
+
+    fn plan(&self) -> Result<Value> {
+        fs::write(
+            self.0.path().join("profile"),
+            format!(
+                "id='{}'\nfirecracker='absent'\nsnapshot='s'\nmemory='m'\nrootfs='r'\n",
+                "a".repeat(64)
+            ),
+        )?;
+        let out = self
+            .command("plan")
+            .args([
+                "--profile",
+                "profile",
+                "--state",
+                "state",
+                "--pipeline",
+                "candidate.toml",
+                "--json",
+            ])
+            .output()?;
+        ensure!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(serde_json::from_slice::<Value>(&out.stdout)?["jobs"].take())
+    }
+}
+
+#[test]
+fn historical_balancing_coverage_inference_and_cache_boundaries() -> Result<()> {
+    let fixture = Fixture::new(SUITE)?;
+    let dir = fixture.0.path();
+    let history = dir.join("state/history-v1");
+    fs::create_dir_all(&history)?;
+    for (name, ms) in [
+        ("unit__a", 90),
+        ("unit__b", 60),
+        ("unit__c", 40),
+        ("unit__d", 10),
+    ] {
+        let key = Sha256::digest(name.as_bytes());
+        fs::write(
+            history.join(format!("{key:x}.json")),
+            json!({"samples":2,"last_ms":1,"estimate_ms":ms}).to_string(),
+        )?;
+    }
+    let args = [
+        "--target",
+        "unit",
+        "--shards",
+        "2",
+        "--apply-hints",
+        "--output",
+        "candidate.toml",
+    ];
+    let file = dir.join("candidate.toml");
+    let preview = fixture.optimize(&[&args[..], &["--dry-run"]].concat(), true)?;
+    assert!(!file.exists());
+    assert_eq!(preview["created"], false);
+    let result = fixture.optimize(&args, true)?;
+    assert_eq!(result["created"], true);
+    assert_eq!(preview["jobs"], result["jobs"]);
+    let unit = &result["jobs"]["unit"];
+    assert_eq!(unit["missing_needs"], json!(["build"]));
+    assert_eq!(unit["missing_inputs"], json!(["Cargo.lock", "Cargo.toml"]));
+    assert_eq!(unit["measured_cases"], 4);
+    assert_eq!(
+        unit["shards"],
+        json!([
+            {"job":"unit__shard_1","cases":["a","d"],"estimate_ms":100},
+            {"job":"unit__shard_2","cases":["b","c"],"estimate_ms":100}
+        ])
+    );
+    let body = fs::read_to_string(&file)?;
+    assert_eq!(
+        fs::read_to_string(fixture.repo().join("zipci.toml"))?,
+        SUITE
+    );
+    fixture.optimize(&args, false)?;
+    assert_eq!(fs::read_to_string(&file)?, body);
+    let graph = fixture
+        .command("graph")
+        .args(["--pipeline", "candidate.toml"])
+        .output()?;
+    ensure!(
+        graph.status.success(),
+        "{}",
+        String::from_utf8_lossy(&graph.stderr)
+    );
+    let dot = String::from_utf8(graph.stdout)?;
+    for shard in ["unit__shard_1", "unit__shard_2"] {
+        assert!(dot.contains(&format!("\"build\" -> \"{shard}\"")));
+        assert!(dot.contains(&format!("\"{shard}\" -> \"report\"")));
+    }
+    // A verified, empty cached prerequisite makes downstream keys available
+    // without requiring a VM on the developer machine.
+    let pending = fixture.plan()?;
+    assert_eq!(pending["unit__shard_1"]["waiting_for"], json!(["build"]));
+    let obj = dir
+        .join("state/objects")
+        .join(pending["build"]["key"].as_str().unwrap());
+    fs::create_dir_all(obj.join("outputs"))?;
+    fs::write(obj.join("digest"), format!("{:x}", Sha256::digest([])))?;
+    let before = fixture.plan()?;
+    assert_eq!(before["build"]["status"], "hit");
+    assert!(before["unit__shard_2"]["key"].is_string());
+    fs::write(fixture.repo().join("tests/a.rs"), "changed")?;
+    fixture.commit()?;
+    let after = fixture.plan()?;
+    assert_ne!(
+        before["unit__shard_1"]["key"],
+        after["unit__shard_1"]["key"]
+    );
+    assert_eq!(
+        before["unit__shard_2"]["key"],
+        after["unit__shard_2"]["key"]
+    );
+    Ok(())
+}
+
+#[test]
+fn discovery_stays_live_and_unknown_timings_do_not_hide_cases() -> Result<()> {
+    let fixture = Fixture::new(
+        r#"
+[jobs.unit]
+command='run "$ZIPCI_TEST"'
+cache=true
+inputs=["src"]
+discover={dir="tests",suffix=".rs"}
+"#,
+    )?;
+    let dir = fixture.0.path();
+    let first = fixture.optimize(&["--shards", "2", "--output", "candidate.toml"], true)?;
+    let shards = &first["jobs"]["unit"]["shards"];
+    assert_eq!(shards[0]["estimate_ms"], Value::Null);
+    assert_eq!(shards[0]["cases"].as_array().unwrap().len(), 2);
+    assert_eq!(shards[1]["cases"].as_array().unwrap().len(), 2);
+    fs::write(fixture.repo().join("tests/e.rs"), "new")?;
+    let args = ["--pipeline", "candidate.toml"];
+    assert_eq!(
+        fixture.optimize(&args, true)?["jobs"]["unit"]["case_count"],
+        4
+    );
+    fixture.commit()?;
+    let updated = fixture.optimize(&args, true)?;
+    assert_eq!(updated["jobs"]["unit"]["case_count"], 5);
+    assert_eq!(
+        updated["jobs"]["unit"]["shards"].as_array().unwrap().len(),
+        2
+    );
+    assert!(fs::read_to_string(dir.join("candidate.toml"))?.contains("discover"));
+    Ok(())
+}
+
+#[test]
+fn explicit_costs_and_advisory_hints_are_safe_by_default() -> Result<()> {
+    let fixture = Fixture::new(&format!("[environment]\nnode='22'\n{SUITE}"))?;
+    let file = fixture.0.path().join("costs.json");
+    fs::write(&file, r#"{"unit__a":50,"unit__b":20,"unit__c":20}"#)?;
+    let result = fixture.optimize(
+        &[
+            "--shards",
+            "2",
+            "--timings",
+            "costs.json",
+            "--output",
+            "out.toml",
+        ],
+        true,
+    )?;
+    let unit = &result["jobs"]["unit"];
+    assert_eq!(unit["measured_cases"], 3);
+    assert_eq!(unit["shards"][0]["estimate_ms"], 50);
+    assert_eq!(unit["shards"][1]["estimate_ms"], 60);
+    let candidate: toml::Value =
+        toml::from_str(&fs::read_to_string(fixture.0.path().join("out.toml"))?)?;
+    assert_eq!(
+        candidate["jobs"]["unit"]["inputs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        candidate["jobs"]["unit"]["needs"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(candidate["environment"]["node"].as_str(), Some("22"));
+    assert!(!fixture.0.path().join("state").exists());
+    for invalid in [
+        r#"{"unit__z":9}"#,
+        r#"{"unit__a":0}"#,
+        r#"{"unit__a":86400001}"#,
+    ] {
+        fs::write(&file, invalid)?;
+        fixture.optimize(
+            &[
+                "--shards",
+                "2",
+                "--timings",
+                "costs.json",
+                "--output",
+                "bad.toml",
+            ],
+            false,
+        )?;
+    }
+    for args in [
+        ["--target", "missing"],
+        ["--shards", "0"],
+        ["--shards", "65"],
+        ["--output", "invalid.yaml"],
+    ] {
+        fixture.optimize(&args, false)?;
+    }
+    assert!(!fixture.0.path().join("bad.toml").exists());
+    Ok(())
+}
+
+#[test]
+fn inferred_cycles_never_reach_disk() -> Result<()> {
+    let fixture = Fixture::new(
+        r#"
+[jobs.a]
+command='cat "$ZIPCI_DEPS/b/value"'
+inputs=[]
+[jobs.b]
+command='cat "$ZIPCI_DEPS/a/value"'
+inputs=[]
+"#,
+    )?;
+    let preview = fixture.optimize(&[], true)?;
+    assert_eq!(preview["jobs"]["a"]["missing_needs"], json!(["b"]));
+    let invalid = fixture.optimize(&["--apply-hints", "--output", "bad.toml"], false)?;
+    assert!(invalid["error"].as_str().unwrap().contains("cycle"));
+    assert!(!fixture.0.path().join("bad.toml").exists());
+    Ok(())
+}
+
+#[test]
+fn literal_member_outputs_are_detected_even_outside_target() -> Result<()> {
+    let suite = SUITE.replace(
+        "command=\"true\"\nneeds=[\"unit\"]",
+        "command='cat message \"$ZIPCI_DEPS/unit__a/value\"'",
+    );
+    let fixture = Fixture::new(&suite)?;
+    fs::write(fixture.repo().join("message"), "data")?;
+    fixture.commit()?;
+    let result = fixture.optimize(&[], true)?;
+    assert_eq!(result["jobs"]["report"]["missing_needs"], json!(["unit"]));
+    assert_eq!(
+        result["jobs"]["report"]["missing_inputs"],
+        json!(["message"])
+    );
+    let failure = fixture.optimize(
+        &["--target", "unit", "--shards", "2", "--output", "bad.toml"],
+        false,
+    )?;
+    assert!(failure["error"].as_str().unwrap().contains("unit__a"));
+    assert!(!fixture.0.path().join("bad.toml").exists());
+    Ok(())
+}

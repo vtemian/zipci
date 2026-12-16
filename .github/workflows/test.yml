@@ -13,6 +13,7 @@ jobs:
       - run: cargo test --locked
       - run: python3 tests/test_compare_inputs.py
       - run: cargo run --locked -- check
+      - run: python3 scripts/onboard-smoke.py --host ci --zipci target/debug/zipci --preview
   benchmark-tests:
     runs-on: ubuntu-24.04
     steps:
@@ -20,3 +21,5 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 tests/test_benchmark.py
+      - run: python3 tests/test_matched.py
+      - run: python3 tests/test_runtime.py

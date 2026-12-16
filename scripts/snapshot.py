@@ -98,7 +98,7 @@ def main():
                 api(sock, "PUT", "/snapshot/create", {"snapshot_type": "Full",
                     "snapshot_path": str(bundle / "state"), "mem_file_path": str(bundle / "memory")})
             except Exception:
-                print(log.read_bytes()[-2000:].decode(errors="replace"))
+                print(log.read_bytes()[-8000:].decode(errors="replace"))
                 raise
             finally:
                 proc.kill()

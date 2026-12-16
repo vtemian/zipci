@@ -181,6 +181,12 @@ pub(crate) fn setup(options: BTreeMap<&str, &str>, prefix: &str) -> Result<Value
     );
     let profile: Identity = serde_json::from_value(reply["profile"].clone())
         .context("missing verified worker identity")?;
+    if let Some(expected) = options.get("--expected-id") {
+        ensure!(
+            profile.id == *expected,
+            "environment identity changed during setup"
+        );
+    }
     let dir = connection(name, true)?;
     let temp = tempfile::Builder::new()
         .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))

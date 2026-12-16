@@ -12,7 +12,7 @@ use std::{
 };
 
 // Pipeline timeouts are capped at one day. Bound untrusted or corrupt hints too.
-const MAX_MS: u64 = 86_400_000;
+pub(crate) const MAX_MS: u64 = 86_400_000;
 
 #[derive(Debug, Deserialize, Serialize)]
 struct Timing {
@@ -76,13 +76,17 @@ fn update(file: &Path, ms: u64) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn estimate(state: &Path, name: &str) -> Option<u64> {
+    read(&path(state, name)).map(|sample| sample.estimate_ms)
+}
+
 /// Estimates in milliseconds. Zero denotes an unmeasured job.
 pub(crate) fn estimates(state: &Path, pipeline: &Pipeline) -> BTreeMap<String, u64> {
     pipeline
         .jobs
         .keys()
         .map(|name| {
-            let estimate = read(&path(state, name)).map_or(0, |sample| sample.estimate_ms);
+            let estimate = estimate(state, name).unwrap_or_default();
             (name.clone(), estimate)
         })
         .collect()

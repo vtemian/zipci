@@ -1,6 +1,6 @@
 //! Only a command-line host can trigger enrollment after local validation.
 //! Optional verification sends a fixed example. Project commands never run here.
-use crate::{Pipeline, Repository, cases, name_ok, onboard, remote, workflow};
+use crate::{Pipeline, Repository, cases, environment, migration, name_ok, onboard, remote};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -13,12 +13,16 @@ use std::{
 
 const HELP: &str = "zipci client onboard [--workflow .github/workflows/ci.yml] [--host SSH_ALIAS]
     [--connection NAME] [--verify] [--cache-job JOB]... [--baked] [--dry-run] [--json]
+    [--environment | --no-provision] [--dependencies]
     [--program /usr/bin/zipci] [--profile /srv/zipci/bundle/profile.toml]
 Run in a Git repository root. Check an existing pipeline, convert one GitHub
 Actions workflow, or create a starter if there are none. Never runs project jobs.
 --verify runs built-in jobs twice to check the worker and local cache. With no
 --host it uses a saved connection (default unless --connection is provided).
 Use --dry-run to inspect without writing files or contacting a worker.
+With --host, provision detected toolchains and services on a trusted worker.
+Use --environment for offline migration or --no-provision to keep the default guest.
+--dependencies also sends supported committed public lockfiles to the worker.
 Use --cache-job only for deterministic jobs and --baked only with a reviewed
 snapshot containing the workflow's requested tools and services.";
 const DIR: &str = ".github/workflows";
@@ -35,6 +39,18 @@ struct Options<'a> {
     cache: BTreeSet<&'a str>,
     dry: bool,
     baked: bool,
+    environment: bool,
+    no_provision: bool,
+    dependencies: bool,
+}
+
+impl Options<'_> {
+    fn automatic(&self) -> bool {
+        !self.baked
+            && !self.no_provision
+            && self.profile.is_none()
+            && (self.host.is_some() || self.environment || self.dependencies)
+    }
 }
 
 fn options(args: &[String]) -> Result<Options<'_>> {
@@ -75,6 +91,9 @@ fn options(args: &[String]) -> Result<Options<'_>> {
             }
             "--dry-run" => opts.dry = true,
             "--baked" => opts.baked = true,
+            "--environment" => opts.environment = true,
+            "--no-provision" => opts.no_provision = true,
+            "--dependencies" => opts.dependencies = true,
             "--json" => (),
             _ => bail!("unknown option, see zipci client onboard --help"),
         }
@@ -92,6 +111,21 @@ fn options(args: &[String]) -> Result<Options<'_>> {
             "--program and --profile require --host"
         );
     }
+    ensure!(
+        !(opts.dependencies || opts.environment) || opts.automatic(),
+        "--environment and --dependencies conflict with --baked, --profile and --no-provision"
+    );
+    ensure!(
+        !opts.dependencies || opts.host.is_some() || opts.dry,
+        "--dependencies requires --host or --dry-run"
+    );
+    ensure!(
+        !opts.environment
+            || opts.host.is_some()
+            || opts.dry
+            || (!opts.verify && opts.connection.is_none()),
+        "provisioning a connection requires --host"
+    );
     Ok(opts)
 }
 
@@ -129,7 +163,7 @@ fn discover() -> Result<Vec<String>> {
     Ok(names)
 }
 
-fn read(path: &str) -> Result<String> {
+pub(crate) fn read(path: &str) -> Result<String> {
     let file = fs::File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -148,7 +182,7 @@ fn read(path: &str) -> Result<String> {
 
 // Never relay a parser excerpt, command, secret expression or environment value
 // in the agent report. Return a category and a location where possible.
-fn migration_issue(text: &str, err: &anyhow::Error) -> Value {
+pub(crate) fn migration_issue(text: &str, err: &anyhow::Error) -> Value {
     let message = format!("{err:#}");
     let mut code = "unsupported_workflow";
     let mut fix =
@@ -240,8 +274,11 @@ fn migration_issue(text: &str, err: &anyhow::Error) -> Value {
 
 fn convert(path: &str, opts: &Options<'_>, out: &mut Value) -> Result<String> {
     let text = read(path)?;
-    let source = workflow::import(&text, opts.baked, false).map_err(|e| {
-        let issue = migration_issue(&text, &e);
+    let source = migration::convert(&text, opts.baked, opts.automatic(), out).map_err(|e| {
+        let issue = out
+            .pointer("/migration/blockers/0")
+            .cloned()
+            .unwrap_or_else(|| migration_issue(&text, &e));
         let hint = issue["hint"].as_str().unwrap().to_owned();
         out["issue"] = issue;
         anyhow::anyhow!("workflow requires review. {hint}")
@@ -348,7 +385,31 @@ fn prepare(opts: Options<'_>, out: &mut Value) -> Result<()> {
     let required = crate::requirements::tools(&pipeline);
     out["required_tools"] = json!(required);
     out["status"] = json!(if opts.dry { "preview" } else { "validated" });
-    let connection = opts.connection.unwrap_or("default");
+    let program = opts.program.unwrap_or("/usr/bin/zipci");
+    let request = environment::detect(
+        &repo,
+        &pipeline,
+        &required,
+        opts.dependencies,
+        opts.automatic(),
+    )?;
+    let automatic = opts.automatic() && !request.tools.is_empty();
+    out["environment"] = request.preview(automatic);
+    if automatic {
+        out["environment"]["resolved"] = json!(request.resolved()?);
+    }
+    let provisioning = if let Some(host) = opts.host.filter(|_| automatic && !opts.dry) {
+        let reply = request.provision(host, program)?;
+        out["environment"]["worker"] = json!(reply);
+        Some(reply)
+    } else {
+        None
+    };
+    let default_name = match (opts.host, &provisioning) {
+        (Some(host), Some(reply)) => reply.connection(host, program),
+        _ => "default".to_owned(),
+    };
+    let connection = opts.connection.unwrap_or(&default_name);
     let connected = opts.host.is_some() || opts.connection.is_some() || opts.verify;
     if connected {
         out["connection"] = json!(connection);
@@ -360,7 +421,10 @@ fn prepare(opts: Options<'_>, out: &mut Value) -> Result<()> {
             if let Some(program) = opts.program {
                 cfg.insert("--program", program);
             }
-            if let Some(profile) = opts.profile {
+            if let Some(reply) = &provisioning {
+                cfg.insert("--profile", &reply.profile);
+                cfg.insert("--expected-id", &reply.profile_id);
+            } else if let Some(profile) = opts.profile {
                 cfg.insert("--profile", profile);
             }
             out["worker"] = onboard::setup(cfg, "zipci client")?;
@@ -514,6 +578,22 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
             out["file"].as_str().unwrap(),
             out["jobs"]
         );
+        if let Some(worker) = out["environment"].get("worker") {
+            println!(
+                "{} worker snapshot for {}",
+                if worker["created"] == true {
+                    "Built"
+                } else {
+                    "Reused"
+                },
+                worker["versions"]
+            );
+        } else if out["environment"]["tools"]
+            .as_array()
+            .is_some_and(|tools| !tools.is_empty())
+        {
+            println!("Environment tools: {}", out["environment"]["tools"]);
+        }
         if let Some(v) = out.get("verification") {
             show_proof(v);
         }

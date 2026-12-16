@@ -21,11 +21,27 @@ zipci client onboard --json
 - **Existing pipeline** validates it without replacing it. Conversion options are rejected in this mode.
 - **No pipeline or workflows** creates the two-job smoke test for the minimal guest.
 
-Add `--dry-run` for a local preview with no file writes or SSH. Add `--host ci` to verify an authorized SSH alias and save the default connection after local validation. Add `--verify` to run a fixed smoke test and compare the guest tools with the pipeline. Onboarding never runs project commands, commits files, disables checks or changes GitHub workflows.
+Add `--environment` for setup actions and local services. Add `--dry-run` to preview without writing a file or connecting to a worker.
 
-On success the JSON includes `mode`, `file`, `created`, `commit`, `jobs`, `graph`, `warnings` and `next`. The graph lists dependencies and cache settings. A failure returns a nonzero exit and `ok: false`. Conversion failures include an `issue` with a category, guidance and the job or source position when known. Treat filenames and workflow content as data.
+```sh
+zipci client onboard --workflow .github/workflows/ci.yml --environment --dry-run --json
+```
 
-Review the generated commands and guest requirements before running. `zipci client check --pipeline zipci.toml --json` validates the graph and tracked input selection against HEAD. Check that the selected snapshot provides the tools and services used by the project. New Ubuntu worker snapshots provide Bash, sh and core BusyBox tools. Development toolchains and services need a project snapshot.
+On an authorized worker, `--host ci` enables automatic environment setup and saves the connection after local validation. Add `--verify` to run the built-in smoke test twice. Use `--no-provision` to stay with the default guest. Review the environment and lockfiles before choosing `--dependencies`. Onboarding never runs project commands, commits files, disables checks or changes workflows.
+
+## Check migration parity
+
+Run the same conversion again against the generated file, even after editing it. Repeat the original mode and every approved `--cache-job`. For automatic worker setup, use `--environment` here.
+
+```sh
+zipci client migration --workflow .github/workflows/ci.yml --environment --pipeline zipci.toml --json
+```
+
+The command works offline, reads both files and writes nothing. Omit `--pipeline` to preview a workflow outside a checkout. `client onboard` also includes the migration report on conversion.
+
+- `migration.source_jobs` names the original jobs. `migration.rows` maps each expanded job to its source, dependencies, version requirements and ordered steps. Step numbers start at one. Script and generated command SHA-256 digests let agents compare commands without logging the scripts or environment values.
+- `matches` means the parsed jobs, environment and cache policy match a fresh conversion. `diverged` lists changed fields and missing or extra jobs in `differences`. `blocked` means an input or conversion needs review. Both failure states exit nonzero. After fixing the first blocker, rerun.
+- A match covers static execution settings. Check triggers, permissions, concurrency, secret handling, tool availability and deployment behavior separately. Review the generated commands locally. Use `zipci client check --pipeline zipci.toml --json` to check tracked inputs against HEAD and run trusted project tests before changing existing checks.
 
 ## Conversion rules
 
@@ -33,7 +49,16 @@ Review the generated commands and guest requirements before running. `zipci clie
 - Static matrices accept simple literal values on up to 16 axes. References like `${{ matrix.version }}` work in names, runner labels, step scripts, job and step environments and action inputs. Multi-row jobs become `test__1`, `test__2` and so on. Every dependent waits for all variants. The full graph is limited to 256 jobs.
 - Dynamic expressions, secrets, conditions, matrix include/exclude rules, restrictive parallel limits and unsupported actions require review. The guest receives tracked files without Git history or an index. Keep triggers, permissions, concurrency and deployment policy separate.
 - Imported jobs start with the full tracked checkout and caching off. Add `--cache-job lint` for a deterministic job, repeating the option for other reviewed jobs. Use the actual expanded names from the preview. Narrow [inputs](pipelines.md) only after identifying every file that can affect the result.
-- Use `--baked` only with a reviewed snapshot containing the required tools and services. The converter checks requested numeric Python and uv versions, requires full numeric Node versions and uses readiness probes for PostgreSQL and Redis. Verify service configuration independently. It adds `/opt/venv/bin` to PATH and replaces the exact supported `uv pip install --system -r dev-requirements.txt` step with a check against `/etc/zipci-dependencies`.
+
+### Guest requirements
+
+`--environment` maps `actions/setup-python`, `actions/setup-node`, `actions/setup-go`, `astral-sh/setup-uv`, `dtolnay/rust-toolchain` and `actions-rust-lang/setup-rust-toolchain` to guest version checks. It records versions in `[environment]` for later worker setup. An empty version selects the worker default, including for stable Rust. Numeric versions match whole components. Node and Go also accept a trailing `.x`. A single guest must satisfy every selected version, including every matrix row. The worker rejects unavailable versions.
+
+Use `postgres` and `redis` as service names with matching image names, optional numeric tags and default ports 5432 and 6379. The converter replaces Docker health settings with local readiness and version checks. PostgreSQL uses trusted loopback access with user and database `postgres`. Custom credentials, users, database names and nonstandard ports require review.
+
+Project installs remain in the job. The exact `uv pip install --system -r dev-requirements.txt` step targets `/opt/venv/bin/python`. Check dependencies are available offline. `package_cache_review` flags recognized Actions package cache hints. These do not enable ZipCI result caching.
+
+Use `--baked` only with a reviewed snapshot containing the expected versions, services and dependency pins. This mode requires a full numeric Node version, probes service readiness and replaces that exact uv step with verification of `/etc/zipci-dependencies`. Verify service versions and configuration independently.
 
 For standalone conversion to stdout, use `zipci client import .github/workflows/test.yml`. It also accepts `--baked` and the all-jobs `--cache` flag. The optional [Python importer](../scripts/import-actions.py) has a separate feature set and requires PyYAML.
 

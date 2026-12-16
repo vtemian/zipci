@@ -22,7 +22,7 @@ const MAX_HEAD: usize = 16 * 1024;
 const MAX_BODY: usize = 25 * 1024 * 1024;
 const REPLAY_WINDOW: usize = 4096;
 
-fn read_secret(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_secret(path: &Path) -> Result<Vec<u8>> {
     let file = File::options()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -143,12 +143,13 @@ fn header<'a>(headers: &[httparse::Header<'a>], name: &str) -> Option<&'a str> {
     fields.next().is_none().then_some(value)
 }
 
-struct Receiver {
-    repo: String,
-    reference: String,
+type Submit = dyn FnMut(&str, &str, [u8; 32], &[u8]) -> u16;
+
+pub(crate) struct Receiver {
+    events: &'static [&'static str],
     secret: Vec<u8>,
     recent: VecDeque<(String, [u8; 32])>,
-    queue: Queue,
+    submit: Box<Submit>,
 }
 
 impl Receiver {
@@ -198,9 +199,10 @@ impl Receiver {
     }
 
     fn receive(&mut self, headers: &[httparse::Header<'_>], body: &[u8]) -> u16 {
-        if header(headers, "X-GitHub-Event") != Some("push") {
+        let Some(event) = header(headers, "X-GitHub-Event").filter(|e| self.events.contains(e))
+        else {
             return 204;
-        }
+        };
         if !header(headers, "Content-Type").is_some_and(|t| {
             t.split(';')
                 .next()
@@ -228,23 +230,9 @@ impl Receiver {
         {
             return 204;
         }
-        let Ok(push) = serde_json::from_slice::<Push>(body) else {
-            return 400;
-        };
-        if push.deleted
-            || push.reference != self.reference
-            || push.repository.full_name != self.repo
-        {
-            return 204;
-        }
-        if !matches!(push.after.len(), 40 | 64)
-            || !push.after.bytes().all(|c| c.is_ascii_hexdigit())
-            || push.after.bytes().all(|c| c == b'0')
-        {
-            return 400;
-        }
-        if !self.queue.submit(push.after.to_ascii_lowercase()) {
-            return 503;
+        let result = (self.submit)(event, id, tag, body);
+        if result != 202 {
+            return result;
         }
         if self.recent.len() == REPLAY_WINDOW {
             self.recent.pop_front();
@@ -252,9 +240,43 @@ impl Receiver {
         self.recent.push_back((id.to_owned(), tag));
         202
     }
+
+    pub(crate) fn new(
+        events: &'static [&'static str],
+        secret: Vec<u8>,
+        submit: impl FnMut(&str, &str, [u8; 32], &[u8]) -> u16 + 'static,
+    ) -> Self {
+        Self {
+            events,
+            secret,
+            recent: VecDeque::new(),
+            submit: Box::new(submit),
+        }
+    }
+
+    fn pushes(repo: String, reference: String, secret: Vec<u8>, queue: Queue) -> Self {
+        Self::new(&["push"], secret, move |_, _, _, body| {
+            let Ok(push) = serde_json::from_slice::<Push>(body) else {
+                return 400;
+            };
+            if push.deleted || push.reference != reference || push.repository.full_name != repo {
+                return 204;
+            }
+            if !matches!(push.after.len(), 40 | 64)
+                || !push.after.bytes().all(|c| c.is_ascii_hexdigit())
+                || push.after.bytes().all(|c| c == b'0')
+            {
+                return 400;
+            }
+            if !queue.submit(push.after.to_ascii_lowercase()) {
+                return 503;
+            }
+            202
+        })
+    }
 }
 
-fn loopback(address: &str) -> Result<SocketAddr> {
+pub(crate) fn loopback(address: &str) -> Result<SocketAddr> {
     let addr: SocketAddr = address.parse().context("--listen requires an IP:port")?;
     ensure!(
         addr.ip().is_loopback(),
@@ -326,17 +348,21 @@ pub fn listen(mut args: impl Iterator<Item = String>) -> Result<()> {
             Err(err) => eprintln!("cannot run push handler for {sha}: {err}"),
         }
     })?;
-    let mut receiver = Receiver {
-        repo,
-        reference,
-        secret,
-        queue,
-        recent: VecDeque::new(),
-    };
-
+    let receiver = Receiver::pushes(repo, reference, secret, queue);
     let listener = TcpListener::bind(addr).context("binding webhook listener")?;
     eprintln!("Listening for signed pushes on {}", listener.local_addr()?);
+    serve(listener, receiver, || false)
+}
+
+pub(crate) fn serve(
+    listener: TcpListener,
+    mut receiver: Receiver,
+    stopping: impl Fn() -> bool,
+) -> Result<()> {
     for stream in listener.incoming() {
+        if stopping() {
+            break;
+        }
         let mut stream = match stream {
             Ok(stream) => stream,
             Err(e)
@@ -347,8 +373,13 @@ pub fn listen(mut args: impl Iterator<Item = String>) -> Result<()> {
             {
                 continue;
             }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
             Err(e) => return Err(e.into()),
         };
+        stream.set_nonblocking(false)?;
         let request = BufReader::new(TimedRead(&stream, Instant::now() + Duration::from_secs(5)));
         let status = receiver.read_request(request).unwrap_or_else(|s| s);
         // RFC 9112 allows an empty reason phrase. No request data is echoed.
@@ -404,15 +435,15 @@ mod tests {
     #[test]
     fn only_a_matching_authenticated_push_runs_once() -> Result<()> {
         let (sent, received) = mpsc::channel();
-        let mut receiver = Receiver {
-            repo: "sample/app".into(),
-            reference: "refs/heads/main".into(),
-            secret: b"fixture".to_vec(),
-            recent: VecDeque::new(),
-            queue: Queue::new(move |sha| {
-                let _ = sent.send(sha);
-            })?,
-        };
+        let queue = Queue::new(move |sha| {
+            let _ = sent.send(sha);
+        })?;
+        let mut receiver = Receiver::pushes(
+            "sample/app".into(),
+            "refs/heads/main".into(),
+            b"fixture".to_vec(),
+            queue,
+        );
 
         let mut post = |raw: &str| receiver.read_request(raw.as_bytes()).unwrap_or_else(|s| s);
         let valid = request(PUSH, "one");

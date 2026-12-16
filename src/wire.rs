@@ -97,6 +97,7 @@ pub fn reader_to_file<R: Read>(input: &mut R, path: &Path, e: &Entry) -> Result<
 pub fn receive_files<R: Read>(input: &mut R, root: &Path) -> Result<()> {
     let entries: Vec<Entry> = recv(input)?;
     validate_entries(&entries)?;
+    crate::benchmark::received(&entries);
     for e in entries {
         reader_to_file(input, &root.join(&e.path), &e)?;
     }

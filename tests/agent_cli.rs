@@ -35,6 +35,29 @@ with (home / "ssh.log").open("a") as log:
 assert args[:2] == ["ci-test", "/usr/bin/zipci"]
 profile = "/srv/zipci/bundle/profile.toml"
 server = json.loads((home / "doctor.json").read_text())
+fault = (home / "fault").read_text() if (home / "fault").exists() else ""
+if args[2:] == ["--version"]:
+    print("zipci", "old" if fault == "version" else server["version"])
+    sys.exit(0)
+request_path = home / "request.json"
+if args[2:] == ["server", "environment", "--stdin", "--json"]:
+    body = sys.stdin.buffer.read()
+    req = json.loads(body)
+    assert set(req) == {"tools", "versions", "locks"}
+    request_path.write_bytes(body)
+if request_path.exists():
+    req = json.loads(request_path.read_bytes())
+    key = ("d" if req["locks"] else "c") * 64
+    profile = "/srv/zipci/environments/" + key + "/bundle/profile.toml"
+    if args[2:4] == ["server", "environment"]:
+        pins = {"node":"22.23.4", "python":"3.12", "uv":"0.8.22", "redis":"7",
+            "rust":"1.91", "go":"1.22", "postgres":"16"}
+        versions = {t: pins[t] for t in req["tools"]}
+        print(json.dumps({"ok": True, "created": False, "key": key,
+            "versions": {} if fault == "tools" else versions,
+            "profile": "/outside" if fault == "path" else profile,
+            "profile_id": "b" * 64 if fault == "id" else server["profile"]["id"]}))
+        sys.exit(0)
 if args[2:] == ["doctor", "--server", "--profile", profile, "--json"]:
     print(json.dumps(server))
     sys.exit(0)
@@ -63,7 +86,7 @@ if job["command"] == r'''printf '%s\n' zipci-onboard-v1 > "$ZIPCI_OUT/marker"'''
 else:
     assert job["command"] == r'''IFS= read -r marker < "$ZIPCI_DEPS/probe/marker"
 test "$marker" = zipci-onboard-v1
-for tool in bash bun cargo cat cc clang cmake composer curl docker dotnet env gcc git go grep java javac make mvn node npm npx pg_isready php pip pip3 pnpm pre-commit pytest python python3 redis-cli ruby ruff rustc sh sha256sum sort uv yarn; do
+for tool in bash bun cargo cat cc clang cmake composer curl docker dotnet env gcc git go grep java javac make mvn node npm npx pg_isready php pip pip3 pnpm pre-commit psql pytest python python3 redis-cli redis-server ruby ruff rustc sh sha256sum sort uv yarn; do
     if test -n "$(command -v "$tool")"; then printf '%s\n' "$tool"; fi
 done > "$ZIPCI_OUT/tools"
 '''
@@ -398,5 +421,142 @@ jobs:
         assert!(!repo.path("zipci.toml").exists());
         repo.assert_offline();
     }
+    Ok(())
+}
+
+#[test]
+fn detect_from_git_and_require_explicit_lock_transfer() -> Result<()> {
+    let repo = Repo::new(&[
+        (
+            "zipci.toml",
+            "[jobs.a]\ncommand='redis-cli ping && pg_isready'\ninputs=['input']",
+        ),
+        ("Cargo.toml", ""),
+        ("go.mod", ""),
+        (".node-version", "v22\n"),
+        ("package-lock.json", "{}"),
+        ("requirements.txt", "PRIVATE_FIXTURE\n"),
+        ("uv.lock", ""),
+    ])?;
+    fs::write(repo.path("requirements.txt"), "UNCOMMITTED")?;
+    let preview = repo.onboard(&["--host", "ci-test", "--dependencies", "--dry-run"], true)?;
+    let env = &preview["environment"];
+    assert_eq!(
+        env["tools"],
+        json!(["go", "node", "postgres", "python", "redis", "rust", "uv"])
+    );
+    assert_eq!(env["versions"], json!({"node":"22"}));
+    assert_eq!(env["lock_sha256"].as_object().unwrap().len(), 2);
+    assert!(!preview.to_string().contains("UNCOMMITTED"));
+    repo.assert_offline();
+    let no_locks = repo.onboard(&["--host", "ci-test"], true)?;
+    let request = || -> Result<Value> {
+        Ok(serde_json::from_slice(&fs::read(
+            repo.0.path().join("request.json"),
+        )?)?)
+    };
+    assert_eq!(request()?["locks"], json!({}));
+    assert!(no_locks["connection"].as_str().unwrap().starts_with("env-"));
+    let locked = repo.onboard(&["--host", "ci-test", "--dependencies"], true)?;
+    let sent = request()?;
+    assert_eq!(sent["locks"]["requirements.txt"], "PRIVATE_FIXTURE\n");
+    assert_ne!(locked["connection"], no_locks["connection"]);
+    let second = repo.onboard(&["--host", "ci-test", "--dependencies"], true)?;
+    assert_eq!(second["connection"], locked["connection"]);
+    assert_eq!(second["worker"]["created"], false);
+    Ok(())
+}
+
+#[test]
+fn refuse_an_unverified_environment_before_persisting_anything() -> Result<()> {
+    for fault in ["version", "path", "id", "tools"] {
+        let repo = Repo::new(&[("package.json", "{}")])?;
+        fs::write(repo.0.path().join("fault"), fault)?;
+        repo.onboard(&["--host", "ci-test"], false)?;
+        assert!(!repo.path("zipci.toml").exists());
+        assert!(!repo.0.path().join(".config/zipci/connections").exists());
+        if fault == "version" {
+            assert!(!repo.0.path().join("request.json").exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn workflow_pins_survive_a_second_enrollment() -> Result<()> {
+    let source=WORKFLOW.replace("      - run: make test","      - uses: actions/setup-node@v4\n        with:\n          node-version: '22'\n      - run: node --version");
+    let repo = Repo::new(&[(CI, &source)])?;
+    let a = repo.onboard(&["--host", "ci-test"], true)?;
+    let b = repo.onboard(&["--host", "ci-test"], true)?;
+    assert_eq!(a["environment"]["versions"]["node"], "22");
+    assert_eq!(a["environment"], b["environment"]);
+    assert_eq!(b["mode"], "existing");
+    assert_eq!(a["connection"], b["connection"]);
+    Ok(())
+}
+
+#[test]
+fn server_environment_preview_is_bounded_and_offline() -> Result<()> {
+    for (tools, valid) in [
+        ("python@3.12,node@22,redis", true),
+        ("python@@1", false),
+        ("node@19", false),
+        ("uv@0", false),
+        ("tool;env", false),
+        ("uv@1.2.3.4", false),
+        ("node@22,node@24", false),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zipci"))
+            .args([
+                "server",
+                "environment",
+                "--tools",
+                tools,
+                "--dry-run",
+                "--json",
+            ])
+            .output()?;
+        let data: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(out.status.success(), valid);
+        assert_eq!(data["ok"], valid);
+        if valid {
+            assert_eq!(
+                data["environment"]["versions"],
+                json!({"python":"3.12","node":"22"})
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_manifests_and_incompatible_options_stay_local() -> Result<()> {
+    let repo = Repo::new(&[("package.json", "{}")])?;
+    symlink("package.json", repo.path("package-lock.json"))?;
+    repo.git(&["add", "package-lock.json"])?;
+    repo.git(&["commit", "-qm", "link"])?;
+    for opts in [
+        vec!["--dependencies"],
+        vec!["--no-provision", "--dependencies"],
+        vec!["--environment", "--baked"],
+    ] {
+        let mut args = vec!["--host", "ci-test"];
+        args.extend(opts);
+        repo.onboard(&args, false)?;
+    }
+    repo.assert_offline();
+    Ok(())
+}
+
+#[test]
+fn explicit_opt_out_does_not_merge_conflicting_manifest_versions() -> Result<()> {
+    let repo = Repo::new(&[(".node-version", "22"), (".nvmrc", "20")])?;
+    repo.onboard(&["--host", "ci-test", "--dry-run"], false)?;
+    repo.assert_offline();
+    repo.onboard(&["--dry-run"], true)?;
+    let v = repo.onboard(&["--host", "ci-test", "--no-provision"], true)?;
+    assert_eq!(v["connection"], "default");
+    assert_eq!(v["environment"]["automatic"], false);
+    assert!(!repo.0.path().join("request.json").exists());
     Ok(())
 }

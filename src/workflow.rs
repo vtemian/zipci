@@ -1,7 +1,9 @@
 //! Native task YAML and offline import of the supported Actions subset.
 //! Both formats share the TOML pipeline validator and scheduler.
 mod matrix;
+mod tools;
 use crate::Pipeline;
+use crate::migration::{Mode, Row, StepReport, digest};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
 use serde_yaml_ng::Value;
@@ -50,11 +52,15 @@ struct Task {
     )]
     cases: Vec<crate::cases::Case>,
     discover: Option<crate::cases::Discover>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shards: Option<crate::cases::Shards>,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Tasks {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    environment: BTreeMap<String, String>,
     #[serde(rename(deserialize = "tasks"))]
     jobs: BTreeMap<String, Task>,
 }
@@ -295,91 +301,14 @@ fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
-fn service_check(name: &str, service: &Service, baked: bool) -> Result<&'static str> {
-    ensure!(baked, "services require a reviewed --baked snapshot");
-    let (port, command) = match name {
-        "postgres" => ("5432", "pg_isready -h 127.0.0.1"),
-        "redis" => ("6379", "redis-cli ping | grep -qx PONG"),
-        _ => bail!("unsupported service {name:?}"),
-    };
-    let image = service.image.split([':', '@']).next();
-    ensure!(image == Some(name), "unsupported image for {name}");
-    ensure!(
-        service.ports.iter().all(|p| p == &format!("{port}:{port}")),
-        "unsupported port mapping for {name}"
-    );
-    validate_env(&service.env)?;
-    if let Some(options) = &service.options {
-        ensure!(
-            options
-                .split_whitespace()
-                .filter(|s| s.starts_with('-'))
-                .all(|flag| flag.starts_with("--health-")),
-            "only service health checks can be replaced by snapshot readiness checks"
-        );
-    }
-    eprintln!("Verify the baked {name} service, version, environment, port and health check.");
-    Ok(command)
-}
-
-fn setup_action(action: &str, options: &Fields, commands: &mut Vec<String>) -> Result<()> {
-    let option = match action {
-        "actions/setup-node" => "node-version",
-        "actions/setup-python" => "python-version",
-        "astral-sh/setup-uv" => "version",
-        _ => bail!("unsupported action {action:?}"),
-    };
-    ensure!(
-        options.keys().all(|k| k == option),
-        "unsupported options on {action}"
-    );
-    let Some(version) = options.get(option) else {
-        ensure!(action != "actions/setup-node", "pin the full Node version");
-        let binary = if action == "actions/setup-python" {
-            "python"
-        } else {
-            "uv"
-        };
-        commands.push(format!("{binary} --version"));
-        return Ok(());
-    };
-    let parts: Vec<_> = version.split('.').collect();
-    ensure!(
-        (1..=3).contains(&parts.len())
-            && parts
-                .iter()
-                .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())),
-        "pin a numeric tool version"
-    );
-    if action == "actions/setup-node" {
-        ensure!(parts.len() == 3, "pin the full numeric Node version");
-        commands.push(format!("test \"$(node --version)\" = v{version}"));
-    } else {
-        let (binary, prefix) = if action == "actions/setup-python" {
-            ("python", "Python")
-        } else {
-            ("uv", "uv")
-        };
-        let expected = format!("{prefix} {version}");
-        // uv can append a parenthesized build identifier. Match complete
-        // numeric components, so Python 3.1 never accepts 3.10.
-        let suffix = if parts.len() < 3 {
-            format!(" | '{expected}.'*")
-        } else {
-            String::new()
-        };
-        commands.push(format!("case \"$({binary} --version)\" in '{expected}' | '{expected} '*{suffix}) ;; *) echo 'Expected {expected}' >&2; exit 1 ;; esac"));
-    }
-    Ok(())
-}
-
 impl ActionJob {
     fn convert(
         self,
         workflow_env: &Env,
         defaults: &RunDefaults,
-        baked: bool,
+        mode: Mode,
         cache: bool,
+        row: &mut Row,
     ) -> Result<Task> {
         ensure!(
             self.runs_on.starts_with("ubuntu-"),
@@ -395,104 +324,134 @@ impl ActionJob {
             .as_deref()
             .or(defaults.working_directory.as_deref());
         let mut commands = Vec::new();
-        if baked {
+        if mode != Mode::Plain {
             commands.push("export PATH=/opt/venv/bin:$PATH".to_owned());
         }
         for (name, service) in &self.services {
-            commands.push(service_check(name, service, baked)?.into());
+            commands.push(tools::service_check(name, service, mode, row)?);
         }
 
+        // Enforce the pipeline limit while expanding shared env values. A
+        // small YAML file can otherwise allocate one large copy per step.
+        let mut bytes = commands.iter().map(|s| s.len() + 1).sum::<usize>();
         let mut checkout = false;
         let mut ran = false;
-        for step in self.steps {
-            match (step.uses, step.run) {
-                (Some(uses), None) => {
-                    ensure!(
-                        step.shell.is_none() && step.working_directory.is_none(),
-                        "shell and working-directory are only valid on run steps"
-                    );
-                    ensure!(
-                        step.env.is_empty(),
-                        "environment on an action requires manual migration"
-                    );
-                    let (action, reference) =
-                        uses.split_once('@').context("missing action revision")?;
-                    ensure!(!reference.trim().is_empty(), "empty action revision");
-                    ensure!(
-                        action != "pre-commit/action",
-                        "pre-commit/action requires a Git index, which is absent from the guest workspace"
-                    );
-                    if action == "actions/checkout" {
+        for (i, step) in self.steps.into_iter().enumerate() {
+            let start = commands.len();
+            let script_sha256 = step.run.as_deref().map(digest);
+            let mut tool = None;
+            let convert = || -> Result<&'static str> {
+                match (step.uses, step.run) {
+                    (Some(uses), None) => {
                         ensure!(
-                            !ran && !checkout
-                                && step
-                                    .with
-                                    .iter()
-                                    .all(|(k, v)| k == "persist-credentials" && v == "false"),
-                            "unsupported checkout configuration"
+                            step.shell.is_none() && step.working_directory.is_none(),
+                            "shell and working-directory are only valid on run steps"
                         );
-                        checkout = true;
-                    } else {
                         ensure!(
-                            matches!(
+                            step.env.is_empty(),
+                            "environment on an action requires manual migration"
+                        );
+                        let (action, reference) =
+                            uses.split_once('@').context("missing action revision")?;
+                        ensure!(!reference.trim().is_empty(), "empty action revision");
+                        ensure!(
+                            action != "pre-commit/action",
+                            "pre-commit/action requires a Git index, which is absent from the guest workspace"
+                        );
+                        if action == "actions/checkout" {
+                            ensure!(
+                                !ran && !checkout
+                                    && step
+                                        .with
+                                        .iter()
+                                        .all(|(k, v)| k == "persist-credentials" && v == "false"),
+                                "unsupported checkout configuration"
+                            );
+                            checkout = true;
+                            Ok("checkout")
+                        } else {
+                            tool = Some(tools::setup_action(
                                 action,
-                                "actions/setup-python"
-                                    | "astral-sh/setup-uv"
-                                    | "actions/setup-node"
-                            ),
-                            "unsupported action {action:?}"
-                        );
-                        ensure!(baked, "cannot assume installed toolchain without --baked");
-                        setup_action(action, &step.with, &mut commands)?;
+                                reference,
+                                &step.with,
+                                mode,
+                                row,
+                                &mut commands,
+                            )?);
+                            Ok("tool_check")
+                        }
                     }
-                }
-                (None, Some(script)) => {
-                    ensure!(step.with.is_empty(), "unexpected 'with' on a run step");
-                    validate_env(&step.env)?;
-                    ensure!(!script.trim().is_empty(), "empty run step");
-                    ensure!(
-                        !["$GITHUB_", "${GITHUB_", "$RUNNER_", "${RUNNER_"]
-                            .iter()
-                            .any(|name| script.contains(name)),
-                        "GitHub runner variables require manual migration"
-                    );
-                    ran = true;
-                    let dir = step
-                        .working_directory
-                        .as_deref()
-                        .or(directory)
-                        .unwrap_or(".");
-                    if baked && script.trim() == "uv pip install --system -r dev-requirements.txt" {
+                    (None, Some(script)) => {
+                        ensure!(step.with.is_empty(), "unexpected 'with' on a run step");
+                        validate_env(&step.env)?;
+                        ensure!(!script.trim().is_empty(), "empty run step");
                         ensure!(
-                            step.env.is_empty() && workflow_env.is_empty() && dir == ".",
-                            "custom installation environment or directory requires manual migration"
+                            !["$GITHUB_", "${GITHUB_", "$RUNNER_", "${RUNNER_"]
+                                .iter()
+                                .any(|name| script.contains(name)),
+                            "GitHub runner variables require manual migration"
                         );
-                        commands.push("sha256sum --quiet -c /etc/zipci-dependencies".into());
-                        continue;
+                        ran = true;
+                        let dir = step
+                            .working_directory
+                            .as_deref()
+                            .or(directory)
+                            .unwrap_or(".");
+                        let installer =
+                            script.trim() == "uv pip install --system -r dev-requirements.txt";
+                        if mode == Mode::Baked && installer {
+                            ensure!(
+                                step.env.is_empty() && workflow_env.is_empty() && dir == ".",
+                                "custom installation environment or directory requires manual migration"
+                            );
+                            commands.push("sha256sum --quiet -c /etc/zipci-dependencies".into());
+                            return Ok("dependency_check");
+                        }
+                        let env = merge_env(&job_env, step.env);
+                        let mut argv = vec!["env".to_owned()];
+                        argv.extend(
+                            env.iter()
+                                .map(|(name, value)| quote(&format!("{name}={value}"))),
+                        );
+                        // GitHub enables pipefail only for explicitly selected Bash.
+                        let interpreter = match step.shell.or(shell) {
+                            None => "bash -ec",
+                            Some(Shell::Bash) => "bash --noprofile --norc -eo pipefail -c",
+                            Some(Shell::Sh) => "sh -ec",
+                        };
+                        let (script, kind) = if mode == Mode::Environment && installer {
+                            (
+                                "uv pip install --python /opt/venv/bin/python -r dev-requirements.txt",
+                                "venv_install",
+                            )
+                        } else {
+                            (script.as_str(), "run")
+                        };
+                        argv.extend([interpreter.to_owned(), quote(script)]);
+                        let command = argv.join(" ");
+                        commands.push(if dir == "." {
+                            command
+                        } else {
+                            // Each step starts in the workspace, regardless of earlier cd calls.
+                            format!("(cd {} && {command})", quote(dir))
+                        });
+                        Ok(kind)
                     }
-                    let env = merge_env(&job_env, step.env);
-                    let mut argv = vec!["env".to_owned()];
-                    argv.extend(
-                        env.iter()
-                            .map(|(name, value)| quote(&format!("{name}={value}"))),
-                    );
-                    // GitHub enables pipefail only for explicitly selected Bash.
-                    let interpreter = match step.shell.or(shell) {
-                        None => "bash -ec",
-                        Some(Shell::Bash) => "bash --noprofile --norc -eo pipefail -c",
-                        Some(Shell::Sh) => "sh -ec",
-                    };
-                    argv.extend([interpreter.to_owned(), quote(&script)]);
-                    let command = argv.join(" ");
-                    commands.push(if dir == "." {
-                        command
-                    } else {
-                        // Each step starts in the workspace, regardless of earlier cd calls.
-                        format!("(cd {} && {command})", quote(dir))
-                    });
+                    _ => bail!("each step requires exactly one of 'run' or 'uses'"),
                 }
-                _ => bail!("each step requires exactly one of 'run' or 'uses'"),
+            };
+            let kind = convert().with_context(|| format!("step {}", i + 1))?;
+            if let Some(command) = commands.get(start) {
+                bytes += command.len() + 1;
+                ensure!(bytes <= 128 * 1024 + 1, "invalid command length");
             }
+            row.steps.push(StepReport {
+                index: i + 1,
+                kind,
+                tool,
+                script_sha256,
+                command_sha256: commands.get(start).map(|s| digest(s)),
+            });
         }
         ensure!(ran, "job has no runnable steps");
         let minutes = self.timeout_minutes.unwrap_or(360);
@@ -511,23 +470,48 @@ impl ActionJob {
             bundles: None,
             cases: vec![],
             discover: None,
+            shards: None,
         })
     }
 }
 
 /// Import execution steps only. Trigger and permission policy stay external.
 pub fn import(text: &str, baked: bool, cache: bool) -> Result<String> {
+    let mode = if baked { Mode::Baked } else { Mode::Plain };
+    Ok(analyze(text, mode, cache)?.0)
+}
+
+pub(crate) fn analyze(
+    text: &str,
+    mode: Mode,
+    cache: bool,
+) -> Result<(String, BTreeMap<String, Row>)> {
     validate_yaml(text, "jobs")?;
     let actions: Actions = serde_yaml_ng::from_str(text)?;
     validate_env(&actions.env)?;
     let mut jobs = BTreeMap::new();
-    for (name, job) in matrix::expand(actions.jobs)? {
+    let mut rows = BTreeMap::new();
+    for (name, (source_job, job)) in matrix::expand(actions.jobs)? {
+        let mut row = Row {
+            source_job,
+            needs: job.needs.clone(),
+            ..Row::default()
+        };
         let task = job
-            .convert(&actions.env, &actions.defaults.run, baked, cache)
-            .with_context(|| format!("job {name:?}"))?;
+            .convert(&actions.env, &actions.defaults.run, mode, cache, &mut row)
+            .with_context(|| format!("job {:?}", row.source_job))?;
+        row.command_sha256 = digest(&task.command);
+        rows.insert(name.clone(), row);
         jobs.insert(name, task);
     }
-    Tasks { jobs }.validated_toml()
+    Ok((
+        Tasks {
+            jobs,
+            environment: BTreeMap::new(),
+        }
+        .validated_toml()?,
+        rows,
+    ))
 }
 
 #[cfg(test)]

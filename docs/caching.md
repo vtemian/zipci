@@ -24,6 +24,35 @@ zipci plan --rev HEAD --profile "$profile" --state "$state"
 
 Compare `tree` for the Merkle root of the selected Git paths, object IDs and executable bits. Compare `recipe` to include job name, command, timeout, dependency names, snapshot fingerprint, runtime policy and any pinned files. The final `key` includes actual upstream artifact digests. If a rebuilt library produces identical files, downstream tests can reuse their previous results.
 
+## Explain a miss
+
+Use the same checkout and local state for both commands, including when a worker runs over SSH.
+
+```sh
+zipci client plan --connection default --json
+zipci client run --connection default --json
+```
+
+Look at `jobs.<name>.cache_explanation` in the plan, run JSON or `--report` file. For example, an edit to a producer can change its output and cause a downstream miss even when the consumer's own files are unchanged.
+
+```json
+{"reasons":["upstream_changed"],"upstream":["build"]}
+```
+
+| Reason | What to check |
+| --- | --- |
+| `hit`, `pending`, `disabled` | Check `source`, `waiting_for` or the job's cache setting. |
+| `first_run` | No previous successful execution was recorded here for this job. |
+| `inputs_changed`, `selection_changed` | Compare selected paths, contents and modes. With unchanged selectors, `changes` lists added, removed and modified paths. Renames appear as removal and addition. |
+| `upstream_changed` | The dependency names or artifact digests changed. Check the jobs listed in `upstream`. |
+| `runtime_changed`, `command_changed`, `timeout_changed`, `bundles_changed`, `observer_changed` | Compare the snapshot and runtime policy, command, timeout, bundle pins or input observer. |
+| `result_missing` | The prior successful key still matches. Check for eviction or a disconnected shared cache. |
+| `key_changed`, `history_unavailable` | A key changed for an unclassified reason, or the local comparison record is unreadable. |
+
+A miss can have several reasons. `previous_commit` identifies the last recorded **successful cacheable execution** of this job in the checkout, even across branches. Hits, failed executions and plans never replace it. ZipCI keeps a small atomic record under `--state` in `explain-v1/`, separate from shared cache objects. It stores fingerprints, the commit, timeout and dependency names, without command text or file contents. Reports may contain file names. Protect state and reports within the same trust boundary as the repository.
+
+Diagnostics never determine reuse. A missing comparison record, an unavailable Git base or an unwritable diagnostics directory cannot block execution. `details_limited: true` signals incomplete evidence, for example after a selector change or when the previous commit has been pruned. ZipCI lists up to 16 changed paths per job and tracks individual dependencies for up to 128 inputs from other jobs. A plan or run reads at most eight Git diffs of up to 512 KiB each.
+
 ## Compare input sets before rolling out a change
 
 [compare-inputs.py](../scripts/compare-inputs.py) applies two fixed pipeline files to local Git history. Use Python 3.11 or newer. YAML files also require PyYAML. Validate both pipelines with `zipci check` first.

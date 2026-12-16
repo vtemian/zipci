@@ -1,12 +1,18 @@
 mod agent;
+mod benchmark;
 mod cases;
 mod doctor;
+mod environment;
+mod explain;
+mod github;
 mod history;
 mod hook;
 mod input_cache;
 mod merkle;
+mod migration;
 mod observe;
 mod onboard;
+mod optimize;
 mod proof;
 mod provision;
 mod remote;
@@ -37,9 +43,11 @@ use std::{
 use vm::{Executor, Profile};
 use wire::{Entry, mix, path_ok};
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pipeline {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    environment: BTreeMap<String, String>,
     jobs: BTreeMap<String, Job>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -71,6 +79,8 @@ struct Job {
     )]
     cases: Vec<crate::cases::Case>,
     discover: Option<crate::cases::Discover>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shards: Option<crate::cases::Shards>,
 }
 fn one_slot() -> usize {
     1
@@ -103,6 +113,7 @@ impl Pipeline {
         Ok(p)
     }
     fn validate(&self) -> Result<()> {
+        environment::validate(&self.environment)?;
         let p = self;
         for (name, j) in &p.jobs {
             if let Some(profile) = &j.profile {
@@ -430,6 +441,7 @@ fn transfer(
     files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
     let entries: Vec<_> = files.iter().map(|(e, _)| e.clone()).collect();
     wire::validate_entries(&entries)?;
+    benchmark::sent(&entries);
     wire::send(s, &entries)?;
     let mut git = if blobs.is_empty() {
         None
@@ -728,6 +740,7 @@ fn plan(
     pipeline: &Pipeline,
     options: Options<'_>,
 ) -> Result<serde_json::Value> {
+    let explanations = explain::History::new(repo, state, options.observer);
     let estimates = history::estimates(state, pipeline);
     let selected = repo.selections(pipeline)?;
     let mut done = BTreeMap::new();
@@ -744,26 +757,27 @@ fn plan(
         let mut key = None;
         let mut source = None;
         let mut observed = None;
-        let status = if !job.cache {
-            "disabled"
+        let (status, explanation) = if !job.cache {
+            ("disabled", explain::Finding::simple("disabled"))
         } else if !missing.is_empty() {
-            "pending"
+            ("pending", explain::Finding::simple("pending"))
         } else {
             let item = Prepared::new(n, job, vm, options.observer, inputs, &done)?;
             let product = item
                 .lookup(state, options.shared, &inputs.blobs, true)
                 .with_context(|| format!("job {n}"))?;
-            key = Some(item.key);
-            if let Some((product, kind, count)) = product {
+            let decision = if let Some((product, kind, count)) = product {
                 source = Some(kind);
                 if matches!(kind, "observed" | "observed-content") {
                     observed = Some(count);
                 }
                 done.insert(n.to_string(), product);
-                "hit"
+                ("hit", explain::Finding::simple("hit"))
             } else {
-                "miss"
-            }
+                ("miss", explanations.miss(n, job, vm, inputs, &item))
+            };
+            key = Some(item.key);
+            decision
         };
         // This projection is comparable even on a worker with no cache.
         // Include dependency names without guessing their output digests.
@@ -787,6 +801,7 @@ fn plan(
             n,
             serde_json::json!({
                 "status":status,
+                "cache_explanation":explanation,
                 "source":source,
                 "profile":job.profile,
                 "tree":inputs.root(),
@@ -912,6 +927,7 @@ impl Run<'_> {
             .map(File::create_new)
             .transpose()
             .context("report must name a new file")?;
+        let explanations = explain::History::new(self.repo, self.state, self.options.observer);
         let ranks = history::order(pipeline, self.state);
         thread::scope(|scope| {
             let (send, receive) = mpsc::channel();
@@ -1003,13 +1019,25 @@ impl Run<'_> {
                                 "{next}: cache hit{label} in {:.3} ms ({source})",
                                 item.since.elapsed().as_secs_f64() * 1000.0
                             );
-                            report.insert(next.clone(),serde_json::json!({"status":"hit","source":source,"waited":waited,"elapsed_ms":item.since.elapsed().as_millis(),"digest":product.digest}));
+                            report.insert(next.clone(),serde_json::json!({"status":"hit","cache_explanation":explain::Finding::simple("hit"),"source":source,"waited":waited,"elapsed_ms":item.since.elapsed().as_millis(),"digest":product.digest}));
                             done.insert(next.clone(), product);
                             waiting.remove(&choice);
                             continue;
                         }
                     }
                     waiting.remove(&choice);
+                    let explanation = if job.cache {
+                        explanations.miss(
+                            next,
+                            job,
+                            self.options.executor(job, self.vm)?,
+                            inputs,
+                            &item,
+                        )
+                    } else {
+                        explain::Finding::simple("disabled")
+                    };
+                    explanation.announce(next);
                     let send = send.clone();
                     let worker = capacity.reserve(index, job.slots);
                     scope.spawn(move || {
@@ -1017,9 +1045,13 @@ impl Run<'_> {
                         let result = self
                             .job(next, job, &inputs.blobs, item, lock, worker)
                             .with_context(|| format!("job {next}"));
+                        if result.is_ok() {
+                            explanation.save();
+                        }
                         let _ = send.send((
                             next,
                             result,
+                            explanation,
                             scheduled,
                             started.elapsed(),
                             index,
@@ -1036,7 +1068,7 @@ impl Run<'_> {
                     }
                     break;
                 }
-                let (name, result, begin, end, index, worker) =
+                let (name, result, explanation, begin, end, index, worker) =
                     if occupied < max && !blocked.is_empty() && failed.is_none() {
                         match receive.recv_timeout(RETRY) {
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1049,6 +1081,7 @@ impl Run<'_> {
                 capacity.release(index, pipeline.jobs[name].slots);
                 let mut row = serde_json::json!({
                     "status": if result.is_ok() {"executed"} else {"failed"},
+                    "cache_explanation": explanation,
                     "start_ms": begin.as_millis(),
                     "elapsed_ms": (end-begin).as_millis(),
                     "digest": result.as_ref().ok().map(|p|&p.digest)
@@ -1074,6 +1107,7 @@ impl Run<'_> {
                     "waited_hits":coalesced,"elapsed_ms":started.elapsed().as_millis(),
                     "passed":failed.is_none() && done.len()==pipeline.jobs.len()
                 });
+                benchmark::add_metrics(&mut summary);
                 if let Some(suites) = self.options.suites {
                     summary["suites"] = serde_json::to_value(suites)?;
                 }
@@ -1116,7 +1150,11 @@ const CLIENT_HELP: &str = "ZipCI client
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
   zipci client onboard [--workflow FILE] [--host SSH_ALIAS] [--verify] [--dry-run] [--json]
+                       [--environment | --no-provision] [--dependencies]
   zipci client verify [--connection NAME] [--json]
+  zipci client migration --workflow FILE [--pipeline FILE] [--environment] [--json]
+  zipci client optimize [--shards N] [--target SUITE] [--output FILE] [--json]
+  zipci client benchmark (--profile FILE | --connection NAME --allow-remote) [--example] [--change REV] [--trials N] [--json]
   zipci client skill [--install codex|claude|agents] [--dry-run] [--json]
   zipci client init [--json]
   zipci client check [--json]
@@ -1135,6 +1173,8 @@ Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
 const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
   zipci server setup [--dry-run] [--json]
+  zipci server environment --tools python,node [--dry-run] [--json]
+  zipci server github <serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
   zipci server doctor [--profile FILE] [--json]
 
 Default profile: /srv/zipci/bundle/profile.toml
@@ -1182,6 +1222,11 @@ fn cli() -> Result<()> {
             (true, "skill") => return skill::run(args),
             (true, "verify") => return agent::verify(args),
             (true, "onboard") => return agent::run(args),
+            (true, "optimize") => return optimize::run(args),
+            (true, "migration") => return migration::run(args),
+            (true, "benchmark") => return benchmark::run(args),
+            (false, "github") => return github::run(args),
+            (false, "environment") => return environment::run(args),
             (true, "setup") => action = "setup-client".into(),
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),

@@ -245,6 +245,7 @@ impl Executor for Profile {
         send_inputs: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
     ) -> Result<Reply> {
         let start = Instant::now();
+        let setup_started = start;
         // KVM allocation and vsock setup can fail before the handshake.
         // Never retry after beginning to send a request.
         let mut delays = [0, 250, 1000, 3000].into_iter().peekable();
@@ -294,6 +295,7 @@ impl Executor for Profile {
                 remaining,
                 File::create(&log_path)?,
             )?;
+            crate::benchmark::vm_launched();
             let mut phase = RestorePhase::Startup;
             let result: Result<Reply> = (|| {
                 let mut load = json!({
@@ -336,6 +338,7 @@ impl Executor for Profile {
                     ack.starts_with(b"OK ") && ack.ends_with(b"\n"),
                     "Firecracker vsock handshake failed"
                 );
+                crate::benchmark::vm_ready(setup_started.elapsed());
                 phase = RestorePhase::Submitted;
                 wire::send(
                     &mut s,

@@ -19,7 +19,9 @@ brew install vtemian/tap/zipci
 zipci client onboard --host ci --verify
 ```
 
-ZipCI validates an existing pipeline, converts a GitHub Actions workflow or creates a starter. It runs two sample jobs, repeats them from cache and flags missing tools. Review the pipeline before running your project.
+ZipCI checks your pipeline, converts a GitHub Actions workflow or creates a starter. It runs two sample jobs twice to verify cache reuse. Review the proposed command before running project code.
+
+**On main** · The 0.2.0 development build adds [automatic environments](docs/runtime.md), [test sharding](docs/optimization.md), [GitHub triggers](docs/github-integration.md) and a [three-runner benchmark](docs/matched.md). The published packages are 0.1.2.
 
 ## Coding agents
 

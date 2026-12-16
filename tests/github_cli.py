@@ -1,0 +1,345 @@
+"""Offline end-to-end test. Usage: python3 tests/github_cli.py /path/to/zipci"""
+import contextlib
+import hashlib
+import hmac
+import http.client
+import http.server
+import json
+import os
+from pathlib import Path
+import secrets
+import select
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+def wait_for(predicate):
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline:
+        if result := predicate():
+            return result
+        time.sleep(0.06)
+    raise AssertionError("timed out waiting for the worker")
+
+
+def adapters(root, port):
+    # No production URL or protocol override. Replace only the command-line
+    # transports. All Git operations use a real repository with networking off.
+    bin_dir = root / "bin"
+    bin_dir.mkdir()
+    preamble = f"""#!{sys.executable} -I
+from pathlib import Path
+import os, sys
+root = Path({str(root)!r})
+args = sys.argv[1:]
+if "GH_TOKEN" in os.environ or "GITHUB_TOKEN" in os.environ:
+    (root / "leaked").touch()
+    sys.exit(1)
+"""
+    (bin_dir / "git").write_text(preamble + f"""
+import time
+if "fetch" in args:
+    assert args[-2] == "git@github.com:demo/app.git"
+    assert args[-1] in ("+refs/heads/main:refs/zipci/incoming", "+refs/pull/7/head:refs/zipci/incoming")
+    args[-2] = str(root / "repo")
+    with (root / "fetches").open("a") as f:
+        print("fetch", file=f)
+    if (root / "hold").exists():
+        (root / "started").write_text(str(os.getpid()))
+        time.sleep(30)
+os.environ["GIT_ALLOW_PROTOCOL"] = "file"
+os.execv({shutil.which("git")!r}, ["git", *args])
+""")
+    (bin_dir / "curl").write_text(preamble + f"""
+import http.client
+assert args[0] == "--disable" and "@-" in args and "-L" not in args
+assert args[args.index("--proto")+1] == "=https"
+assert args[-1].startswith("https://api.github.com/repos/demo/app/")
+assert all((root / "token").read_text().strip() not in a for a in args)
+auth = sys.stdin.read().strip().removeprefix("Authorization: ")
+conn = http.client.HTTPConnection("127.0.0.1", {port}, timeout=3)
+payload = args[args.index("--data-binary")+1] if "--data-binary" in args else None
+conn.request("POST" if payload else "GET", args[-1][len("https://api.github.com"):],
+             payload, {{"Authorization": auth}})
+response = conn.getresponse()
+print(response.read().decode(), response.status, sep="\\n", end="")
+""")
+    for path in bin_dir.iterdir():
+        path.chmod(0o700)
+    return dict(os.environ, PATH=str(bin_dir) + os.pathsep + os.environ["PATH"],
+                GH_TOKEN="canary", GITHUB_TOKEN="canary")
+
+
+def test(binary, root):
+    key, token = secrets.token_hex(32), secrets.token_hex(24)
+    repo, config = root / "repo", root / "github.toml"
+    profile, state = root / "profile", root / "state"
+    state.mkdir(mode=0o700)
+    repo.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.email=test@example.invalid", "-c", "user.name=Test",
+             "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", *args],
+            cwd=repo, text=True, env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull,
+                                         GIT_CONFIG_NOSYSTEM="1", GIT_ALLOW_PROTOCOL="file")
+        ).strip()
+
+    git("init", "--quiet", "-b", "main")
+    (repo / "zipci.toml").write_text(
+        f'[jobs.sample]\ncommand="touch {root}/should-not-execute"\ninputs=[]\ncache=true\n'
+    )
+    git("add", "zipci.toml")
+    git("commit", "-qm", "test")
+    sha = git("rev-parse", "HEAD")
+    git("update-ref", "refs/pull/7/head", sha)
+    profile.write_text(f"id='{'a' * 64}'\nfirecracker='absent'\nsnapshot='s'\nmemory='m'\nrootfs='r'\n")
+    profile.chmod(0o600)
+    plan = json.loads(subprocess.check_output(
+        [binary, "plan", "--repo", repo, "--profile", profile, "--state", root / "missing"]
+    ))
+
+    def seed(scope):
+        obj = state / "caches" / scope / "objects" / plan["jobs"]["sample"]["key"]
+        (obj / "outputs").mkdir(parents=True)
+        (obj / "digest").write_text(hashlib.sha256(b"").hexdigest())
+
+    seed("push")
+    config.write_text(f"""repo='demo/app'
+branch='main'
+state='{state}'
+listen='127.0.0.1:0'
+secret_file='{root / "secret"}'
+token_file='{root / "token"}'
+profile='{profile}'
+approvers=[42]
+""")
+    config.chmod(0o600)
+    for name, value in [("secret", key), ("token", token)]:
+        path = root / name
+        path.write_text(value + "\n")
+        path.chmod(0o600)
+
+    statuses, seen, rejected = [], [], []
+    identity = {"full_name": "demo/app"}
+    push = dict(repository=identity, ref="refs/heads/main", after=sha, deleted=False,
+                handler="touch should-not-execute", repository_url="file:///ignored")
+    pr = dict(number=7, state="open", draft=False, base=dict(ref="main", repo=identity),
+              head=dict(sha=sha, repo=identity))
+    approval = dict(id=99, commit_id=sha, user=dict(id=42), state="approved")
+    event = dict(action="submitted", repository=identity, pull_request=pr, review=approval)
+    live = dict(approval, state="APPROVED")
+
+    class Api(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, body, status):
+            assert self.headers["Authorization"] == f"Bearer {token}"
+            self.send_response(status)
+            self.end_headers()
+            self.wfile.write(json.dumps(body).encode())
+
+        def do_GET(self):
+            seen.append(self.path)
+            if (root / "outage").exists():
+                return self.reply({}, 503)
+            self.reply({"/repos/demo/app/pulls/7": pr,
+                        "/repos/demo/app/pulls/7/reviews/99": live}[self.path], 200)
+
+        def do_POST(self):
+            assert self.path == f"/repos/demo/app/statuses/{sha}"
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            statuses.append((data["context"], data["state"]))
+            if data["state"] == "pending" and (root / "dismiss-pending").exists():
+                live["state"] = "DISMISSED"
+            if data["state"] == "success" and (root / "reject-terminal").exists():
+                rejected.append(data["description"])
+                return self.reply({}, 503)
+            self.reply({}, 201)
+
+    def cli(action, *args, fail=False):
+        result = subprocess.run([binary, "server", "github", action, "--config", config,
+                                 "--json", *map(str, args)], text=True, capture_output=True)
+        assert bool(result.returncode) == fail, (result.stderr, result.stdout)
+        if not fail:
+            return json.loads(result.stdout)
+
+    def phase(run_id, expected, sent=True):
+        def ready():
+            r = cli("list")["runs"][run_id - 1]
+            if r["phase"] not in ("queued", "running", "cancelling"):
+                assert r["phase"] == expected, (r, cli("logs", "--id", run_id))
+                return r if r["status_sent"] == sent else None
+        return wait_for(ready)
+
+    @contextlib.contextmanager
+    def listener():
+        with subprocess.Popen([binary, "server", "github", "serve", "--config", config],
+                              env=env, cwd=root, stderr=subprocess.PIPE, text=True) as proc:
+            try:
+                assert select.select([proc.stderr], [], [], 6)[0]
+                line = proc.stderr.readline().strip()
+                assert line.startswith("Listening for GitHub events on 127.0.0.1:"), line
+                yield int(line.rsplit(":", 1)[1])
+            finally:
+                proc.terminate()
+                try:
+                    output = proc.communicate(timeout=6)[1]
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise
+                assert proc.returncode == 0 and token not in output and key not in output, output
+
+    def send(payload, expected, kind="push", changed=False):
+        body = json.dumps(payload).encode()
+        headers = {"Content-Type": "application/json", "X-GitHub-Event": kind,
+                   "X-GitHub-Delivery": secrets.token_hex(16),
+                   "X-Hub-Signature-256": "sha256=" + hmac.digest(key.encode(), body, "sha256").hex()}
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as conn:
+            conn.request("POST", "/github", body + (b" " if changed else b""), headers)
+            reply = conn.getresponse()
+            reply.read()
+            assert reply.status == expected, (reply.status, expected)
+
+    config.chmod(0o644)
+    cli("list", fail=True)
+    config.chmod(0o600)
+    with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        env = adapters(root, server.server_port)
+        with listener() as port:
+            send(push, 401, changed=True)
+            send(dict(push, repository={"full_name": "other/app"}), 204)
+            send(dict(push, ref="refs/heads/feature"), 204)
+            send(dict(push, deleted=True), 204)
+            send(dict(push, after="--upload-pack=bad"), 400)
+            review = "pull_request_review"
+            send(event, 204, "pull_request")
+            for bad in [dict(pr, draft=True), dict(pr, state="closed"),
+                        dict(pr, head=dict(sha=sha, repo={"full_name": "fork/app"})),
+                        dict(pr, base=dict(ref="untrusted", repo=identity))]:
+                send(dict(event, pull_request=bad), 204, review)
+            for bad in [dict(approval, user=dict(id=9)), dict(approval, state="dismissed"),
+                        dict(approval, commit_id="a" * 40)]:
+                send(dict(event, review=bad), 204, review)
+            assert not cli("list")["runs"]
+            send(push, 202)
+            send(push, 204)
+            phase(1, "success")
+            assert "cache hit" in cli("logs", "--id", 1)["log"]
+            assert statuses == [("zipci/push", "pending"), ("zipci/push", "success")]
+            send(dict(push, after="b" * 40), 202)
+            phase(2, "stale", sent=False)
+            send(event, 202, review)
+            # Same inputs, separate trust scope, missing VM. Never serve a push hit here.
+            phase(3, "failure")
+            assert statuses[2:] == [("zipci/pull-request", "pending"), ("zipci/pull-request", "failure")]
+            assert len(seen) == 6  # Before fetch, after fetch and after posting pending.
+            seed("pr-7")
+            assert cli("rerun", "--id", 3)["run"]["rerun_of"] == 3
+            phase(4, "success")
+            assert "cache hit" in cli("logs", "--id", 4)["log"]
+            live["state"] = "DISMISSED"
+            cli("rerun", "--id", 4)
+            phase(5, "stale", sent=False)
+            assert len(statuses) == 6
+
+            (root / "hold").touch()
+            cli("rerun", "--id", 1)
+            wait_for((root / "started").exists)
+            cli("rerun", "--id", 6, fail=True)
+            cli("rerun", "--id", 1)
+            assert cli("cancel", "--id", 7)["run"]["phase"] == "cancelled"
+            assert cli("cancel", "--id", 6)["run"]["phase"] == "cancelling"
+            phase(6, "cancelled")
+            assert statuses[-1] == ("zipci/push", "error")
+            try:
+                os.kill(int((root / "started").read_text()), 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise AssertionError("cancelled fetch still running")
+            phase(7, "cancelled", sent=False)
+        with listener() as port:
+            send(push, 204)
+            assert len(cli("list")["runs"]) == 7
+            (root / "outage").touch()
+            cli("rerun", "--id", 4)
+            phase(8, "error")
+            assert statuses[-1] == ("zipci/pull-request", "error")
+            assert not (state / "run-8.log").exists()
+            (root / "outage").unlink()
+            (root / "hold").unlink()
+
+            # A previously valid approval disappears during the API request.
+            # Resolve the pending status without ever spawning the runner.
+            live["state"] = "APPROVED"
+            (root / "dismiss-pending").touch()
+            cli("rerun", "--id", 4)
+            phase(9, "error")
+            assert statuses[-2:] == [("zipci/pull-request", "pending"),
+                                    ("zipci/pull-request", "error")]
+            assert not (state / "run-9.log").exists()
+            (root / "dismiss-pending").unlink()
+
+            # A real terminal posting failure survives a listener restart.
+            (root / "reject-terminal").touch()
+            cli("rerun", "--id", 1)
+            assert phase(10, "success", sent=False)["status_pending"]
+            wait_for(lambda: len(rejected) == 3)
+            assert all("#10" in description for description in rejected)
+
+        (root / "reject-terminal").unlink()
+        fetches = (root / "fetches").read_bytes()
+        ledger = state / "runs.json"
+        saved = json.loads(ledger.read_text())
+        # Simulate a crash after persisting final phase and before posting.
+        # Earlier attempts for this commit must not replace the latest status.
+        for run_id in (1, 4, 9):
+            saved["runs"][run_id - 1].update(status_sent=False, status_pending=True)
+        ledger.write_text(json.dumps(saved))
+        before = len(statuses)
+        with listener() as port:
+            assert not phase(10, "success")["status_pending"]
+            assert not phase(9, "error")["status_pending"]
+            assert not phase(1, "success", sent=False)["status_pending"]
+            assert not phase(4, "success", sent=False)["status_pending"]
+            assert not phase(7, "cancelled", sent=False)["status_pending"]
+        assert statuses[before:] == [("zipci/push", "success"),
+                                    ("zipci/pull-request", "error")]
+
+        # An interrupted runner is never executed again just to recover status.
+        cli("rerun", "--id", 1)
+        saved = json.loads(ledger.read_text())
+        saved["runs"][-1]["phase"] = "running"
+        ledger.write_text(json.dumps(saved))
+        before = len(statuses)
+        with listener() as port:
+            assert not phase(11, "error")["status_pending"]
+        assert statuses[before:] == [("zipci/push", "error")]
+        assert (root / "fetches").read_bytes() == fetches
+
+        # Periodically replaced administrator files must stay protected even
+        # after startup. Refuse a writable policy before creating a run log.
+        with listener() as port:
+            profile.chmod(0o666)
+            cli("rerun", "--id", 1)
+            phase(12, "error")
+            assert not (state / "run-12.log").exists()
+            profile.chmod(0o600)
+        server.shutdown()
+    assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
+    for path in [state / "runs.json", *state.glob("run-*.log")]:
+        contents = path.read_text()
+        assert token not in contents and key not in contents
+    print("Signed push, PR approval rechecks, isolated cache, status recovery, logs, cancellation and reruns passed.")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory() as tmp:
+        test(Path(sys.argv[1]).resolve(), Path(tmp).resolve())

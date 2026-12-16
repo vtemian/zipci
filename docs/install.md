@@ -26,6 +26,10 @@ brew install vtemian/tap/zipci
 
 [GitHub Releases](https://github.com/vtemian/zipci/releases) also offers standalone archives, static Linux packages and checksums.
 
+## Development build
+
+The binary packages above provide 0.1.2. Automatic environment selection, migration reports, optimization, GitHub event management and matched benchmarks require the 0.2.0 sources. Use the same revision on both machines. From a checkout with Rust 1.85+ run `cargo build --release --locked` and use `target/release/zipci` for these commands. On the worker automatic sudo requires a reviewed, root-owned binary at `/usr/bin/zipci`. A custom installation can reuse a prebuilt [environment](runtime.md) with `--program /absolute/path/to/zipci`. The host CLI can be dynamically linked because setup pins a separate static guest.
+
 ## Server
 
 On the Ubuntu worker, run this once as your existing SSH user with administrator privileges. ZipCI invokes `sudo` internally.
@@ -46,22 +50,18 @@ zipci client onboard --host ci --verify
 
 This checks your pipeline, enrolls the worker and tests the connection. When there is one GitHub Actions workflow, ZipCI imports it. If there are several, choose a path with `--workflow .github/workflows/test.yml`. With no workflow it creates the starter. Existing pipelines are validated in place. See [conversion and supported steps](github.md#convert-in-place).
 
-Verification uses a separate temporary checkout. It sends a fixed pair of jobs, checks the artifact passed between them, then repeats the run against the same temporary cache. Expect two executions followed by two local hits and zero executions. No source from your repository leaves the client during onboarding.
+Verification uses a separate temporary checkout. It sends a fixed pair of jobs, checks the artifact passed between them, then repeats the run against the same temporary cache. Expect two executions followed by two local hits and zero executions. The verification jobs use fixed example inputs. On 0.2.0 the client sends detected tool names and version constraints to provision an [environment](runtime.md) when needed. New snapshots require noninteractive sudo or a separate administrator build. Only `--dependencies` sends supported lockfiles, which must contain public dependencies and no credentials. Use `--no-provision` to keep the minimal guest.
 
 The guest tool check compares common commands in the pipeline to tools available on the guest PATH. It cannot see inside every script, verify every dependency or guarantee a project will pass. If tools are missing, use a [snapshot](snapshots.md) prepared for your project. Repeating server setup preserves an existing snapshot.
 
-Review the pipeline before running trusted jobs. With the default connection and a TOML pipeline, use the following command.
-
-```sh
-zipci client run --connection default --pipeline zipci.toml
-```
+Review the pipeline and the destination before running trusted jobs. **Use the exact connection and pipeline in the printed run command** or the JSON `run_command` field. Automatic environments get a dedicated `env-…` connection derived from the host, program and snapshot identity. A saved default connection may point to a different machine.
 
 Repeat to check cache reuse. Only jobs with caching enabled can hit. Once the pipeline is committed, omit `--pipeline` to use the configuration at the selected revision. Job inputs always come from Git.
 
 ### Other starting points
 
 - **Preview offline** with `zipci client onboard --dry-run --json`. To convert locally, omit `--dry-run`. Neither command requires a worker.
-- **Verify an existing connection** with `zipci client verify`. This uses the same fixed sample and works outside a repository.
+- **Verify an existing connection** with `zipci client verify --connection NAME`. This uses the same fixed sample and works outside a repository.
 - **Keep connections separate** with `--connection NAME`. Use a new name for a new worker or a changed snapshot identity. Setup stores the pinned identity under `~/.config/zipci/connections/NAME` and separates caches by connection and checkout path.
 - **Use a custom worker** with `--host ALIAS --program /opt/zipci/zipci --profile /srv/ci/bundle/profile.toml`. Paths and host must come from the operator. Onboarding never reads a worker address from a repository.
 
