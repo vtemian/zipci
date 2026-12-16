@@ -7,7 +7,7 @@ const SCRIPT: &str = include_str!("../scripts/provision.py");
 const HELP: &str = "zipci server setup [--json] [--dry-run]
 Prepare this x86-64 Ubuntu KVM worker for trusted jobs. Uses sudo when needed.
 Installs missing host tools, grants KVM access to the invoking user (zipci
-when run directly as root), downloads pinned demo inputs and verifies a
+when run directly as root), downloads pinned snapshot inputs and verifies a
 sealed snapshot. SSH access remains under your control. Repeats verify the
 existing installation. --dry-run prints the plan without changing the host.";
 
@@ -26,7 +26,7 @@ fn setup(args: &[String], structured: bool) -> Result<Value> {
             "profile":"/srv/zipci/bundle/profile.toml",
             "platform":"x86_64 Linux with KVM", "firecracker":"v1.18.0",
             "steps":["check KVM","install missing host tools","grant worker KVM access",
-                     "download and verify pinned inputs","build and seal a snapshot","verify worker"]}));
+                     "download and verify pinned inputs","build and seal a snapshot with Ubuntu Bash","verify worker"]}));
     }
     ensure!(
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
@@ -124,7 +124,7 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
             report["profile_id"].as_str().unwrap()
         );
         println!(
-            "On the client, use an SSH alias for this account and run zipci client setup --host ALIAS"
+            "On the client, use an SSH alias for this account and run zipci client onboard --host ALIAS --verify"
         );
     }
     Ok(())

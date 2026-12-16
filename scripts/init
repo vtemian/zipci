@@ -1,4 +1,8 @@
 #!/bin/sh
 set -eu
 /bin/busybox mount -t tmpfs -o mode=1777,size=80m tmpfs /tmp
+# Check the optional shell and its loader inside the VM before snapshotting.
+if [ -e /bin/bash ]; then
+    /usr/bin/env /bin/bash --noprofile --norc -eo pipefail -c '[[ -n "$BASH_VERSION" ]]'
+fi
 exec /bin/zipci guest

@@ -1,10 +1,10 @@
 # ZipCI
 
-ZipCI is a self-hosted CI runner written in Rust. Independent jobs run in parallel. Each cache miss restores a fresh Firecracker microVM. **Cache hits skip SSH and VM startup.**
+Self-hosted CI for trusted projects on bare metal. Run independent jobs in parallel, restore a fresh Firecracker microVM on a cache miss and skip SSH and VM startup on a local hit.
 
 ## Worker
 
-[Install ZipCI](docs/install.md#install) on an x86-64 Ubuntu host with KVM and existing SSH access. Run once from your SSH account with sudo access.
+[Install ZipCI](docs/install.md#ubuntu) on an x86-64 Ubuntu machine with KVM. Run once from your SSH account with sudo access.
 
 ```sh
 zipci server setup
@@ -12,17 +12,17 @@ zipci server setup
 
 ## Client
 
-[Give your agent the ZipCI skill](skills/zipci/SKILL.md) to convert GitHub Actions and check the pipeline. Builds from source also support [one-command onboarding](docs/github.md#convert-in-place).
-
-For a smoke test, start in a Git repository with a commit and no pipeline. Replace `ci` with your worker’s SSH alias.
+Run from a Git repository on macOS or Linux. Replace `ci` with your worker’s SSH alias.
 
 ```sh
 brew install vtemian/tap/zipci
-zipci client setup --host ci
-zipci client init
-zipci client run --connection default --pipeline zipci.toml
+zipci client onboard --host ci --verify
 ```
 
-Run the last command again for two cache hits. Use **trusted jobs only**.
+ZipCI validates an existing pipeline, converts a GitHub Actions workflow or creates a starter. It runs two sample jobs, repeats them from cache and flags missing tools. Review the pipeline before running your project.
 
-[Ubuntu packages and setup](docs/install.md) · [Pipelines](docs/pipelines.md) · [Caching](docs/caching.md) · [Workers](docs/workers.md) · [GitHub Actions migration](docs/github.md) · [Benchmarks](docs/benchmarks.md) · [MIT](LICENSE)
+## Coding agents
+
+Install the [ZipCI skill](skills/zipci/SKILL.md) with `zipci client skill --install codex` or choose `claude` or `agents`. Ask the agent to convert your test workflow, check the worker and suggest safe cache settings.
+
+[Installation](docs/install.md) · [Pipelines](docs/pipelines.md) · [Caching](docs/caching.md) · [Workers](docs/workers.md) · [GitHub Actions](docs/github.md) · [Benchmarks](docs/benchmarks.md) · [MIT](LICENSE)

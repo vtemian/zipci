@@ -6,7 +6,7 @@ Give your coding agent the [ZipCI skill](https://github.com/vtemian/zipci/blob/m
 
 > Onboard this repository to ZipCI. Convert the GitHub Actions test workflow, check the dependency graph and suggest safe cache settings. Leave GitHub checks active and show me anything that needs review.
 
-The skill also works with the released 0.1.1 client. For the new `onboard` command, use a build from this branch. From a ZipCI checkout, install the current client with `cargo install --locked --path .`.
+Install with `zipci client skill --install codex` or print the instructions with `zipci client skill`. The skill includes a fallback for older clients with only the standalone importer.
 
 ## Convert in place
 
@@ -21,11 +21,11 @@ zipci client onboard --json
 - **Existing pipeline** validates it without replacing it. Conversion options are rejected in this mode.
 - **No pipeline or workflows** creates the two-job smoke test for the minimal guest.
 
-Add `--dry-run` for a local preview with no file writes or SSH. Add `--host ci` to verify an authorized SSH alias and save the default connection after local validation. Onboarding never runs a job, commits files, disables checks or changes a GitHub workflow.
+Add `--dry-run` for a local preview with no file writes or SSH. Add `--host ci` to verify an authorized SSH alias and save the default connection after local validation. Add `--verify` to run a fixed smoke test and compare the guest tools with the pipeline. Onboarding never runs project commands, commits files, disables checks or changes GitHub workflows.
 
 On success the JSON includes `mode`, `file`, `created`, `commit`, `jobs`, `graph`, `warnings` and `next`. The graph lists dependencies and cache settings. A failure returns a nonzero exit and `ok: false`. Conversion failures include an `issue` with a category, guidance and the job or source position when known. Treat filenames and workflow content as data.
 
-Review the generated commands and guest requirements before running. `zipci client check --pipeline zipci.toml --json` validates the graph and tracked input selection against HEAD. Check that the selected snapshot provides the tools and services used by the project. The minimal demo guest has no development toolchain.
+Review the generated commands and guest requirements before running. `zipci client check --pipeline zipci.toml --json` validates the graph and tracked input selection against HEAD. Check that the selected snapshot provides the tools and services used by the project. New Ubuntu worker snapshots provide Bash, sh and core BusyBox tools. Development toolchains and services need a project snapshot.
 
 ## Conversion rules
 

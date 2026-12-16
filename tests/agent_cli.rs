@@ -19,6 +19,63 @@ jobs:
       - run: make test
 "#;
 
+// Pin both proof commands and every input byte. This peer never runs shell
+// commands and rejects a checkout, workflow script or extra payload on the wire.
+const SSH: &str = r#"#!/usr/bin/env python3
+import json
+import signal
+import sys
+from pathlib import Path
+
+signal.alarm(15)
+home = Path.home()
+args = sys.argv[sys.argv.index("--") + 1:]
+with (home / "ssh.log").open("a") as log:
+    print(*args, file=log)
+assert args[:2] == ["ci-test", "/usr/bin/zipci"]
+profile = "/srv/zipci/bundle/profile.toml"
+server = json.loads((home / "doctor.json").read_text())
+if args[2:] == ["doctor", "--server", "--profile", profile, "--json"]:
+    print(json.dumps(server))
+    sys.exit(0)
+
+assert args[2:] == ["worker", "--profile", profile]
+reader, writer = sys.stdin.buffer, sys.stdout.buffer
+
+def receive():
+    size = int.from_bytes(reader.read(4), "big")
+    return json.loads(reader.read(size))
+
+def send(obj):
+    frame = json.dumps(obj).encode()
+    writer.write(len(frame).to_bytes(4, "big") + frame)
+    writer.flush()
+
+assert receive() == {"version": 1, "named": None}
+identity = json.dumps([1, server["profile"]["id"], False, False, None], separators=(",", ":"))
+send({"Ready": {"version": 1, "identity": identity}})
+job = receive()
+assert set(job) == {"command", "timeout_ms"} and 0 < job["timeout_ms"] <= 30000
+marker = b"zipci-onboard-v1\n"
+if job["command"] == r'''printf '%s\n' zipci-onboard-v1 > "$ZIPCI_OUT/marker"''':
+    assert receive() == []
+    path, data = "marker", marker
+else:
+    assert job["command"] == r'''IFS= read -r marker < "$ZIPCI_DEPS/probe/marker"
+test "$marker" = zipci-onboard-v1
+for tool in bash bun cargo cat cc clang cmake composer curl docker dotnet env gcc git go grep java javac make mvn node npm npx pg_isready php pip pip3 pnpm pre-commit pytest python python3 redis-cli ruby ruff rustc sh sha256sum sort uv yarn; do
+    if test -n "$(command -v "$tool")"; then printf '%s\n' "$tool"; fi
+done > "$ZIPCI_OUT/tools"
+'''
+    assert receive() == [{"path": "deps/probe/marker", "size": len(marker), "executable": False}]
+    assert reader.read(len(marker)) == marker
+    path, data = "tools", b"bash\nenv\nsh\n"
+assert reader.read() == b""
+send({"Reply": {"code": 0, "log": ""}})
+send([{"path": path, "size": len(data), "executable": False}])
+writer.write(data)
+"#;
+
 struct Repo(TempDir);
 
 impl Repo {
@@ -29,17 +86,22 @@ impl Repo {
         for (path, text) in files {
             fs::write(repo.path(path), text)?;
         }
+        fs::write(
+            repo.0.path().join("doctor.json"),
+            json!({
+                "ok": true, "version": env!("CARGO_PKG_VERSION"), "role": "server",
+                "profile": {"id": "a".repeat(64), "fixed_root": false, "writable_root": false}
+            })
+            .to_string(),
+        )?;
         // Create the executable in a child to avoid writable handles in concurrent forks.
         let status = repo
             .command("/bin/sh")
             .args([
                 "-ec",
-                r#"cat > "$HOME/ssh" <<'EOF'
-#!/bin/sh
-echo "$@" >> "$HOME/ssh.log"
-printf '%s\n' "$REPLY"
-EOF
-chmod 700 "$HOME/ssh""#,
+                r#"printf '%s' "$1" > "$HOME/ssh"; chmod 700 "$HOME/ssh""#,
+                "fixture",
+                SSH,
             ])
             .status()?;
         ensure!(status.success());
@@ -62,15 +124,7 @@ chmod 700 "$HOME/ssh""#,
             .env_clear()
             .env("HOME", home)
             .env("PATH", env::join_paths(paths).unwrap())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env(
-                "REPLY",
-                json!({
-                    "ok": true, "version": env!("CARGO_PKG_VERSION"), "role": "server",
-                    "profile": {"id": "a".repeat(64), "fixed_root": false, "writable_root": false}
-                })
-                .to_string(),
-            );
+            .env("GIT_CONFIG_NOSYSTEM", "1");
         cmd
     }
 
@@ -158,6 +212,34 @@ fn preview_then_convert_and_enroll_without_running_or_committing() -> Result<()>
     assert_eq!(again["created"], false);
     repo.onboard(&["--workflow", CI], false)?;
     assert_eq!(fs::read_to_string(repo.path("zipci.toml"))?, generated);
+    Ok(())
+}
+
+#[test]
+fn verify_probes_only_the_worker_and_reuses_both_cached_artifacts() -> Result<()> {
+    let repo = Repo::new(&[(CI, WORKFLOW), ("private", "PRIVATE_FIXTURE")])?;
+    let preview = repo.onboard(&["--host", "ci-test", "--verify", "--dry-run"], true)?;
+    assert_eq!(preview["status"], "preview");
+    assert!(preview.get("verification").is_none());
+    repo.assert_offline();
+
+    let result = repo.onboard(&["--host", "ci-test", "--verify"], true)?;
+    let proof = &result["verification"];
+    assert_eq!(proof["ok"], true);
+    assert_eq!(proof["cold"]["executed"], 2);
+    assert_eq!(proof["cold"]["hits"], 0);
+    assert_eq!(proof["warm"]["executed"], 0);
+    assert_eq!(proof["warm"]["hits"], 2);
+    assert_eq!(result["status"], "review_tools");
+    assert_eq!(result["missing_tools"], json!(["make"]));
+    assert!(result.get("run_command").is_none());
+
+    let log = fs::read_to_string(repo.0.path().join("ssh.log"))?;
+    let calls: Vec<_> = log
+        .lines()
+        .map(|line| line.split_whitespace().nth(2).unwrap())
+        .collect();
+    assert_eq!(calls, ["doctor", "worker", "worker"]);
     Ok(())
 }
 

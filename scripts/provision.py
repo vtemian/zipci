@@ -47,7 +47,8 @@ def admin(*args):
 def host_tools():
     tools = {"curl": "/usr/bin/curl", "ca-certificates": "/etc/ssl/certs/ca-certificates.crt",
              "busybox-static": "/usr/bin/busybox", "e2fsprogs": "/usr/sbin/debugfs",
-             "passwd": "/usr/sbin/usermod"}
+             "passwd": "/usr/sbin/usermod", "bash": "/bin/bash",
+             "libtinfo6": "/lib/x86_64-linux-gnu/libtinfo.so.6"}
     missing = {pkg for pkg, path in tools.items() if not Path(path).is_file()}
     if not Path("/usr/sbin/mkfs.ext4").is_file():
         missing.add("e2fsprogs")
@@ -180,7 +181,7 @@ def build(user, dest):
             busybox = Path("/usr/bin/busybox")
             announce("Creating the snapshot as " + user.pw_name)
             os.chown(stage, user.pw_uid, user.pw_gid)
-            report = cli(user, "setup-server", "--output", base, "--fixed-root",
+            report = cli(user, "setup-server", "--output", base, "--fixed-root", "--ubuntu-bash",
                          "--firecracker", files / "fc", "--firecracker-sha256", FC_SHA,
                          "--kernel", files / "kernel", "--kernel-sha256", KERNEL_SHA,
                          "--guest", files / "guest", "--guest-sha256", GUEST_SHA,
@@ -246,7 +247,7 @@ def setup():
         require(not created or identity == expected, "installed snapshot does not match the verified bundle")
         return {"ok": True, "role": "server", "created": created, "user": user.pw_name,
                 "profile_id": identity, "profile": str(dest / "profile.toml"),
-                "next": "zipci client setup --host ALIAS"}
+                "next": "zipci client onboard --host ALIAS --verify"}
     finally:
         os.close(lock)
 

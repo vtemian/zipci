@@ -1,5 +1,5 @@
-//! Offline repository onboarding. No job is executed here. Only an explicit
-//! command-line host can trigger enrollment, after local validation succeeds.
+//! Only a command-line host can trigger enrollment after local validation.
+//! Optional verification sends a fixed example. Project commands never run here.
 use crate::{Pipeline, Repository, cases, name_ok, onboard, remote, workflow};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -12,9 +12,12 @@ use std::{
 };
 
 const HELP: &str = "zipci client onboard [--workflow .github/workflows/ci.yml] [--host SSH_ALIAS]
-    [--cache-job JOB]... [--baked] [--dry-run] [--json]
+    [--connection NAME] [--verify] [--cache-job JOB]... [--baked] [--dry-run] [--json]
+    [--program /usr/bin/zipci] [--profile /srv/zipci/bundle/profile.toml]
 Run in a Git repository root. Check an existing pipeline, convert one GitHub
-Actions workflow, or create a starter if there are none. No jobs are run.
+Actions workflow, or create a starter if there are none. Never runs project jobs.
+--verify runs built-in jobs twice to check the worker and local cache. With no
+--host it uses a saved connection (default unless --connection is provided).
 Use --dry-run to inspect without writing files or contacting a worker.
 Use --cache-job only for deterministic jobs and --baked only with a reviewed
 snapshot containing the workflow's requested tools and services.";
@@ -25,6 +28,10 @@ const LIMIT: u64 = 1024 * 1024;
 struct Options<'a> {
     workflow: Option<&'a str>,
     host: Option<&'a str>,
+    program: Option<&'a str>,
+    profile: Option<&'a str>,
+    connection: Option<&'a str>,
+    verify: bool,
     cache: BTreeSet<&'a str>,
     dry: bool,
     baked: bool,
@@ -48,9 +55,16 @@ fn options(args: &[String]) -> Result<Options<'_>> {
             "--workflow" => opts.workflow = Some(value()?),
             "--host" => {
                 let host = value()?;
-                remote::validate(host, "/usr/bin/zipci", onboard::DEFAULT_PROFILE, None)?;
                 ensure!(host != "local", "use a remote SSH alias");
                 opts.host = Some(host);
+            }
+            "--verify" => opts.verify = true,
+            "--program" => opts.program = Some(value()?),
+            "--profile" => opts.profile = Some(value()?),
+            "--connection" => {
+                let name = value()?;
+                ensure!(name_ok(name), "invalid connection name");
+                opts.connection = Some(name);
             }
             "--cache-job" => {
                 let job = value()?;
@@ -64,6 +78,19 @@ fn options(args: &[String]) -> Result<Options<'_>> {
             "--json" => (),
             _ => bail!("unknown option, see zipci client onboard --help"),
         }
+    }
+    if let Some(host) = opts.host {
+        remote::validate(
+            host,
+            opts.program.unwrap_or("/usr/bin/zipci"),
+            opts.profile.unwrap_or(onboard::DEFAULT_PROFILE),
+            None,
+        )?;
+    } else {
+        ensure!(
+            opts.program.is_none() && opts.profile.is_none(),
+            "--program and --profile require --host"
+        );
     }
     Ok(opts)
 }
@@ -318,24 +345,140 @@ fn prepare(opts: Options<'_>, out: &mut Value) -> Result<()> {
     out["file"] = json!(file);
     out["jobs"] = json!(graph.len());
     out["graph"] = json!(graph);
+    let required = crate::requirements::tools(&pipeline);
+    out["required_tools"] = json!(required);
+    out["status"] = json!(if opts.dry { "preview" } else { "validated" });
+    let connection = opts.connection.unwrap_or("default");
+    let connected = opts.host.is_some() || opts.connection.is_some() || opts.verify;
+    if connected {
+        out["connection"] = json!(connection);
+    }
+    out["verify_requested"] = json!(opts.verify);
     if !opts.dry {
         if let Some(host) = opts.host {
-            out["worker"] = onboard::setup(BTreeMap::from([("--host", host)]), "zipci client")?;
+            let mut cfg = BTreeMap::from([("--host", host), ("--name", connection)]);
+            if let Some(program) = opts.program {
+                cfg.insert("--program", program);
+            }
+            if let Some(profile) = opts.profile {
+                cfg.insert("--profile", profile);
+            }
+            out["worker"] = onboard::setup(cfg, "zipci client")?;
+        }
+        if connected {
+            let mut cfg = BTreeMap::from([("--connection".to_owned(), connection.to_owned())]);
+            onboard::select(&mut cfg, &repo.path)?;
+            crate::workers::Pool::load(Path::new(&cfg["--workers"]))?.check(&pipeline)?;
+            out["status"] = json!("configured");
+        }
+        if opts.verify {
+            let proof = crate::proof::verify(connection)?;
+            let tools = proof["tools"]
+                .as_array()
+                .context("missing guest tool inventory")?;
+            let missing: Vec<_> = required
+                .iter()
+                .filter(|name| !tools.iter().any(|t| t.as_str() == Some(name.as_str())))
+                .cloned()
+                .collect();
+            out["verification"] = proof;
+            out["missing_tools"] = json!(missing);
+            if missing.is_empty() {
+                out["status"] = json!("worker_verified");
+            } else {
+                out["status"] = json!("review_tools");
+                out["warnings"].as_array_mut().unwrap().push(json!(format!(
+                    "The worker passed the smoke test. These commands were not found on the guest PATH: {}. Review the snapshot before running this pipeline.",missing.join(", "))));
+            }
         }
         if current.is_none() {
             onboard::publish(&body)?;
             out["created"] = json!(true);
         }
     }
-    let next = if opts.dry && current.is_none() {
+    // Only fixed file names and validated connection IDs enter suggested commands.
+    let next = if opts.dry {
         "Review the graph and rerun without --dry-run".to_owned()
-    } else if out.get("worker").is_some() {
-        format!("zipci client plan --connection default --pipeline {file}")
+    } else if connected {
+        if out["status"] != "review_tools" {
+            out["run_command"] = json!(format!(
+                "zipci client run --connection {connection} --pipeline {file}"
+            ));
+        }
+        format!("zipci client plan --connection {connection} --pipeline {file}")
     } else {
         format!("zipci client check --pipeline {file}")
     };
     out["next"] = json!(next);
     Ok(())
+}
+
+fn show_proof(v: &Value) {
+    println!(
+        "Worker verified with sample jobs. Cold run executed {} jobs in {} ms. Repeat had {} cache hits and {} executions.",
+        v["cold"]["executed"], v["cold"]["elapsed_ms"], v["warm"]["hits"], v["warm"]["executed"]
+    );
+}
+
+const VERIFY_HELP: &str = "zipci client verify [--connection NAME] [--json]
+Run two built-in jobs on a configured worker and repeat from a fresh local cache.
+No repository, project code or credentials are sent to the guest.";
+
+pub fn verify(args: impl Iterator<Item = String>) -> Result<()> {
+    let args: Vec<_> = args.collect();
+    let structured = args.iter().any(|a| a == "--json");
+    let result = (|| -> Result<Value> {
+        let mut words = args.iter().map(String::as_str);
+        let mut connection = None;
+        let mut seen = false;
+        while let Some(flag) = words.next() {
+            match flag {
+                "--json" if !seen => seen = true,
+                "--connection" if connection.is_none() => {
+                    connection = Some(
+                        words
+                            .next()
+                            .filter(|n| name_ok(n) && !n.starts_with('-'))
+                            .context("expected a connection name")?,
+                    )
+                }
+                "--help" | "-h" => return Ok(json!({"ok":true,"usage":VERIFY_HELP})),
+                _ => bail!("unexpected or repeated option, see zipci client verify --help"),
+            }
+        }
+        let name = connection.unwrap_or("default");
+        let mut v = crate::proof::verify(name)?;
+        v["connection"] = json!(name);
+        Ok(v)
+    })();
+    match result {
+        Ok(v) => {
+            if structured {
+                println!("{v}");
+            } else if v.get("usage").is_some() {
+                println!("{VERIFY_HELP}");
+            } else {
+                show_proof(&v);
+                println!(
+                    "Guest tools: {}",
+                    v["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .filter_map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+            }
+            Ok(())
+        }
+        Err(e) => {
+            if structured {
+                println!("{}", json!({"ok":false,"error":format!("{e:#}")}));
+            }
+            Err(e)
+        }
+    }
 }
 
 pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
@@ -350,6 +493,7 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
     };
     out["ok"] = json!(result.is_ok());
     if let Err(e) = &result {
+        out["status"] = json!("blocked");
         out["error"] = json!(format!("{e:#}"));
     }
     if structured {
@@ -370,10 +514,26 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
             out["file"].as_str().unwrap(),
             out["jobs"]
         );
+        if let Some(v) = out.get("verification") {
+            show_proof(v);
+        }
+        if let Some(tools) = out["required_tools"].as_array() {
+            println!(
+                "Detected tools: {}",
+                tools
+                    .iter()
+                    .filter_map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+        }
         for warning in out["warnings"].as_array().unwrap() {
             println!("{}", warning.as_str().unwrap());
         }
         println!("Next, {}", out["next"].as_str().unwrap());
+        if let Some(cmd) = out.get("run_command").and_then(Value::as_str) {
+            println!("After review, run trusted jobs with {cmd}");
+        }
     } else if let Some(paths) = out["workflows"].as_array() {
         for p in paths {
             eprintln!("  {}", p.as_str().unwrap());

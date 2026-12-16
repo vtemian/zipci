@@ -27,6 +27,35 @@ class ProvisionGuards(unittest.TestCase):
             guard.start()
             self.addCleanup(guard.stop)
 
+    def test_new_bundle_requests_ubuntu_shell_and_cleans_failed_staging(self):
+        user = SimpleNamespace(pw_name="fixture", pw_uid=os.getuid(), pw_gid=os.getgid())
+        with (patch.object(provision, "ROOT", self.root),
+              patch.object(provision, "inputs"), patch.object(provision, "digest"),
+              patch.object(os, "chown"), patch.object(provision, "announce"),
+              patch.object(provision, "cli", side_effect=RuntimeError("test stop")) as cli):
+            with self.assertRaisesRegex(RuntimeError, "test stop"):
+                provision.build(user, self.root / "bundle")
+            self.assertIn("--ubuntu-bash", cli.call_args.args)
+            self.assertIn("--fixed-root", cli.call_args.args)
+            self.assertFalse((self.root / "bundle").exists())
+
+    def test_existing_worker_only_verifies_previous_snapshot(self):
+        dest = self.root / "bundle"
+        dest.mkdir()
+        (dest / "profile.toml").write_text("previous")
+        with (patch.object(provision, "ROOT", self.root),
+              patch.object(os, "geteuid", return_value=0),
+              patch.object(Path, "is_char_device", return_value=True),
+              patch.object(provision, "secure_dir"),
+              patch.object(provision, "worker", return_value=SimpleNamespace(pw_name="fixture")),
+              patch.object(provision, "cli", return_value={"profile": {"id": "pinned"}}),
+              patch.object(provision, "build", side_effect=AssertionError("unexpected rebuild")),
+              patch.object(provision, "host_tools", side_effect=AssertionError("unexpected install"))):
+            report = provision.setup()
+        self.assertFalse(report["created"])
+        self.assertEqual(report["profile_id"], "pinned")
+        self.assertEqual((dest / "profile.toml").read_text(), "previous")
+
     def test_refuses_untrusted_ancestors(self):
         for uid, mode in [(1001, stat.S_IFDIR | 0o755), (0, stat.S_IFLNK | 0o555),
                           (0, stat.S_IFDIR | 0o775), (0, stat.S_IFDIR | 0o757)]:

@@ -7,7 +7,7 @@ use std::{
     env,
     fs::{self, File},
     io,
-    os::unix::fs::{DirBuilderExt, FileExt, PermissionsExt, symlink},
+    os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -24,7 +24,7 @@ zipci setup-server --output NEW_DIR
   --firecracker FILE --firecracker-sha256 HEX
   --kernel FILE --kernel-sha256 HEX
   --busybox FILE --busybox-sha256 HEX
-  [--guest FILE --guest-sha256 HEX] [--fixed-root] [--dry-run] [--json]
+  [--guest FILE --guest-sha256 HEX] [--fixed-root] [--ubuntu-bash] [--dry-run] [--json]
 
 Use trusted SHA-256 pins, an uncompressed guest vmlinux and static BusyBox.
 The guest defaults to this executable. Supply a static Linux ZipCI with --guest
@@ -32,6 +32,8 @@ if this CLI is dynamically linked. Use a short, new output path on an executable
 filesystem. The bundle will be staged in NEW_DIR/bundle for administrator review.
 --fixed-root uses Firecracker v1.18.0 and requires a permanent absolute
 --output path. Seal the disk, bundle and parent directories before use.
+--ubuntu-bash includes the host's protected Ubuntu Bash runtime and common
+BusyBox applets. Review the additional system hashes in inputs.json.
 Requires non-root x86_64 Linux with KVM, Python 3.10+ and e2fsprogs.
 --dry-run checks the supplied hashes and destination only. It never writes,
 starts a VM or installs anything. Run zipci doctor --server for host checks.";
@@ -60,13 +62,18 @@ impl Input {
         Ok(Self { path, sha })
     }
 
-    fn install_static(&self, dest: &Path) -> Result<()> {
+    fn install(&self, dest: &Path) -> Result<()> {
         fs::copy(&self.path, dest)?;
         fs::set_permissions(dest, fs::Permissions::from_mode(0o755))?;
         ensure!(
             trace::fingerprint(dest)? == self.sha,
             "input changed during staging"
         );
+        Ok(())
+    }
+
+    fn install_static(&self, dest: &Path) -> Result<()> {
+        self.install(dest)?;
         ensure!(
             static_elf(dest)?,
             "{} must be a static x86_64 Linux executable",
@@ -76,7 +83,132 @@ impl Input {
     }
 }
 
-// A minimal guest has no dynamic loader. Check ELF64 headers without running
+// Ubuntu x86_64 uses this small, fixed runtime for Bash. Never run ldd,
+// follow arbitrary paths from ELF headers, or copy host configuration.
+const UBUNTU_BASH: [&str; 4] = [
+    "/bin/bash",
+    "/lib64/ld-linux-x86-64.so.2",
+    "/lib/x86_64-linux-gnu/libc.so.6",
+    "/lib/x86_64-linux-gnu/libtinfo.so.6",
+];
+
+fn allowed_target(name: &str, path: &Path) -> bool {
+    let Some(real) = path.to_str() else {
+        return false;
+    };
+    let real = real
+        .strip_prefix("/usr/")
+        .unwrap_or_else(|| real.trim_start_matches('/'));
+    let expected = name.trim_start_matches('/');
+    match expected {
+        "bin/bash" | "lib/x86_64-linux-gnu/libc.so.6" => real == expected,
+        "lib64/ld-linux-x86-64.so.2" => {
+            real == expected || real == "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
+        }
+        "lib/x86_64-linux-gnu/libtinfo.so.6" => {
+            real == expected
+                || real
+                    .strip_prefix("lib/x86_64-linux-gnu/libtinfo.so.6.")
+                    .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        }
+        _ => false,
+    }
+}
+
+type Runtime = BTreeMap<&'static str, Input>;
+
+fn ubuntu_bash() -> Result<Runtime> {
+    ensure!(
+        cfg!(all(target_os = "linux", target_arch = "x86_64")),
+        "--ubuntu-bash requires x86_64 Ubuntu"
+    );
+    let mut files = Runtime::new();
+    for name in UBUNTU_BASH {
+        let path = Path::new(name)
+            .canonicalize()
+            .with_context(|| format!("missing Ubuntu runtime input {name}"))?;
+        ensure!(
+            allowed_target(name, &path),
+            "unexpected system target for {name}"
+        );
+        for entry in path.ancestors() {
+            let m = entry.symlink_metadata()?;
+            ensure!(
+                m.uid() == 0 && m.mode() & 0o022 == 0,
+                "unprotected Ubuntu runtime input or ancestor at {}",
+                entry.display()
+            );
+            if entry == path {
+                ensure!(
+                    m.is_file()
+                        && m.mode() & 0o6000 == 0
+                        && (64..=8 * 1024 * 1024).contains(&m.len()),
+                    "invalid Ubuntu runtime input {name}"
+                );
+            } else {
+                ensure!(m.is_dir(), "unexpected runtime directory");
+            }
+        }
+        let sha = trace::fingerprint(&path)?;
+        files.insert(name, Input { path, sha });
+    }
+    Ok(files)
+}
+
+fn install_runtime(root: &Path, runtime: &Runtime) -> Result<()> {
+    for (&name, file) in runtime {
+        let dest = root.join(name.trim_start_matches('/'));
+        fs::create_dir_all(dest.parent().unwrap())?;
+        file.install(&dest)?;
+    }
+    // /usr/bin/env is also the interpreter in common script shebangs.
+    fs::create_dir(root.join("usr"))?;
+    symlink("../bin", root.join("usr/bin"))?;
+    for name in [
+        "awk",
+        "basename",
+        "chmod",
+        "cmp",
+        "cp",
+        "cut",
+        "date",
+        "dirname",
+        "echo",
+        "env",
+        "false",
+        "find",
+        "grep",
+        "head",
+        "ln",
+        "ls",
+        "mkdir",
+        "mktemp",
+        "mv",
+        "printf",
+        "pwd",
+        "readlink",
+        "rm",
+        "rmdir",
+        "sed",
+        "sha256sum",
+        "sleep",
+        "tail",
+        "tar",
+        "test",
+        "touch",
+        "tr",
+        "true",
+        "uname",
+        "uniq",
+        "wc",
+        "xargs",
+    ] {
+        symlink("busybox", root.join("bin").join(name))?;
+    }
+    Ok(())
+}
+
+// Keep the guest agent and BusyBox static. Check ELF64 headers without running
 // either guest executable on the host or depending on binutils.
 fn static_elf(path: &Path) -> Result<bool> {
     let file = File::open(path)?;
@@ -132,6 +264,7 @@ fn build(
     kernel: &Input,
     busybox: &Input,
     guest: &Input,
+    runtime: &Runtime,
 ) -> Result<String> {
     let stage = tempfile::tempdir_in(dir)?;
     let root = stage.path().join("root");
@@ -147,6 +280,10 @@ fn build(
         .context("use --guest with a static Linux ZipCI")?;
     for name in ["sh", "cat", "sort"] {
         symlink("busybox", bin.join(name))?;
+    }
+
+    if !runtime.is_empty() {
+        install_runtime(&root, runtime)?;
     }
 
     // v1.18.0 embeds this absolute path. Its disk must outlive the staging area.
@@ -174,13 +311,19 @@ fn build(
 
     fs::set_permissions(&disk, fs::Permissions::from_mode(0o444))?;
     let lock = stage.path().join("inputs.json");
-    fs::write(
-        &lock,
-        serde_json::to_vec(&json!({
-            "firecracker_commit": revision(fixed), "binary": fc.sha, "kernel": kernel.sha,
-            "rootfs": trace::fingerprint(&disk)?, "busybox": busybox.sha, "guest": guest.sha
-        }))?,
-    )?;
+    let mut inputs = json!({
+        "firecracker_commit": revision(fixed), "binary": fc.sha, "kernel": kernel.sha,
+        "rootfs": trace::fingerprint(&disk)?, "busybox": busybox.sha, "guest": guest.sha
+    });
+    if !runtime.is_empty() {
+        inputs["ubuntu_bash"] = json!(
+            runtime
+                .iter()
+                .map(|(name, input)| (*name, &input.sha))
+                .collect::<BTreeMap<_, _>>()
+        );
+    }
+    fs::write(&lock, serde_json::to_vec(&inputs)?)?;
     let bundle = dir.join("bundle");
     // The embedded builder independently verifies its private copies of
     // Firecracker, kernel and disk before launching the snapshot process.
@@ -224,7 +367,7 @@ fn setup(words: &[String]) -> Result<Value> {
     let mut args = words.iter().map(String::as_str);
     while let Some(key) = args.next() {
         let value = match key {
-            "--json" | "--dry-run" | "--fixed-root" => "",
+            "--json" | "--dry-run" | "--fixed-root" | "--ubuntu-bash" => "",
             "--output"
             | "--firecracker"
             | "--firecracker-sha256"
@@ -266,10 +409,15 @@ fn setup(words: &[String]) -> Result<Value> {
     } else {
         None
     };
+    let runtime = if opts.contains_key("--ubuntu-bash") {
+        ubuntu_bash()?
+    } else {
+        Runtime::new()
+    };
     let profile = dir.join("bundle/profile.toml");
     if opts.contains_key("--dry-run") {
         return Ok(
-            json!({"ok":true,"dry_run":true,"profile":profile,"firecracker_commit":revision(fixed),"fixed_root":fixed}),
+            json!({"ok":true,"dry_run":true,"profile":profile,"firecracker_commit":revision(fixed),"fixed_root":fixed,"ubuntu_bash":!runtime.is_empty()}),
         );
     }
     ensure!(
@@ -302,7 +450,7 @@ fn setup(words: &[String]) -> Result<Value> {
         }
     };
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    let id = build(&dir, fixed, &fc, &kernel, &busybox, &guest).inspect_err(|_| {
+    let id = build(&dir, fixed, &fc, &kernel, &busybox, &guest, &runtime).inspect_err(|_| {
         if fixed {
             let _ = fs::remove_file(dir.join("rootfs"));
         }
@@ -310,7 +458,7 @@ fn setup(words: &[String]) -> Result<Value> {
         let _ = fs::remove_dir(&dir);
     })?;
     Ok(json!({"ok":true,"dry_run":false,"id":id,"profile":profile,
-        "firecracker_commit":revision(fixed),"fixed_root":fixed,
+        "firecracker_commit":revision(fixed),"fixed_root":fixed,"ubuntu_bash":!runtime.is_empty(),
         "install_command":install_command(&dir,&id,fixed),
         "requirement":"Review the files and protect all parent directories against worker writes before installation."}))
 }
@@ -349,4 +497,62 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_targets_are_strictly_limited() {
+        for (requested, actual) in UBUNTU_BASH.into_iter().zip([
+            "/usr/bin/bash",
+            "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
+            "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.6",
+        ]) {
+            assert!(allowed_target(requested, Path::new(actual)));
+            for bad in [
+                "/etc/environment",
+                "/tmp/bin/bash",
+                "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.6.other",
+                "/home/user/libc.so.6",
+            ] {
+                assert!(!allowed_target(requested, Path::new(bad)));
+            }
+        }
+    }
+
+    #[test]
+    fn stages_only_pinned_inputs_and_relative_applet_links() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("root");
+        let source = temp.path().join("fixture");
+        fs::write(&source, b"not executed")?;
+        let files = UBUNTU_BASH
+            .into_iter()
+            .map(|name| {
+                Ok((
+                    name,
+                    Input {
+                        path: source.clone(),
+                        sha: trace::fingerprint(&source)?,
+                    },
+                ))
+            })
+            .collect::<Result<Runtime>>()?;
+        install_runtime(&root, &files)?;
+        for name in UBUNTU_BASH {
+            let path = root.join(name.trim_start_matches('/'));
+            assert_eq!(trace::fingerprint(&path)?, files[name].sha);
+        }
+        assert_eq!(fs::read_link(root.join("usr/bin"))?, Path::new("../bin"));
+        assert_eq!(
+            fs::read_link(root.join("usr/bin/env"))?,
+            Path::new("busybox")
+        );
+        fs::write(source, b"changed")?;
+        assert!(install_runtime(&temp.path().join("changed"), &files).is_err());
+        Ok(())
+    }
 }

@@ -134,3 +134,34 @@ fn fixed_root_requires_an_absolute_permanent_path() -> Result<()> {
     assert!(!dst.exists());
     Ok(())
 }
+
+#[test]
+fn ubuntu_runtime_is_opt_in_and_checked_without_starting_tools() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    assert_eq!(
+        report(inputs(root)?.env("PATH", ""), true)?["ubuntu_bash"],
+        false
+    );
+    report(
+        inputs(root)?.args(["--ubuntu-bash", "--ubuntu-bash"]),
+        false,
+    )?;
+    let ubuntu = cfg!(all(target_os = "linux", target_arch = "x86_64"))
+        && fs::read_to_string("/etc/os-release").is_ok_and(|s| s.lines().any(|l| l == "ID=ubuntu"));
+    if ubuntu || !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let check = report(inputs(root)?.arg("--ubuntu-bash").env("PATH", ""), ubuntu)?;
+        if ubuntu {
+            assert_eq!(check["ubuntu_bash"], true);
+        } else {
+            assert!(
+                check["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("requires x86_64 Ubuntu")
+            );
+        }
+    }
+    assert_eq!(fs::read_dir(root)?.count(), 3);
+    Ok(())
+}
