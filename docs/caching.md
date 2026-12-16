@@ -1,0 +1,74 @@
+# Caching
+
+ZipCI first checks for a successful result with the same job definition, selected files, runtime and dependency outputs. A hit skips the VM. Set `cache = true` only on deterministic jobs and include all inputs that can affect the result.
+
+## Inspect a plan
+
+Run the following commands in a repository with at least two commits. Use the same [snapshot profile](snapshots.md) and state directory as the run you want to inspect.
+
+```sh
+profile=/srv/zipci/bundle/profile.toml
+state="$HOME/.cache/zipci-example"
+zipci diff --base HEAD~1 --rev HEAD
+zipci plan --rev HEAD --profile "$profile" --state "$state"
+```
+
+`diff` lists added, modified and removed paths, including executable-bit changes. It applies the current pipeline's input selectors to both revisions. Use `plan` to account for commands, runtime policy, dependency outputs and the available cache. Planning reads state without launching VMs, acquiring locks or filling the cache.
+
+| Plan status | Meaning |
+| --- | --- |
+| `hit` | A verified result exists. `source` identifies `local`, `shared`, `observed` or `observed-content` reuse. |
+| `miss` | The final key is known and no reusable result was found. |
+| `pending` | ZipCI needs the output digests of the jobs in `waiting_for`. |
+| `disabled` | The job runs whenever the scheduler reaches it. |
+
+Compare `tree` for the Merkle root of the selected Git paths, object IDs and executable bits. Compare `recipe` to include job name, command, timeout, dependency names, snapshot fingerprint, runtime policy and any pinned files. The final `key` includes actual upstream artifact digests. If a rebuilt library produces identical files, downstream tests can reuse their previous results.
+
+## Compare input sets before rolling out a change
+
+[compare-inputs.py](../scripts/compare-inputs.py) applies two fixed pipeline files to local Git history. Use Python 3.11 or newer. YAML files also require PyYAML. Validate both pipelines with `zipci check` first.
+
+```sh
+python3 scripts/compare-inputs.py before.toml after.toml --repo . --rev HEAD --count 100
+```
+
+The JSON counts how many first-parent changes touch each job, any job and every job. Use `--prefix test_` to focus on a suite or `--details` to see job names per commit. Renames include both paths. A short history yields fewer comparisons. Each job counts once per change, including jobs with caching disabled.
+
+This read-only projection helps identify broad selectors. It omits command changes, runtime dependencies, observed reads, dependency outputs and cache availability. Validate any narrower selection by running the same tests and checking their IDs, verdicts and artifacts against a complete workspace.
+
+## Optional input observation
+
+Set `auto_inputs = true` with `cache = true` for trusted, deterministic jobs that read a private checkout. By default the Linux runner sends a copy of itself to the guest, so use a guest-compatible static binary and a kernel with inotify. Reserve `$ZIPCI_OUT/.zipci-reads-v1` for the observer.
+
+Use `--observer FILE` with `run` and `plan` to pin a compatible, trusted static ZipCI binary for observation. Use an administrator-owned regular file protected from writes by the worker. Keep the same observer through host upgrades to preserve eligible cached results. Its SHA-256 is part of the cache key. Replacing it invalidates observed jobs, including exact hits for those jobs. Verify compatibility with a fresh run and a same-size input change after upgrading. The [benchmark driver](../scripts/benchmark.py) accepts the same option.
+
+After an exact miss, ZipCI can reuse a previous observation if all selected paths, sizes and executable bits still match and every file observed as opened or accessed has the same Git ID. A same-size edit to an unread file can then skip the job. The observation index stays local. A changed observer binary invalidates its keys.
+
+A job can also declare files whose sizes it never uses without opening them. For example, a test suite might select all JSON fixtures but open only the ones named by the test.
+
+```toml
+[jobs.catalog]
+command = "node --test tests/catalog.test.mjs"
+inputs = ["tests", "fixtures", "src"]
+cache = true
+auto_inputs = true
+content_only = ["fixtures/catalog.json"]
+```
+
+With this contract, changing the length of an unopened `fixtures/catalog.json` can produce an `observed-content` hit. Opening that file makes its complete Git blob ID mandatory. Paths, executable bits, other file sizes and all observed reads still have to match. The full key and files sent to the VM stay the same. The `observed_hits` total includes both kinds of observation.
+
+Use the same field on YAML tasks. Each distinct selector must match at least one selected file in each expanded job. A directory covers its descendants, including future files. `.` covers the entire selection. Prefer exact paths. Inotify cannot see a metadata-only lookup such as `stat`. Keep the default size check if a test, dependency or tool can use file sizes without opening the files, including through directory summaries or size-based filtering.
+
+To adopt this on a warm cache, run once on the original revision with the same pinned observer. A verified local exact hit can seed the new local index from its matching strict read record. A read-only `plan` cannot seed it. Without a matching record, expect a miss on the first resize. Verify the behavior with a changed unread file and a changed read file against a fresh state. Removing the option restores strict lookup immediately.
+
+Missing watches, overflow, tracked file writes or a lingering process group prevent new observation records. Exact caching still applies. Avoid observation for jobs that detach processes, inherit input descriptors or depend on untracked state. Validate the optimization against uncached runs before relying on it.
+
+## Sharing trusted results
+
+New cached artifacts with identical content and executable mode share read-only inodes within a store. Use a private POSIX filesystem with hard links and atomic rename. Never edit cached files in place.
+
+Pass `--shared-cache DIR` to `run` and `plan` for an existing trusted mount distinct from `--state`. Use the same worker UID and isolate each repository and trust boundary. Runs publish exact results and copy verified shared hits into local state. Concurrent runs sharing local state coordinate misses without consuming a slot while waiting. Independent workers can still execute the same miss. A malformed record or digest mismatch stops the run. Investigate corruption before reusing the store.
+
+For finer control, [cache individual tests](pipelines.md#cache-individual-tests) or [reuse input files on SSH workers](workers.md#reuse-inputs-on-a-worker).
+
+[Back to ZipCI](../README.md)

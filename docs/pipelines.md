@@ -1,0 +1,98 @@
+# Pipelines
+
+Commit one of `zipci.toml`, `zipci.yml` or `zipci.yaml` at the repository root. See [the TOML example](../zipci.toml) or try this YAML pipeline.
+
+```yaml
+tasks:
+  build:
+    run: 'cat Cargo.toml > "$ZIPCI_OUT/manifest"'
+    inputs: [Cargo.toml]
+    cache: true
+  verify:
+    run: 'test -s "$ZIPCI_DEPS/build/manifest"'
+    needs: [build]
+    inputs: []
+    cache: true
+```
+
+TOML uses `[jobs.build]` and `command`. YAML uses `tasks` and `run`. Each job runs under `/bin/sh -ec`. Write regular files to `$ZIPCI_OUT` for consumers to read under `$ZIPCI_DEPS/JOB`. Workspaces are private to each VM.
+
+- `inputs` accepts literal repository-relative files or directories. A directory includes every tracked file below it. Use `["."]` for the full checkout or `[]` for none. YAML defaults to the full checkout. TOML requires an explicit list.
+- `cache` defaults to false. Enable it for deterministic jobs. Keep it off for deployments, live checks and other side effects. Include scripts, fixtures, lockfiles and configuration when narrowing inputs.
+- `--repo DIR` and `--rev COMMIT` select a repository and revision. Uncommitted edits are excluded. `--pipeline FILE` overrides the workflow with a local TOML or YAML file. `--target JOB` selects the job and its prerequisites. `zipci graph` emits Graphviz DOT.
+
+## Scheduling
+
+`--jobs` sets a slot budget of 1–64, default 2. A job costs one slot unless it sets `slots`. A larger job can take the entire budget. The scheduler prefers higher `priority`, then the longest estimated remaining chain of dependent jobs. It learns durations from successful executions in local state. Unknown durations appear as `estimate_ms: 0` in plans. Scheduling hints leave cache keys unchanged and provide no resource isolation.
+
+## Cache individual tests
+
+Use `cases` for named tests or `discover` for tracked test files. Each member gets a separate cache entry, workspace and result. A miss restores one VM. Choose cases for expensive, independently runnable tests. When setup dominates, keep related tests in the same file or shard.
+
+```toml
+[jobs.unit]
+cache = true
+inputs = ["src", "tests/__init__.py"]
+command = 'python -m unittest "$ZIPCI_TEST"'
+cases = [
+    { name = "parse", test = "tests.test_parse.Parser.test_empty", inputs = ["tests/test_parse.py"] },
+    { name = "write", test = "tests.test_write.Writer.test_new", inputs = ["tests/test_write.py"] },
+]
+
+[jobs.verify]
+inputs = []
+needs = ["unit"]
+command = 'echo "Both tests passed"'
+```
+
+ZipCI exports the selector as `ZIPCI_TEST`. Quote it as one argument. Use a runner that fails when a selector matches nothing, or verify its output explicitly. ZipCI checks that the command references the variable and relies on its exit status. It cannot infer whether a test framework actually selected a test.
+
+- `zipci check` validates the expanded graph. `--target unit` selects both members. `--target unit__parse` selects one. Each selection includes its prerequisites.
+- Shared inputs belong to the suite. Add the test file and any private fixtures to each case. Changing a common module can rerun every member. When two cases read the same test file, editing that file invalidates both. Changing just one selector leaves its sibling eligible for reuse.
+- A downstream `needs = ["unit"]` waits for every member. Outputs are available under `$ZIPCI_DEPS/unit__parse` and `$ZIPCI_DEPS/unit__write`. Reports and plans include a `suites` map for expanded jobs.
+- Keep case names stable. Explicit identifiers take the form `suite__case`, with at most 64 letters, digits, hyphens or underscores. The limit is 256 job definitions and 4,096 jobs after expansion.
+
+For automatic discovery, this YAML creates one job per tracked file matching the literal suffix anywhere under `tests` at the selected Git revision. The selector is the repository-relative file path, which ZipCI includes in the job's inputs. Generated identifiers include a path hash, so adding a file leaves the other names stable.
+
+```yaml
+tasks:
+  unit:
+    cache: true
+    inputs: [src, tests/conftest.py]
+    discover: {dir: tests, suffix: ".spec.py"}
+    run: 'python -m pytest -q -- "$ZIPCI_TEST"'
+```
+
+Use either `cases` or `discover`. Empty suites fail validation. YAML defaults to the full tree, so specify common inputs explicitly. Include all configuration, fixtures and support files needed for representative results. The fixed-selector history comparison script understands explicit cases and rejects dynamic discovery.
+
+## Profiles and pinned files
+
+`--profile FILE` sets the required default snapshot. Add `--profiles DIR` to allow named profiles. A job with `profile = "build"` in TOML or `profile: build` in YAML selects `DIR/build/profile.toml`. Treat the directory as an administrator-controlled allowlist.
+
+For extra data files, use `--bundles DIR` and a job-level `bundles` mapping. Each key names a regular file in that directory. Its value pins the file's raw SHA-256 from `sha256sum`. ZipCI verifies the pin before execution and sends the file to `$ZIPCI_DEPS/.zipci/NAME`. Reserve `observer` for ZipCI. This TOML example expects `DIR/fixture` to contain exactly the three bytes `abc`.
+
+```toml
+[jobs.inspect]
+inputs = []
+command = 'cat "$ZIPCI_DEPS/.zipci/fixture"'
+bundles = { fixture = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+```
+
+## Plan a run and export artifacts
+
+Install the CLI and [prepare a snapshot](snapshots.md) on your Linux KVM worker. Run these commands from the ZipCI checkout to try the example.
+
+```sh
+umask 077
+profile=/srv/zipci/bundle/profile.toml
+state="$HOME/.cache/zipci-example"
+zipci plan --rev HEAD --profile "$profile" --state "$state"
+zipci run --rev HEAD --profile "$profile" --state "$state" \
+  --jobs 2 --artifacts results --report run.json
+```
+
+Use new paths for the artifact directory and JSON report on each run. The report includes the commit, overall verdict, execution and hit counts, elapsed milliseconds and per-job results. Repeat with the same state to reuse successful cacheable jobs.
+
+See [caching](caching.md) to interpret the plan and [SSH workers](workers.md) to run jobs on other hosts.
+
+[Back to ZipCI](../README.md)
