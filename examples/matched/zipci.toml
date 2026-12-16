@@ -1,0 +1,11 @@
+[jobs.codec]
+command = "/usr/bin/python3 -I -B examples/matched/run.py codec"
+inputs = ["examples/matched/run.py", "examples/matched/toolchain.json", "examples/matched/codec.py"]
+cache = true
+timeout_secs = 120
+
+[jobs.records]
+command = "/usr/bin/python3 -I -B examples/matched/run.py records"
+inputs = ["examples/matched/run.py", "examples/matched/toolchain.json", "examples/matched/records.py"]
+cache = true
+timeout_secs = 120

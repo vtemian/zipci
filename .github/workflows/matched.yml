@@ -1,0 +1,49 @@
+name: Matched workload
+run-name: Matched ${{ inputs.trial }} at ${{ inputs.revision }}
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full trusted commit SHA for the workload
+        required: true
+        type: string
+      trial:
+        description: Unique trial name shared only across its cold, change and warm phases
+        required: true
+        type: string
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    name: ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [codec, records]
+    env:
+      MATCHED_TRIAL: ${{ inputs.trial }}
+      ZIPCI_OUT: matched-results/${{ matrix.suite }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - id: result
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ${{ env.ZIPCI_OUT }}
+          key: matched-v1-${{ inputs.trial }}-${{ matrix.suite }}-${{ hashFiles('examples/matched/run.py', 'examples/matched/toolchain.json', format('examples/matched/{0}.py', matrix.suite)) }}
+      - name: Run suite
+        if: steps.result.outputs.cache-hit != 'true'
+        run: /usr/bin/python3 -I -B examples/matched/run.py ${{ matrix.suite }}
+      - name: Verify cache hit
+        if: steps.result.outputs.cache-hit == 'true'
+        run: /usr/bin/python3 -I -B examples/matched/run.py ${{ matrix.suite }} --verify
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ matrix.suite }}
+          path: ${{ env.ZIPCI_OUT }}/result.json
+          if-no-files-found: error

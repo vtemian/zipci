@@ -1,0 +1,50 @@
+base:
+  image: ubuntu:24.04
+  config: rwx/base 1.2.2
+
+tasks:
+  - key: code
+    call: git/clone 2.4.2
+    with:
+      repository: https://github.com/vtemian/zipci.git
+      ref: ${{ init.commit-sha }}
+
+  - key: python
+    use: code
+    filter:
+      - examples/matched/install-python.sh
+    run: /bin/sh examples/matched/install-python.sh
+
+  - key: codec
+    use: python
+    runner:
+      cpus: 2
+    env:
+      MATCHED_TRIAL: ${{ init.trial }}
+      ZIPCI_OUT: matched-results/codec
+    filter:
+      - examples/matched/run.py
+      - examples/matched/toolchain.json
+      - examples/matched/codec.py
+    run: /usr/bin/python3 -I -B examples/matched/run.py codec
+    outputs:
+      artifacts:
+        - key: result
+          path: matched-results/codec/result.json
+
+  - key: records
+    use: python
+    runner:
+      cpus: 2
+    env:
+      MATCHED_TRIAL: ${{ init.trial }}
+      ZIPCI_OUT: matched-results/records
+    filter:
+      - examples/matched/run.py
+      - examples/matched/toolchain.json
+      - examples/matched/records.py
+    run: /usr/bin/python3 -I -B examples/matched/run.py records
+    outputs:
+      artifacts:
+        - key: result
+          path: matched-results/records/result.json
