@@ -23,7 +23,8 @@ Use a known SSH host with a dedicated non-root account. Verifies the worker
 and saves its snapshot identity. No repository files are sent.";
 const INIT: &str =
     "zipci init [--json]\nWrite a starter zipci.toml in this directory without committing it.";
-const EXAMPLE: &str = r#"# Smoke test for the minimal guest. Add your own commands and inputs.
+pub(crate) const PIPELINES: [&str; 3] = ["zipci.toml", "zipci.yml", "zipci.yaml"];
+pub(crate) const EXAMPLE: &str = r#"# Smoke test for the minimal guest. Add your own commands and inputs.
 [jobs.build]
 command = 'printf "ready\n" > "$ZIPCI_OUT/status"'
 inputs = []
@@ -36,17 +37,22 @@ needs = ["build"]
 cache = true
 "#;
 
-fn init(prefix: &str) -> Result<Value> {
-    for name in ["zipci.toml", "zipci.yml", "zipci.yaml"] {
+pub(crate) fn publish(body: &str) -> Result<()> {
+    for name in PIPELINES {
         ensure!(
             matches!(fs::symlink_metadata(name), Err(e) if e.kind()==io::ErrorKind::NotFound),
             "refusing to replace {name}"
         );
     }
-    crate::Pipeline::parse(EXAMPLE)?;
     let mut f = tempfile::NamedTempFile::new_in(".")?;
-    f.write_all(EXAMPLE.as_bytes())?;
+    f.write_all(body.as_bytes())?;
     f.persist_noclobber("zipci.toml")?;
+    Ok(())
+}
+
+fn init(prefix: &str) -> Result<Value> {
+    crate::Pipeline::parse(EXAMPLE)?;
+    publish(EXAMPLE)?;
     Ok(
         json!({"ok":true,"file":"zipci.toml","next":format!("{prefix} check --pipeline zipci.toml")}),
     )
@@ -126,7 +132,7 @@ struct Identity {
     https_host: Option<String>,
 }
 
-fn setup(options: BTreeMap<&str, &str>, prefix: &str) -> Result<Value> {
+pub(crate) fn setup(options: BTreeMap<&str, &str>, prefix: &str) -> Result<Value> {
     let name = options.get("--name").copied().unwrap_or("default");
     let host = options.get("--host").copied().context(CLIENT)?;
     let program = options

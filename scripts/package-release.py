@@ -25,6 +25,7 @@ FILES = (
     "LICENSE", "README.md", "Cargo.toml", "zipci.toml",
     "docs/benchmarks.md", "docs/caching.md", "docs/first-worker.md", "docs/github.md", "docs/install.md",
     "docs/pipelines.md", "docs/releases.md", "docs/snapshots.md", "docs/workers.md",
+    "skills/zipci/SKILL.md",
     "scripts/init", "scripts/snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",
 )
 
@@ -157,8 +158,9 @@ def build(out, binaries, notices):
         raise ValueError("empty notices file")
     for name in FILES:
         path = ROOT / name
-        if path.parent.is_symlink():
-            raise ValueError(f"refusing symlinked directory: {path.parent}")
+        for parent in path.relative_to(ROOT).parents:
+            if (ROOT / parent).is_symlink():
+                raise ValueError(f"refusing symlinked directory: {parent}")
         mode = 0o755 if name.endswith(".sh") or name == "scripts/init" else 0o644
         shared[name] = (regular(path), mode)
     version = tomllib.loads(shared["Cargo.toml"][0].decode())["package"]["version"]

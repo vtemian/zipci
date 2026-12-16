@@ -22,4 +22,5 @@ override_dh_auto_test:
 override_dh_auto_install:
 	install -Dm755 target/release/zipci debian/zipci/usr/bin/zipci
 	install -Dm644 -t debian/zipci/usr/share/zipci Cargo.toml zipci.toml
+	install -Dm644 -t debian/zipci/usr/share/zipci/skills/zipci skills/zipci/SKILL.md
 	install -Dm755 -t debian/zipci/usr/share/zipci/scripts scripts/init scripts/snapshot.py scripts/smoke.sh scripts/cache-smoke.sh

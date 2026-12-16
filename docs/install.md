@@ -38,6 +38,8 @@ Setup installs missing tools, grants the worker KVM access, creates a sealed dem
 
 ## Client
 
+For agent onboarding or a repository with GitHub Actions, follow the [conversion guide](github.md#onboard-with-an-agent). The steps below create a starter pipeline.
+
 Use an existing SSH alias with noninteractive access to the worker account and a verified host key. Replace `ci` below with that alias. Start from a trusted Git repository with at least one commit and no existing ZipCI pipeline.
 
 ```sh

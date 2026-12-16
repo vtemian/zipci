@@ -1,3 +1,4 @@
+mod agent;
 mod cases;
 mod doctor;
 mod history;
@@ -1098,6 +1099,7 @@ impl Run<'_> {
 const HELP: &str = "ZipCI
 
   zipci client setup --host SSH_ALIAS   Connect to an existing worker
+  zipci client onboard                  Detect and convert GitHub Actions
   zipci client init                     Create a starter pipeline
   zipci client run --connection default Run a trusted commit
   zipci server setup                    Prepare a Linux KVM worker
@@ -1109,6 +1111,7 @@ const CLIENT_HELP: &str = "ZipCI client
 
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
+  zipci client onboard [--workflow FILE] [--host SSH_ALIAS] [--dry-run] [--json]
   zipci client init [--json]
   zipci client check [--json]
   zipci client graph
@@ -1170,6 +1173,7 @@ fn cli() -> Result<()> {
                 );
                 return doctor::run(options.into_iter());
             }
+            (true, "onboard") => return agent::run(args),
             (true, "setup") => action = "setup-client".into(),
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),

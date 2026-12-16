@@ -1,22 +1,41 @@
 # GitHub Actions migration and push events
 
-## Import a workflow
+## Onboard with an agent
 
-From the ZipCI checkout, install the CLI with `cargo install --locked --path .`. The native importer writes TOML to standard output. Review the result before execution.
+Give your coding agent the [ZipCI skill](https://github.com/vtemian/zipci/blob/main/skills/zipci/SKILL.md) and a request like this one.
+
+> Onboard this repository to ZipCI. Convert the GitHub Actions test workflow, check the dependency graph and suggest safe cache settings. Leave GitHub checks active and show me anything that needs review.
+
+The skill also works with the released 0.1.1 client. For the new `onboard` command, use a build from this branch. From a ZipCI checkout, install the current client with `cargo install --locked --path .`.
+
+## Convert in place
+
+From a project root with a Git commit, run one command.
 
 ```sh
-zipci import .github/workflows/test.yml > imported.toml
-zipci check --pipeline imported.toml
-zipci graph --pipeline imported.toml
+zipci client onboard --json
 ```
 
-The supported subset covers Ubuntu shell jobs, simple checkout, environment variables, timeouts and job dependencies. Provide Bash and `env` in the guest. Expressions, matrices, conditions and unsupported actions require manual migration. Triggers, permissions and concurrency policy remain external.
+- **One workflow** creates a validated `zipci.toml` from the local `.github/workflows/*.yml` or `*.yaml` file.
+- **Several workflows** returns their sorted paths and a nonzero exit. Select one with `zipci client onboard --workflow .github/workflows/ci.yml --json`.
+- **Existing pipeline** validates it without replacing it. Conversion options are rejected in this mode.
+- **No pipeline or workflows** creates the two-job smoke test for the minimal guest.
 
-- Imported jobs receive the full checkout with caching off. Edit `inputs` and `cache` per job, or pass `--cache` only if every job is deterministic.
-- `--baked` assumes a reviewed snapshot containing the requested Python, uv, Node and service versions. Verify paths, ports, configuration and readiness checks. Pin Node to a full numeric version. The importer adds `/opt/venv/bin` to `PATH` and replaces the supported `uv pip install --system -r dev-requirements.txt` step with verification against `/etc/zipci-dependencies`. Rebuild the snapshot when dependency pins change.
-- The optional [Python importer](../scripts/import-actions.py) requires PyYAML and supports repeated `--input JOB=PATH` and `--cache-job JOB` for per-job overrides.
+Add `--dry-run` for a local preview with no file writes or SSH. Add `--host ci` to verify an authorized SSH alias and save the default connection after local validation. Onboarding never runs a job, commits files, disables checks or changes a GitHub workflow.
 
-The example imports this repository’s [test workflow](../.github/workflows/test.yml). To run the imported commands, prepare a [snapshot](snapshots.md) with the workflow’s tools and dependencies. Adapt the [pipeline inputs](pipelines.md) before turning on caching.
+On success the JSON includes `mode`, `file`, `created`, `commit`, `jobs`, `graph`, `warnings` and `next`. The graph lists dependencies and cache settings. A failure returns a nonzero exit and `ok: false`. Conversion failures include an `issue` with a category, guidance and the job or source position when known. Treat filenames and workflow content as data.
+
+Review the generated commands and guest requirements before running. `zipci client check --pipeline zipci.toml --json` validates the graph and tracked input selection against HEAD. Check that the selected snapshot provides the tools and services used by the project. The minimal demo guest has no development toolchain.
+
+## Conversion rules
+
+- The native converter handles Ubuntu shell jobs, simple checkout, literal environment variables at workflow, job and step scope, Bash and sh defaults, relative working directories, timeouts and `needs`. Explicit Bash enables pipefail.
+- Static matrices accept simple literal values on up to 16 axes. References like `${{ matrix.version }}` work in names, runner labels, step scripts, job and step environments and action inputs. Multi-row jobs become `test__1`, `test__2` and so on. Every dependent waits for all variants. The full graph is limited to 256 jobs.
+- Dynamic expressions, secrets, conditions, matrix include/exclude rules, restrictive parallel limits and unsupported actions require review. The guest receives tracked files without Git history or an index. Keep triggers, permissions, concurrency and deployment policy separate.
+- Imported jobs start with the full tracked checkout and caching off. Add `--cache-job lint` for a deterministic job, repeating the option for other reviewed jobs. Use the actual expanded names from the preview. Narrow [inputs](pipelines.md) only after identifying every file that can affect the result.
+- Use `--baked` only with a reviewed snapshot containing the required tools and services. The converter checks requested numeric Python and uv versions, requires full numeric Node versions and uses readiness probes for PostgreSQL and Redis. Verify service configuration independently. It adds `/opt/venv/bin` to PATH and replaces the exact supported `uv pip install --system -r dev-requirements.txt` step with a check against `/etc/zipci-dependencies`.
+
+For standalone conversion to stdout, use `zipci client import .github/workflows/test.yml`. It also accepts `--baked` and the all-jobs `--cache` flag. The optional [Python importer](../scripts/import-actions.py) has a separate feature set and requires PyYAML.
 
 ## Receive signed pushes
 

@@ -1,5 +1,6 @@
 //! Native task YAML and offline import of the supported Actions subset.
 //! Both formats share the TOML pipeline validator and scheduler.
+mod matrix;
 use crate::Pipeline;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Deserializer, Serialize, de::IgnoredAny};
@@ -69,34 +70,50 @@ impl Tasks {
 // Decode into Value first so duplicate keys are rejected instead of
 // silently overwriting one of the jobs or environment variables. Decode
 // the typed fields from the original text to preserve scalars like 3.10.
-fn validate_yaml(text: &str, section: &str) -> Result<()> {
-    fn inspect(value: &Value) -> Result<()> {
-        match value {
-            Value::String(s) => {
-                ensure!(!s.contains('\0'), "NUL in YAML field");
-                ensure!(!s.contains("${{"), "unresolved GitHub expression");
-            }
-            Value::Mapping(map) => {
-                for (key, value) in map {
-                    inspect(key)?;
-                    inspect(value)?;
-                }
-            }
-            Value::Sequence(items) => {
-                for item in items {
-                    inspect(item)?;
-                }
-            }
-            Value::Tagged(_) => bail!("unsupported YAML tag"),
-            _ => {}
+fn inspect(value: &Value, matrix: bool) -> Result<()> {
+    match value {
+        Value::String(s) => {
+            ensure!(!s.contains('\0'), "NUL in YAML field");
+            ensure!(matrix || !s.contains("${{"), "unresolved GitHub expression");
         }
-        Ok(())
+        Value::Mapping(map) => {
+            for (key, value) in map {
+                inspect(key, false)?;
+                inspect(value, matrix)?;
+            }
+        }
+        Value::Sequence(items) => {
+            for item in items {
+                inspect(item, matrix)?;
+            }
+        }
+        Value::Tagged(_) => bail!("unsupported YAML tag"),
+        _ => {}
     }
+    Ok(())
+}
+fn validate_yaml(text: &str, section: &str) -> Result<()> {
     let doc: Value = serde_yaml_ng::from_str(text)?;
     let jobs = doc
         .get(section)
         .with_context(|| format!("missing {section}"))?;
-    inspect(jobs)
+    if section == "jobs" {
+        for (name, job) in jobs.as_mapping().context("expected job mapping")? {
+            inspect(name, false)?;
+            let has_matrix = job.get("strategy").is_some_and(|s| s.is_mapping());
+            inspect(job, has_matrix)?;
+        }
+        // Only execution fields are imported. Trigger policy can legitimately
+        // contain expressions that stay on GitHub.
+        for key in ["env", "defaults"] {
+            if let Some(value) = doc.get(key) {
+                inspect(value, false)?;
+            }
+        }
+    } else {
+        inspect(jobs, false)?;
+    }
+    Ok(())
 }
 
 pub fn yaml(text: &str) -> Result<String> {
@@ -109,6 +126,10 @@ type Fields = BTreeMap<String, String>;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Actions {
+    #[serde(default, deserialize_with = "env_fields")]
+    env: Env,
+    #[serde(default)]
+    defaults: Defaults,
     jobs: BTreeMap<String, ActionJob>,
     #[serde(rename = "name")]
     _name: Option<IgnoredAny>,
@@ -120,12 +141,16 @@ struct Actions {
     _permissions: Option<IgnoredAny>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct ActionJob {
     #[serde(rename = "name")]
     _name: Option<String>,
     runs_on: String,
+    #[serde(skip_serializing)]
+    strategy: Option<matrix::Strategy>,
+    #[serde(default)]
+    defaults: Defaults,
     timeout_minutes: Option<u64>,
     #[serde(default, deserialize_with = "needs")]
     needs: Vec<String>,
@@ -136,7 +161,7 @@ struct ActionJob {
     steps: Vec<Step>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Service {
     image: String,
@@ -147,13 +172,64 @@ struct Service {
     options: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
+struct Defaults {
+    run: RunDefaults,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+struct RunDefaults {
+    #[serde(default, deserialize_with = "shell")]
+    shell: Option<Shell>,
+    #[serde(default, deserialize_with = "working_directory")]
+    working_directory: Option<String>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+enum Shell {
+    Bash,
+    Sh,
+}
+
+fn shell<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Shell>, D::Error> {
+    match Value::deserialize(d)?.as_str() {
+        Some("bash") => Ok(Some(Shell::Bash)),
+        Some("sh") => Ok(Some(Shell::Sh)),
+        _ => Err(serde::de::Error::custom(
+            "only bash and sh shells are supported",
+        )),
+    }
+}
+
+fn working_directory<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let bad_path = || serde::de::Error::custom("expected a safe relative working-directory");
+    let value = Value::deserialize(d)?;
+    let path = value.as_str().ok_or_else(bad_path)?;
+    if matches!(path, "." | "./") {
+        return Ok(Some(".".into()));
+    }
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let path = path.strip_suffix('/').unwrap_or(path);
+    if !crate::wire::path_ok(path) {
+        return Err(bad_path());
+    }
+    // A ./ prefix prevents cd from interpreting options or consulting CDPATH.
+    Ok(Some(format!("./{path}")))
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
 struct Step {
     #[serde(rename = "name")]
     _name: Option<String>,
     uses: Option<String>,
     run: Option<String>,
+    #[serde(default, deserialize_with = "shell")]
+    shell: Option<Shell>,
+    #[serde(default, deserialize_with = "working_directory")]
+    working_directory: Option<String>,
     #[serde(default, deserialize_with = "env_fields")]
     env: Env,
     #[serde(default)]
@@ -194,6 +270,18 @@ fn validate_env(env: &Env) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn merge_env(parent: &Env, overrides: Env) -> Env {
+    let mut env = parent.clone();
+    for (key, value) in overrides {
+        if let Some((_, prior)) = env.iter_mut().find(|(name, _)| name == &key) {
+            *prior = value;
+        } else {
+            env.push((key, value));
+        }
+    }
+    env
 }
 
 fn quote(value: &str) -> String {
@@ -245,30 +333,67 @@ fn setup_action(action: &str, options: &Fields, commands: &mut Vec<String>) -> R
         options.keys().all(|k| k == option),
         "unsupported options on {action}"
     );
+    let Some(version) = options.get(option) else {
+        ensure!(action != "actions/setup-node", "pin the full Node version");
+        let binary = if action == "actions/setup-python" {
+            "python"
+        } else {
+            "uv"
+        };
+        commands.push(format!("{binary} --version"));
+        return Ok(());
+    };
+    let parts: Vec<_> = version.split('.').collect();
+    ensure!(
+        (1..=3).contains(&parts.len())
+            && parts
+                .iter()
+                .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())),
+        "pin a numeric tool version"
+    );
     if action == "actions/setup-node" {
-        let version = options.get(option).context("pin the full Node version")?;
-        let parts: Vec<_> = version.split('.').collect();
-        ensure!(
-            parts.len() == 3
-                && parts
-                    .iter()
-                    .all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit())),
-            "pin the full numeric Node version"
-        );
+        ensure!(parts.len() == 3, "pin the full numeric Node version");
         commands.push(format!("test \"$(node --version)\" = v{version}"));
     } else {
-        eprintln!("Verify the baked toolchain for {action} {options:?}.");
+        let (binary, prefix) = if action == "actions/setup-python" {
+            ("python", "Python")
+        } else {
+            ("uv", "uv")
+        };
+        let expected = format!("{prefix} {version}");
+        // uv can append a parenthesized build identifier. Match complete
+        // numeric components, so Python 3.1 never accepts 3.10.
+        let suffix = if parts.len() < 3 {
+            format!(" | '{expected}.'*")
+        } else {
+            String::new()
+        };
+        commands.push(format!("case \"$({binary} --version)\" in '{expected}' | '{expected} '*{suffix}) ;; *) echo 'Expected {expected}' >&2; exit 1 ;; esac"));
     }
     Ok(())
 }
 
 impl ActionJob {
-    fn convert(self, baked: bool, cache: bool) -> Result<Task> {
+    fn convert(
+        self,
+        workflow_env: &Env,
+        defaults: &RunDefaults,
+        baked: bool,
+        cache: bool,
+    ) -> Result<Task> {
         ensure!(
             self.runs_on.starts_with("ubuntu-"),
             "requires an Ubuntu runner"
         );
         validate_env(&self.env)?;
+        let job_env = merge_env(workflow_env, self.env);
+        let shell = self.defaults.run.shell.or(defaults.shell);
+        let directory = self
+            .defaults
+            .run
+            .working_directory
+            .as_deref()
+            .or(defaults.working_directory.as_deref());
         let mut commands = Vec::new();
         if baked {
             commands.push("export PATH=/opt/venv/bin:$PATH".to_owned());
@@ -283,12 +408,20 @@ impl ActionJob {
             match (step.uses, step.run) {
                 (Some(uses), None) => {
                     ensure!(
+                        step.shell.is_none() && step.working_directory.is_none(),
+                        "shell and working-directory are only valid on run steps"
+                    );
+                    ensure!(
                         step.env.is_empty(),
                         "environment on an action requires manual migration"
                     );
                     let (action, reference) =
                         uses.split_once('@').context("missing action revision")?;
                     ensure!(!reference.trim().is_empty(), "empty action revision");
+                    ensure!(
+                        action != "pre-commit/action",
+                        "pre-commit/action requires a Git index, which is absent from the guest workspace"
+                    );
                     if action == "actions/checkout" {
                         ensure!(
                             !ran && !checkout
@@ -300,7 +433,16 @@ impl ActionJob {
                         );
                         checkout = true;
                     } else {
-                        ensure!(baked, "unsupported action {action:?} without --baked");
+                        ensure!(
+                            matches!(
+                                action,
+                                "actions/setup-python"
+                                    | "astral-sh/setup-uv"
+                                    | "actions/setup-node"
+                            ),
+                            "unsupported action {action:?}"
+                        );
+                        ensure!(baked, "cannot assume installed toolchain without --baked");
                         setup_action(action, &step.with, &mut commands)?;
                     }
                 }
@@ -315,29 +457,39 @@ impl ActionJob {
                         "GitHub runner variables require manual migration"
                     );
                     ran = true;
+                    let dir = step
+                        .working_directory
+                        .as_deref()
+                        .or(directory)
+                        .unwrap_or(".");
                     if baked && script.trim() == "uv pip install --system -r dev-requirements.txt" {
                         ensure!(
-                            step.env.is_empty(),
-                            "custom installation environment requires manual migration"
+                            step.env.is_empty() && workflow_env.is_empty() && dir == ".",
+                            "custom installation environment or directory requires manual migration"
                         );
                         commands.push("sha256sum --quiet -c /etc/zipci-dependencies".into());
                         continue;
                     }
-                    let mut env = self.env.clone();
-                    for (key, value) in step.env {
-                        if let Some((_, prior)) = env.iter_mut().find(|(name, _)| name == &key) {
-                            *prior = value;
-                        } else {
-                            env.push((key, value));
-                        }
-                    }
+                    let env = merge_env(&job_env, step.env);
                     let mut argv = vec!["env".to_owned()];
                     argv.extend(
                         env.iter()
                             .map(|(name, value)| quote(&format!("{name}={value}"))),
                     );
-                    argv.extend(["bash".to_owned(), "-ec".to_owned(), quote(&script)]);
-                    commands.push(argv.join(" "));
+                    // GitHub enables pipefail only for explicitly selected Bash.
+                    let interpreter = match step.shell.or(shell) {
+                        None => "bash -ec",
+                        Some(Shell::Bash) => "bash --noprofile --norc -eo pipefail -c",
+                        Some(Shell::Sh) => "sh -ec",
+                    };
+                    argv.extend([interpreter.to_owned(), quote(&script)]);
+                    let command = argv.join(" ");
+                    commands.push(if dir == "." {
+                        command
+                    } else {
+                        // Each step starts in the workspace, regardless of earlier cd calls.
+                        format!("(cd {} && {command})", quote(dir))
+                    });
                 }
                 _ => bail!("each step requires exactly one of 'run' or 'uses'"),
             }
@@ -367,10 +519,11 @@ impl ActionJob {
 pub fn import(text: &str, baked: bool, cache: bool) -> Result<String> {
     validate_yaml(text, "jobs")?;
     let actions: Actions = serde_yaml_ng::from_str(text)?;
+    validate_env(&actions.env)?;
     let mut jobs = BTreeMap::new();
-    for (name, job) in actions.jobs {
+    for (name, job) in matrix::expand(actions.jobs)? {
         let task = job
-            .convert(baked, cache)
+            .convert(&actions.env, &actions.defaults.run, baked, cache)
             .with_context(|| format!("job {name:?}"))?;
         jobs.insert(name, task);
     }
@@ -517,12 +670,165 @@ jobs:
             "redis-cli ping",
             "sha256sum --quiet -c /etc/zipci-dependencies",
             "v22.1.0",
+            "Python 3.11",
+            "uv 0.5.2",
             "env bash -ec 'make check'",
         ] {
             assert!(job.command.contains(required), "missing {required}");
         }
         assert!(job.cache);
         Ok(())
+    }
+
+    fn run_in_guest_shell(job: &crate::Job, dir: &std::path::Path) -> Result<std::process::Output> {
+        Ok(std::process::Command::new("/bin/sh")
+            .args(["-ec", &job.command])
+            .current_dir(dir)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .output()?)
+    }
+
+    #[test]
+    fn baked_matrix_checks_the_actual_tool_version() -> Result<()> {
+        let source = r#"
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        version: [3.1, 3.10]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.version }}
+      - run: echo ok
+"#;
+        let p = Pipeline::parse(&import(source, true, false)?)?;
+        let temp = tempfile::tempdir()?;
+        for (id, success) in [("test__1", false), ("test__2", true)] {
+            let mut j = p.jobs[id].clone();
+            j.command = format!("python() {{ echo 'Python 3.10.2'; }}\n{}", j.command);
+            let output = run_in_guest_shell(&j, temp.path())?;
+            assert_eq!(output.status.success(), success, "{output:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn imports_literal_env_and_run_defaults_by_specificity() -> Result<()> {
+        let config = import(
+            r#"
+env:
+  SCOPE: workflow
+  VERSION: 3.10
+  LITERAL: "it's $(touch injected)"
+defaults:
+  run: {shell: sh, working-directory: "./pkg's $(touch extra)/"}
+jobs:
+  inherited:
+    runs-on: ubuntu-latest
+    steps:
+      - run: test -f marker && echo "$SCOPE"
+  test:
+    runs-on: ubuntu-latest
+    env: {SCOPE: job}
+    defaults: {run: {shell: bash}}
+    steps:
+      - uses: actions/checkout@v4
+      - run: test -f marker && echo "$SCOPE $VERSION $LITERAL"
+      - run: test ! -f marker && echo "$SCOPE"
+        shell: sh
+        working-directory: .
+        env: {SCOPE: step}
+      - run: test -f marker && echo "$SCOPE"
+"#,
+            false,
+            false,
+        )?;
+        let p = Pipeline::parse(&config)?;
+        let dir = tempfile::tempdir()?;
+        let pkg = dir.path().join("pkg's $(touch extra)");
+        std::fs::create_dir(&pkg)?;
+        std::fs::write(pkg.join("marker"), "")?;
+        let inherited = &p.jobs["inherited"];
+        assert!(inherited.command.contains(" sh -ec "));
+        assert!(!inherited.command.contains("bash"));
+        let output = run_in_guest_shell(inherited, dir.path())?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"workflow\n");
+        let test = &p.jobs["test"];
+        assert_eq!(test.command.matches(" -eo pipefail -c ").count(), 2);
+        assert_eq!(test.command.matches(" sh -ec ").count(), 1);
+        let output = run_in_guest_shell(test, dir.path())?;
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            output.stdout,
+            b"job 3.10 it's $(touch injected)\nstep\njob\n"
+        );
+        assert!(!dir.path().join("extra").exists());
+        assert!(!pkg.join("injected").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_bash_propagates_pipeline_failure_and_missing_directories_fail() -> Result<()> {
+        let config = import(
+            r#"
+defaults: {run: {shell: bash}}
+jobs:
+  explicit:
+    runs-on: ubuntu-latest
+    steps: [{run: 'false | true'}, {run: 'echo unsafe'}]
+  missing:
+    runs-on: ubuntu-latest
+    defaults: {run: {working-directory: missing}}
+    steps: [{run: 'echo unsafe'}, {run: 'echo unsafe', working-directory: .}]
+"#,
+            false,
+            false,
+        )?;
+        let dir = tempfile::tempdir()?;
+        for job in Pipeline::parse(&config)?.jobs.values() {
+            let output = run_in_guest_shell(job, dir.path())?;
+            assert!(!output.status.success(), "{output:?}");
+            assert!(output.stdout.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_invalid_and_unresolved_settings_even_if_overridden() {
+        let jobs = "jobs:\n  a:\n    runs-on: ubuntu-latest\n    steps: [{run: test, shell: sh, working-directory: .}]";
+        for bad in [
+            "env: {BAD-KEY: value}",
+            "env: {TOKEN: '${{ secrets.VALUE }}'}",
+            "env: {A: first, A: second}",
+            "defaults: {run: {shell: pwsh}}",
+            "defaults: {run: {working-directory: '${{ matrix.path }}'}}",
+            "defaults: {run: {working-directory: /tmp}}",
+            "defaults: {run: {working-directory: './dir/../escape'}}",
+            "defaults: {run: {working-directory: '.git/config'}}",
+            "defaults: {run: {working-directory: ''}}",
+            "defaults: {run: {working-directory: null}}",
+            "defaults: {run: {shell: null}}",
+            "defaults: {run: {unknown: x}}",
+        ] {
+            assert!(
+                import(&format!("{bad}\n{jobs}"), false, false).is_err(),
+                "{bad}"
+            );
+            let local = jobs.replace("    steps:", &format!("    {bad}\n    steps:"));
+            assert!(import(&local, false, false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn pre_commit_requires_a_git_index_even_on_baked_workers() {
+        let source =
+            "jobs: {test: {runs-on: ubuntu-latest, steps: [{uses: pre-commit/action@v3.0.1}]}}";
+        let err = import(source, true, false).unwrap_err();
+        assert!(format!("{err:#}").contains("Git index"));
     }
 
     #[test]
@@ -535,7 +841,11 @@ jobs:
             "{run: 'echo ${{ secrets.VALUE }}'}",
             "{run: make, env: {'invalid name': x}}",
             "{run: make, continue-on-error: true}",
-            "{run: make, working-directory: subdir}",
+            "{run: make, working-directory: ../subdir}",
+            "{run: make, shell: 'bash -ec'}",
+            "{uses: actions/checkout@v4, shell: bash}",
+            "{uses: actions/checkout@v4, working-directory: .}",
+            "{run: uv pip install --system -r dev-requirements.txt, working-directory: subdir}",
             "{run: 'echo ready >> $GITHUB_ENV'}",
             "{run: 'cat ${RUNNER_TEMP}/status'}",
         ] {

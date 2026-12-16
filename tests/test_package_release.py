@@ -17,6 +17,7 @@ FILES = {
     "LICENSE", "THIRD-PARTY-NOTICES", "README.md", "Cargo.toml", "zipci.toml",
     "docs/benchmarks.md", "docs/caching.md", "docs/first-worker.md", "docs/github.md", "docs/install.md",
     "docs/pipelines.md", "docs/releases.md", "docs/snapshots.md", "docs/workers.md",
+    "skills/zipci/SKILL.md",
     "scripts/init", "scripts/snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",
 }
 
@@ -54,7 +55,7 @@ class ReleaseTest(unittest.TestCase):
         self.root = Path(temp.name)
         for name in FILES | {".env", ".zipci/secrets", "docs/private.md", "scripts/private.py"}:
             path = self.root / name
-            path.parent.mkdir(exist_ok=True)
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)
         (self.root / "Cargo.toml").write_text('[package]\nversion = "1.2.3"\n')
         self.tool = shutil.copyfile(TOOL, self.root / "scripts" / TOOL.name)
@@ -138,6 +139,12 @@ class ReleaseTest(unittest.TestCase):
         self.invoke("out", [f"{LINUX}=bad"], "home path")
         self.invoke("out", ["other=LICENSE"], "unique supported")
         self.invoke("out", [f"{MAC}={MAC}"] * 2, "unique supported")
+        self.assertFalse((self.root / "out").exists())
+
+    def test_reject_symlinked_skill_ancestor(self):
+        (self.root / "skills").rename(self.root / "redirect")
+        (self.root / "skills").symlink_to("redirect")
+        self.invoke("out", [f"{MAC}={MAC}"], "symlinked directory")
         self.assertFalse((self.root / "out").exists())
 
     def test_reject_symlinks_and_nonempty_output(self):

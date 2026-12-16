@@ -12,7 +12,9 @@ zipci server setup
 
 ## Client
 
-On macOS or Linux, start in a Git repository with a commit and no existing pipeline. Replace `ci` with your worker’s SSH alias.
+[Give your agent the ZipCI skill](skills/zipci/SKILL.md) to convert GitHub Actions and check the pipeline. Builds from source also support [one-command onboarding](docs/github.md#convert-in-place).
+
+For a smoke test, start in a Git repository with a commit and no pipeline. Replace `ci` with your worker’s SSH alias.
 
 ```sh
 brew install vtemian/tap/zipci
