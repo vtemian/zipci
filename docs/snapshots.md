@@ -2,6 +2,8 @@
 
 Use a dedicated worker with access to `/dev/kvm`. Read the [trust model](#trust-model) before running jobs. This recipe builds a minimal BusyBox guest for the [example pipeline](../zipci.toml). Add the tools and dependencies your jobs need before sealing a custom image.
 
+For the packaged CLI, follow the [server quickstart](install.md#server). The rest of this guide covers building from source and customizing the guest.
+
 ## Install ZipCI
 
 From the ZipCI checkout on Linux, use Git and stable Rust with the musl linker tools installed. Keep the Cargo binary directory on your `PATH` for the smoke tests.

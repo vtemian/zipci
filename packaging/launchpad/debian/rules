@@ -1,0 +1,25 @@
+#!/usr/bin/make -f
+
+export RUSTC := /usr/bin/@RUSTC@
+CARGO := /usr/bin/@CARGO@
+export CARGO_HOME := $(CURDIR)/debian/cargo-home
+export CARGO_TARGET_DIR := $(CURDIR)/target
+export CARGO_NET_OFFLINE := true
+export CARGO_PROFILE_RELEASE_STRIP := false
+export CARGO_BUILD_JOBS := $(or $(patsubst parallel=%,%,$(filter parallel=%,$(DEB_BUILD_OPTIONS))),1)
+
+%:
+	dh $@
+
+override_dh_auto_configure:
+
+override_dh_auto_build:
+	$(CARGO) build --release --frozen --bin zipci
+
+override_dh_auto_test:
+	$(CARGO) test --release --frozen
+
+override_dh_auto_install:
+	install -Dm755 target/release/zipci debian/zipci/usr/bin/zipci
+	install -Dm644 -t debian/zipci/usr/share/zipci Cargo.toml zipci.toml
+	install -Dm755 -t debian/zipci/usr/share/zipci/scripts scripts/init scripts/snapshot.py scripts/smoke.sh scripts/cache-smoke.sh

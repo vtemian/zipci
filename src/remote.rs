@@ -211,6 +211,32 @@ pub struct Remote<'a> {
     pub identity: &'a str,
 }
 
+// Call only after validating the SSH alias and program path with validate().
+pub(crate) fn ssh_command(host: &str, program: &str) -> Command {
+    let mut ssh = Command::new("ssh");
+    ssh.args([
+        "-T",
+        "-a",
+        "-x",
+        "-e",
+        "none",
+        "-oBatchMode=yes",
+        "-oStrictHostKeyChecking=yes",
+        "-oUpdateHostKeys=no",
+        "-oClearAllForwardings=yes",
+        "-oTunnel=no",
+        "-oControlMaster=no",
+        "-oControlPath=none",
+        "-oPermitLocalCommand=no",
+        "-oConnectionAttempts=1",
+        "-oConnectTimeout=10",
+        "--",
+        host,
+        program,
+    ]);
+    ssh
+}
+
 impl Remote<'_> {
     fn process(&self) -> Result<Command> {
         validate(self.host, self.program, self.profile, self.profiles)?;
@@ -223,28 +249,7 @@ impl Remote<'_> {
         let mut cmd = if self.host == "local" {
             Command::new(self.program)
         } else {
-            let mut ssh = Command::new("ssh");
-            ssh.args([
-                "-T",
-                "-a",
-                "-x",
-                "-e",
-                "none",
-                "-oBatchMode=yes",
-                "-oStrictHostKeyChecking=yes",
-                "-oUpdateHostKeys=no",
-                "-oClearAllForwardings=yes",
-                "-oTunnel=no",
-                "-oControlMaster=no",
-                "-oControlPath=none",
-                "-oPermitLocalCommand=no",
-                "-oConnectionAttempts=1",
-                "-oConnectTimeout=10",
-                "--",
-                self.host,
-                self.program,
-            ]);
-            ssh
+            ssh_command(self.host, self.program)
         };
         cmd.args(["worker", "--profile", self.profile]);
         if let Some(root) = self.profiles {

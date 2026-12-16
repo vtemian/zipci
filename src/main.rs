@@ -1,10 +1,13 @@
 mod cases;
+mod doctor;
 mod history;
 mod hook;
 mod input_cache;
 mod merkle;
 mod observe;
+mod onboard;
 mod remote;
+mod setup_server;
 mod store;
 mod trace;
 mod vm;
@@ -512,6 +515,7 @@ struct Options<'a> {
     shared: Option<&'a Path>,
     bundles: Option<&'a Path>,
     report: Option<&'a Path>,
+    print_json: bool,
     profiles: Option<&'a BTreeMap<String, Profile>>,
     pool: Option<&'a workers::Pool>,
     suites: Option<&'a BTreeMap<String, Vec<String>>>,
@@ -1058,7 +1062,7 @@ impl Run<'_> {
                     Err(e) => eprintln!("{e:#}"),
                 }
             }
-            if let Some(mut out) = report_file {
+            if report_file.is_some() || self.options.print_json {
                 let mut summary = serde_json::json!({
                     "commit":self.repo.commit,"jobs":report,"executed":launched,
                     "hits":report.len()-launched,"shared_hits":shared,"observed_hits":observed,
@@ -1068,7 +1072,12 @@ impl Run<'_> {
                 if let Some(suites) = self.options.suites {
                     summary["suites"] = serde_json::to_value(suites)?;
                 }
-                serde_json::to_writer_pretty(&mut out, &summary)?;
+                if let Some(mut out) = report_file {
+                    serde_json::to_writer_pretty(&mut out, &summary)?;
+                }
+                if self.options.print_json {
+                    println!("{summary}");
+                }
             }
             if let Some(e) = failed {
                 return Err(e);
@@ -1085,7 +1094,18 @@ impl Run<'_> {
         })
     }
 }
-const HELP: &str = "zipci <run|plan|check|graph|diff> [--pipeline FILE] [--target JOB] [--repo DIR] [--rev COMMIT]\n  run and plan require --profile FILE and accept --state DIR --shared-cache DIR --bundles DIR --profiles DIR --observer FILE\n  run also accepts --jobs N --artifacts DIR --report FILE\n  run and plan accept --workers FILE\n  diff requires --base COMMIT\nzipci worker --profile FILE [--profiles DIR] [--input-cache DIR]  (stdio transport)\nzipci import FILE [--cache] [--baked]\nzipci listen --repo OWNER/REPO --ref refs/heads/main --listen 127.0.0.1:8080 --secret-file PATH --handler PATH\nzipci guest\nzipci fingerprint FILE [FILE ...]";
+const HELP: &str = "Client
+  zipci init [--json]
+  zipci doctor [--json]
+  zipci setup-client --host SSH_ALIAS [--name NAME] [--json]
+  zipci plan|run --connection NAME [--json]
+
+Server (Linux KVM)
+  zipci doctor --server [--profile FILE] [--json]
+  zipci setup-server --help
+
+Pipelines
+zipci <run|plan|check|graph|diff> [--pipeline FILE] [--target JOB] [--repo DIR] [--rev COMMIT]\n  run and plan require --connection NAME or --profile FILE and accept --state DIR --shared-cache DIR --bundles DIR --profiles DIR --observer FILE\n  run also accepts --jobs N --artifacts DIR --report FILE\n  run and plan accept --workers FILE\n  diff requires --base COMMIT\nzipci worker --profile FILE [--profiles DIR] [--input-cache DIR]  (stdio transport)\nzipci import FILE [--cache] [--baked]\nzipci listen --repo OWNER/REPO --ref refs/heads/main --listen 127.0.0.1:8080 --secret-file PATH --handler PATH\nzipci guest\nzipci fingerprint FILE [FILE ...]";
 fn cli() -> Result<()> {
     let mut args = env::args().skip(1);
     let Some(action) = args.next() else {
@@ -1099,6 +1119,15 @@ fn cli() -> Result<()> {
     if action == "--version" {
         println!("zipci {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
+    }
+    if matches!(action.as_str(), "init" | "setup-client") {
+        return onboard::run(&action, args);
+    }
+    if action == "doctor" {
+        return doctor::run(args);
+    }
+    if action == "setup-server" {
+        return setup_server::run(args);
     }
     if action == "worker" {
         return remote::worker(args);
@@ -1149,7 +1178,16 @@ fn cli() -> Result<()> {
         "{HELP}"
     );
     let mut cfg = BTreeMap::new();
+    let mut json = false;
     while let Some(k) = args.next() {
+        if k == "--json" {
+            ensure!(
+                !json && matches!(action.as_str(), "run" | "check" | "plan" | "diff"),
+                "unexpected --json"
+            );
+            json = true;
+            continue;
+        }
         ensure!(
             matches!(
                 k.as_str(),
@@ -1159,6 +1197,7 @@ fn cli() -> Result<()> {
                     | "--rev"
                     | "--profile"
                     | "--profiles"
+                    | "--connection"
                     | "--workers"
                     | "--state"
                     | "--jobs"
@@ -1178,6 +1217,13 @@ fn cli() -> Result<()> {
         Path::new(cfg.get("--repo").map_or(".", String::as_str)),
         cfg.get("--rev").map_or("HEAD", String::as_str),
     )?;
+    if cfg.contains_key("--connection") {
+        ensure!(
+            matches!(action.as_str(), "run" | "plan"),
+            "--connection is for run and plan"
+        );
+        onboard::select(&mut cfg, &repo.path)?;
+    }
     let mut pipeline = match cfg.get("--pipeline") {
         Some(file) => Pipeline::from_file(file, &fs::read_to_string(file)?)?,
         None => repo.config()?,
@@ -1254,7 +1300,14 @@ fn cli() -> Result<()> {
     }
     if action == "check" {
         repo.selections(&pipeline)?;
-        println!("{} jobs valid for {}", pipeline.jobs.len(), repo.commit);
+        if json {
+            println!(
+                "{}",
+                serde_json::json!({"ok":true,"commit":repo.commit,"jobs":pipeline.jobs.len()})
+            );
+        } else {
+            println!("{} jobs valid for {}", pipeline.jobs.len(), repo.commit);
+        }
         return Ok(());
     }
     let profile = Profile::load(Path::new(
@@ -1313,6 +1366,7 @@ fn cli() -> Result<()> {
         shared: cfg.get("--shared-cache").map(Path::new),
         bundles: cfg.get("--bundles").map(Path::new),
         report: cfg.get("--report").map(Path::new),
+        print_json: json,
     };
     if let Some(shared) = options.shared {
         ensure!(

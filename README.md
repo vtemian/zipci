@@ -1,27 +1,24 @@
 # ZipCI
 
-ZipCI is a self-hosted CI runner written in Rust. Independent jobs run in parallel, each in a fresh microVM restored from a Firecracker snapshot. **Cache hits skip VM startup entirely.**
+ZipCI is a self-hosted CI runner written in Rust. Jobs run in parallel as their dependencies finish. Each cache miss restores a fresh Firecracker microVM. **A cache hit skips SSH and VM startup.**
 
-## Try it without KVM
+## Client · macOS or Linux
 
-Use Git and stable Rust on macOS or Linux to validate the [example pipeline](zipci.toml) and print its dependency graph.
-
-```sh
-git clone https://github.com/vtemian/zipci.git
-cd zipci
-cargo run --locked -- check
-cargo run --locked -- graph
-```
-
-## Run the example
-
-[Set up a Linux KVM worker](docs/snapshots.md), then run this from the checkout. Use **trusted commits only** and a private cache per repository and trust level.
+Use a Git repository with a commit and an SSH alias for a [provisioned worker](docs/install.md#server). On Ubuntu you can also [install from apt](docs/install.md#install).
 
 ```sh
-umask 077
-zipci run --profile /srv/zipci/bundle/profile.toml --state "$HOME/.cache/zipci-example"
+brew install vtemian/tap/zipci
+zipci doctor --json
+zipci setup-client --host ci --json
+zipci init
+zipci plan --connection default --pipeline zipci.toml
+zipci run --connection default --pipeline zipci.toml --json
 ```
 
-Repeat on the same commit to see two cache hits and zero VM launches.
+Repeat the last command to see two hits and zero executions. To try it offline, run `zipci init` and `zipci check --pipeline zipci.toml` before connecting.
 
-[Pipelines](docs/pipelines.md) · [Caching](docs/caching.md) · [SSH workers](docs/workers.md) · [GitHub Actions migration](docs/github.md) · [Benchmarks](docs/benchmarks.md) · [MIT license](LICENSE)
+## Server · x86-64 Linux with KVM
+
+[Set up the worker once](docs/install.md#server) using the same ZipCI version. Start with `zipci doctor --server --json` as the dedicated worker user. Use **trusted jobs only** and separate caches for each trust level.
+
+[Install and automate](docs/install.md) · [Pipelines](docs/pipelines.md) · [Caching](docs/caching.md) · [Workers](docs/workers.md) · [GitHub Actions migration](docs/github.md) · [Benchmarks](docs/benchmarks.md) · [MIT](LICENSE)
