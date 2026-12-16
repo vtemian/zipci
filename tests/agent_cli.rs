@@ -440,6 +440,8 @@ fn detect_from_git_and_require_explicit_lock_transfer() -> Result<()> {
     ])?;
     fs::write(repo.path("requirements.txt"), "UNCOMMITTED")?;
     let preview = repo.onboard(&["--host", "ci-test", "--dependencies", "--dry-run"], true)?;
+    assert_eq!(preview["connection_pending"], true);
+    assert!(preview.get("connection").is_none());
     let env = &preview["environment"];
     assert_eq!(
         env["tools"],

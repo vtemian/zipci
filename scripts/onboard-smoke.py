@@ -26,7 +26,8 @@ jobs:
       - run: |
           test "$(redis-cli incr jobs)" = 1
           test "$(psql -Atc 'SELECT 42')" = 42
-          node -e 'if (2 + 2 !== 4) process.exit(1)'
+          npm ci --ignore-scripts
+          node -e 'if (!require("is-number")(42)) process.exit(1)'
           python -m pip install -r requirements.txt
           python -c 'import idna; assert idna.__version__ == "3.10"'
   native:
@@ -41,11 +42,57 @@ jobs:
         with: {toolchain: "1.91"}
       - run: |
           test "$(redis-cli incr jobs)" = 1
-          rustc hello.rs -o hello
-          test "$(./hello)" = "ready"
-          test "$(go run hello.go)" = "ready"
+          test "$(cargo run --locked --offline)" = "42"
+          test "$(go run -mod=readonly hello.go)" = "ready"
 """
 LOCK = "idna==3.10 --hash=sha256:946d195a0d259cbba61165e88e65941f16e9b36ea6ddb97f00452bae8b1287d3\n"
+
+
+def lockfiles(repo):
+    # The worker may fetch only these public, digest-pinned dependencies.
+    (repo / "requirements.txt").write_text(LOCK)
+    (repo / "go.mod").write_text("module example.invalid/test\n\ngo 1.22\n\nrequire golang.org/x/text v0.21.0\n")
+    (repo / "go.sum").write_text(
+        "golang.org/x/text v0.21.0 h1:zyQAAkrwaneQ066sspRyJaG9VNi/YJ1NfzcGB3hZ/qo=\n"
+        "golang.org/x/text v0.21.0/go.mod h1:4IBbMaMmOPCJ8SecivzSH54+73PCFmPWxNTLm+vZkEQ=\n"
+    )
+    (repo / "hello.go").write_text(
+        'package main\nimport "fmt"\nimport "golang.org/x/text/unicode/norm"\n'
+        'func main(){fmt.Println(norm.NFC.String("ready"))}\n'
+    )
+    (repo / "Cargo.toml").write_text("""[package]
+name = "fixture"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+itoa = "=1.0.19"
+""")
+    (repo / "Cargo.lock").write_text("""version = 4
+
+[[package]]
+name = "fixture"
+version = "0.1.0"
+dependencies = ["itoa"]
+
+[[package]]
+name = "itoa"
+version = "1.0.19"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
+""")
+    (repo / "src").mkdir()
+    (repo / "src/main.rs").write_text('fn main(){println!("{}", itoa::Buffer::new().format(42));}\n')
+    package = {"name": "fixture", "version": "0.1.0", "dependencies": {"is-number": "7.0.0"}}
+    dependency = {
+        "version": "7.0.0",
+        "resolved": "https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz",
+        "integrity": "sha512-41Cifkg6e8TylSpdtTpeLVMqvSBEVzTttHvERD741+pnZ8ANv0004MRL43QKPDlK9cGvNp6NZWZUBlbGXYxxng==",
+    }
+    (repo / "package.json").write_text(json.dumps(package))
+    (repo / "package-lock.json").write_text(json.dumps({
+        "name": "fixture", "version": "0.1.0", "lockfileVersion": 3,
+        "packages": {"": package, "node_modules/is-number": dependency},
+    }))
 
 
 def require(condition, message):
@@ -69,9 +116,7 @@ def main():
         workflow = Path(".github/workflows/test.yml")
         (repo / workflow.parent).mkdir(parents=True)
         (repo / workflow).write_text(WORKFLOW)
-        (repo / "requirements.txt").write_text(LOCK)
-        (repo / "hello.go").write_text('package main\nimport "fmt"\nfunc main(){fmt.Println("ready")}\n')
-        (repo / "hello.rs").write_text('fn main(){println!("ready");}\n')
+        lockfiles(repo)
         environment = dict(os.environ, HOME=str(root), GIT_CONFIG_NOSYSTEM="1")
         for key in list(environment):
             if key.startswith("GIT_") and key != "GIT_CONFIG_NOSYSTEM":
@@ -92,6 +137,7 @@ def main():
         preview = client("onboard", "--dry-run", *options)
         tools = ["go", "node", "postgres", "python", "redis", "rust", "uv"]
         require(preview["environment"]["tools"] == tools, "missing tools in preview")
+        require(len(preview["environment"]["lock_sha256"]) == 4, "expected four lockfiles")
         require(not (repo / "zipci.toml").exists(), "preview wrote the pipeline")
         if args.preview:
             print(json.dumps(preview["environment"], sort_keys=True))

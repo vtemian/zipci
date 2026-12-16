@@ -1,4 +1,5 @@
 """Offline end-to-end test. Usage: python3 tests/github_cli.py /path/to/zipci"""
+import argparse
 import contextlib
 import hashlib
 import hmac
@@ -74,7 +75,7 @@ print(response.read().decode(), response.status, sep="\\n", end="")
                 GH_TOKEN="canary", GITHUB_TOKEN="canary")
 
 
-def test(binary, root):
+def test(binary, root, kvm_profile=None):
     key, token = secrets.token_hex(32), secrets.token_hex(24)
     repo, config = root / "repo", root / "github.toml"
     profile, state = root / "profile", root / "state"
@@ -90,8 +91,10 @@ def test(binary, root):
         ).strip()
 
     git("init", "--quiet", "-b", "main")
+    command = ("test -c /dev/null && echo guest-ready" if kvm_profile
+               else f"touch {root}/should-not-execute")
     (repo / "zipci.toml").write_text(
-        f'[jobs.sample]\ncommand="touch {root}/should-not-execute"\ninputs=[]\ncache=true\n'
+        f'[jobs.sample]\ncommand="{command}"\ninputs=[]\ncache=true\n'
     )
     git("add", "zipci.toml")
     git("commit", "-qm", "test")
@@ -108,7 +111,10 @@ def test(binary, root):
         (obj / "outputs").mkdir(parents=True)
         (obj / "digest").write_text(hashlib.sha256(b"").hexdigest())
 
-    seed("push")
+    if kvm_profile:
+        profile = kvm_profile
+    else:
+        seed("push")
     config.write_text(f"""repo='demo/app'
 branch='main'
 state='{state}'
@@ -231,16 +237,25 @@ approvers=[42]
             send(push, 202)
             send(push, 204)
             phase(1, "success")
-            assert "cache hit" in cli("logs", "--id", 1)["log"]
+            push_log = cli("logs", "--id", 1)["log"]
+            if kvm_profile:
+                assert "cache miss" in push_log and "guest-ready" in push_log
+            else:
+                assert "cache hit" in push_log
             assert statuses == [("zipci/push", "pending"), ("zipci/push", "success")]
             send(dict(push, after="b" * 40), 202)
             phase(2, "stale", sent=False)
             send(event, 202, review)
-            # Same inputs, separate trust scope, missing VM. Never serve a push hit here.
-            phase(3, "failure")
-            assert statuses[2:] == [("zipci/pull-request", "pending"), ("zipci/pull-request", "failure")]
+            # A PR cannot consume a push cache hit even for the same SHA.
+            expected = "success" if kvm_profile else "failure"
+            phase(3, expected)
+            assert statuses[2:] == [("zipci/pull-request", "pending"), ("zipci/pull-request", expected)]
             assert len(seen) == 6  # Before fetch, after fetch and after posting pending.
-            seed("pr-7")
+            if kvm_profile:
+                pr_log = cli("logs", "--id", 3)["log"]
+                assert "cache miss" in pr_log and "guest-ready" in pr_log
+            else:
+                seed("pr-7")
             assert cli("rerun", "--id", 3)["run"]["rerun_of"] == 3
             phase(4, "success")
             assert "cache hit" in cli("logs", "--id", 4)["log"]
@@ -324,14 +339,14 @@ approvers=[42]
         assert statuses[before:] == [("zipci/push", "error")]
         assert (root / "fetches").read_bytes() == fetches
 
-        # Periodically replaced administrator files must stay protected even
-        # after startup. Refuse a writable policy before creating a run log.
-        with listener() as port:
-            profile.chmod(0o666)
-            cli("rerun", "--id", 1)
-            phase(12, "error")
-            assert not (state / "run-12.log").exists()
-            profile.chmod(0o600)
+        # Change only a throwaway policy file. A real KVM profile is immutable.
+        if not kvm_profile:
+            with listener() as port:
+                profile.chmod(0o666)
+                cli("rerun", "--id", 1)
+                phase(12, "error")
+                assert not (state / "run-12.log").exists()
+                profile.chmod(0o600)
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
     for path in [state / "runs.json", *state.glob("run-*.log")]:
@@ -341,5 +356,10 @@ approvers=[42]
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--kvm-profile", type=Path, help="restore two fresh guests on a trusted worker")
+    args = parser.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
-        test(Path(sys.argv[1]).resolve(), Path(tmp).resolve())
+        test(args.binary.resolve(), Path(tmp).resolve(),
+             args.kvm_profile.resolve(strict=True) if args.kvm_profile else None)

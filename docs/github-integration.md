@@ -59,3 +59,13 @@ Inspect `phase`, `status_pending` and `status_sent` with `list --json`. The list
 One listener processes one run at a time with parallel jobs. The queue admits up to 64 active runs and retains 256 records, each with up to 2 MiB of log output. Replay protection survives restart for retained deliveries. Interrupted runs are marked as errors. Pushes and each PR number have separate caches. Monitor cache and Git mirror disk usage separately. There is no public logs endpoint, deployment automation or remote rerun button.
 
 Run the offline integration fixture with `cargo test --locked --test github_cli`. It uses two loopback servers, a temporary Git repository, synthetic credentials and a deliberately absent VM to exercise both cache hits and misses.
+
+## Test locally before configuring GitHub
+
+Run this as the unprivileged user on a worker with a sealed test snapshot. From a ZipCI checkout, pass the path to your built binary.
+
+```sh
+python3 tests/github_cli.py /usr/bin/zipci --kvm-profile /srv/zipci/bundle/profile.toml
+```
+
+The fixture uses a temporary repository, a signed loopback webhook and a local stand-in for the GitHub API. Both the push and approved PR must start fresh guests for the same commit, then the PR rerun must hit its own cache. It also checks stale approvals, cancellation and pending status recovery. It never contacts GitHub. Omit `--kvm-profile` to run the transport and queue tests without KVM.

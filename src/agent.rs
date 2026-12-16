@@ -412,7 +412,13 @@ fn prepare(opts: Options<'_>, out: &mut Value) -> Result<()> {
     let connection = opts.connection.unwrap_or(&default_name);
     let connected = opts.host.is_some() || opts.connection.is_some() || opts.verify;
     if connected {
-        out["connection"] = json!(connection);
+        if opts.dry && automatic && opts.connection.is_none() {
+            // Derivation uses the worker's verified profile ID. A saved
+            // default could point to a completely unrelated host.
+            out["connection_pending"] = json!(true);
+        } else {
+            out["connection"] = json!(connection);
+        }
     }
     out["verify_requested"] = json!(opts.verify);
     if !opts.dry {
