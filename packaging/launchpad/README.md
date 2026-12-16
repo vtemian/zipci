@@ -43,17 +43,16 @@ smoke/usr/bin/zipci --help
 
 ## Sign and publish
 
-Follow [Ubuntu’s PPA guide](https://ubuntu.com/docs/launchpad/user/how-to/packaging/build-deb-packages-in-launchpad/). Create the archive first and confirm that the uploading account has access, a verified maintainer email and the registered OpenPGP key. Review the upload files. Set `FINGERPRINT` and `LP_OWNER` to the verified signer and archive owner. From the output directory, use `debsign` from devscripts and `dput`.
+The [ZipCI builder](https://github.com/vtemian/zipci-builder) publishes official packages to [ppa:vladtemian/zipci](https://launchpad.net/~vladtemian/+archive/ubuntu/zipci). Keep the signing credentials in that repository only.
 
-```sh
-debsign -k"$FINGERPRINT" zipci_*_source.changes
-dput "ppa:$LP_OWNER/zipci" zipci_*_source.changes
-```
+1. Pin the reviewed commit and the 13 unsigned source files in the builder’s `release.json`. Upload those same files to the matching ZipCI GitHub release. Follow the [builder instructions](https://github.com/vtemian/zipci-builder#pin-a-release) for Debian filenames.
+2. Run **Build and submit ZipCI sources** with **publish** unchecked. Check all six native builds, the disposable signatures and the simulated uploads.
+3. Run the same reviewed builder commit with **publish** checked. A fresh job verifies the downloads, signs with the dedicated ZipCI key and submits the three source packages. Check [Launchpad’s build and publication status](https://launchpad.net/~vladtemian/+archive/ubuntu/zipci/+packages).
 
 Wait for the requested series to publish successfully. On a clean machine with that Ubuntu version, verify installation from the archive and check the package origin.
 
 ```sh
-sudo add-apt-repository -y "ppa:$LP_OWNER/zipci"
+sudo add-apt-repository -y ppa:vladtemian/zipci
 sudo apt-get update
 apt-cache policy zipci
 sudo apt-get install -y zipci

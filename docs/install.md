@@ -6,13 +6,15 @@ Install the same ZipCI version on the client and worker. The client reads your G
 
 ### Ubuntu
 
-The [ZipCI PPA](https://launchpad.net/~vladtemian/+archive/ubuntu/zipci) provides packages for Ubuntu 22.04, 24.04 and 26.04 on amd64 and arm64. Use an x86-64 host with KVM for the worker.
+The [ZipCI PPA](https://launchpad.net/~vladtemian/+archive/ubuntu/zipci) targets Ubuntu 22.04, 24.04 and 26.04 on amd64 and arm64. Use an x86-64 host with KVM for the worker.
 
 ```sh
 sudo add-apt-repository -y ppa:vladtemian/zipci
 sudo apt-get update
 sudo apt-get install -y zipci
 ```
+
+If the PPA is still publishing, download the [amd64 worker package](https://github.com/vtemian/zipci/releases/download/v0.1.1/zipci_0.1.1_amd64.deb) and check it against [SHA256SUMS](https://github.com/vtemian/zipci/releases/download/v0.1.1/SHA256SUMS). From the download directory, install it with `sudo apt-get install ./zipci_0.1.1_amd64.deb`. Continue with [server setup](#server).
 
 ### Homebrew
 
