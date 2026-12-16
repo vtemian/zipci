@@ -32,7 +32,7 @@ if this CLI is dynamically linked. Use a short, new output path on an executable
 filesystem. The bundle will be staged in NEW_DIR/bundle for administrator review.
 --fixed-root uses Firecracker v1.18.0 and requires a permanent absolute
 --output path. Seal the disk, bundle and parent directories before use.
-Requires non-root x86_64 Linux with KVM, Python 3.11+ and e2fsprogs.
+Requires non-root x86_64 Linux with KVM, Python 3.10+ and e2fsprogs.
 --dry-run checks the supplied hashes and destination only. It never writes,
 starts a VM or installs anything. Run zipci doctor --server for host checks.";
 
@@ -289,7 +289,7 @@ fn setup(words: &[String]) -> Result<Value> {
     tool(Command::new("python3").args([
         "-I",
         "-c",
-        "import sys; sys.exit(0 if sys.version_info >= (3,11) else 'need Python 3.11+')",
+        "import sys; sys.exit(0 if sys.version_info >= (3,10) else 'need Python 3.10+')",
     ]))?;
     let guest = match supplied_guest {
         Some(input) => input,

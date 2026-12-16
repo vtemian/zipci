@@ -16,6 +16,7 @@ use std::{
     process::Stdio,
 };
 
+pub const DEFAULT_PROFILE: &str = "/srv/zipci/bundle/profile.toml";
 const CLIENT: &str = "zipci setup-client --host SSH_ALIAS [--name default] [--slots 2]
     [--program /usr/bin/zipci] [--profile /srv/zipci/bundle/profile.toml] [--json]
 Use a known SSH host with a dedicated non-root account. Verifies the worker
@@ -35,7 +36,7 @@ needs = ["build"]
 cache = true
 "#;
 
-fn init() -> Result<Value> {
+fn init(prefix: &str) -> Result<Value> {
     for name in ["zipci.toml", "zipci.yml", "zipci.yaml"] {
         ensure!(
             matches!(fs::symlink_metadata(name), Err(e) if e.kind()==io::ErrorKind::NotFound),
@@ -46,13 +47,15 @@ fn init() -> Result<Value> {
     let mut f = tempfile::NamedTempFile::new_in(".")?;
     f.write_all(EXAMPLE.as_bytes())?;
     f.persist_noclobber("zipci.toml")?;
-    Ok(json!({"ok":true,"file":"zipci.toml","next":"zipci check --pipeline zipci.toml"}))
+    Ok(
+        json!({"ok":true,"file":"zipci.toml","next":format!("{prefix} check --pipeline zipci.toml")}),
+    )
 }
 
 fn protected(p: &Path, directory: bool) -> Result<()> {
     let m = p
         .symlink_metadata()
-        .context("missing client connection, run zipci setup-client --host SSH_ALIAS")?;
+        .context("missing client connection, run zipci client setup --host SSH_ALIAS")?;
     // SAFETY: geteuid has no arguments.
     ensure!(
         (if directory { m.is_dir() } else { m.is_file() })
@@ -123,17 +126,14 @@ struct Identity {
     https_host: Option<String>,
 }
 
-fn setup(options: BTreeMap<&str, &str>) -> Result<Value> {
+fn setup(options: BTreeMap<&str, &str>, prefix: &str) -> Result<Value> {
     let name = options.get("--name").copied().unwrap_or("default");
     let host = options.get("--host").copied().context(CLIENT)?;
     let program = options
         .get("--program")
         .copied()
         .unwrap_or("/usr/bin/zipci");
-    let path = options
-        .get("--profile")
-        .copied()
-        .unwrap_or("/srv/zipci/bundle/profile.toml");
+    let path = options.get("--profile").copied().unwrap_or(DEFAULT_PROFILE);
     let slots: usize = options.get("--slots").copied().unwrap_or("2").parse()?;
     ensure!((1..=64).contains(&slots), "expected 1–64 slots");
     ensure!(
@@ -167,7 +167,7 @@ fn setup(options: BTreeMap<&str, &str>) -> Result<Value> {
         .context("expected worker JSON, check SSH access and the installed ZipCI path")?;
     ensure!(
         status.success() && reply["ok"] == true && reply["role"] == "server",
-        "worker checks failed, run zipci doctor --server --profile FILE on the worker"
+        "worker checks failed, run zipci server doctor --profile FILE on the worker"
     );
     ensure!(
         reply["version"] == env!("CARGO_PKG_VERSION"),
@@ -216,14 +216,22 @@ fn setup(options: BTreeMap<&str, &str>) -> Result<Value> {
         }
     }
     Ok(
-        json!({"ok":true,"connection":name,"created":created,"profile_id":profile.id,"next":format!("zipci plan --connection {name}")}),
+        json!({"ok":true,"connection":name,"created":created,"profile_id":profile.id,"next":format!("{prefix} plan --connection {name}")}),
     )
 }
 
-pub fn run(action: &str, args: impl Iterator<Item = String>) -> Result<()> {
+pub fn run(action: &str, args: impl Iterator<Item = String>, namespaced: bool) -> Result<()> {
     let args: Vec<_> = args.collect();
     let structured = args.iter().any(|a| a == "--json");
-    let help = if action == "init" { INIT } else { CLIENT };
+    // Older agents may consume the literal next command in the JSON reply.
+    let legacy = structured && !namespaced;
+    let prefix = if legacy { "zipci" } else { "zipci client" };
+    let help = match (legacy, action) {
+        (true, "init") => INIT.to_owned(),
+        (true, _) => CLIENT.to_owned(),
+        (false, "init") => INIT.replacen("zipci init", "zipci client init", 1),
+        (false, _) => CLIENT.replacen("zipci setup-client", "zipci client setup", 1),
+    };
     if args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
         if structured {
             println!("{}", json!({"ok":true,"usage":help}));
@@ -256,9 +264,9 @@ pub fn run(action: &str, args: impl Iterator<Item = String>) -> Result<()> {
             ensure!(opts.insert(k, v).is_none(), "duplicate option {k}");
         }
         if action == "init" {
-            init()
+            init(prefix)
         } else {
-            setup(opts)
+            setup(opts, prefix)
         }
     })();
     match result {

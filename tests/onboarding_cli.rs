@@ -109,6 +109,7 @@ fn init_creates_a_checkable_untracked_pipeline() -> Result<()> {
     let head = git(home, &["rev-parse", "HEAD"])?;
     let init = report(&mut cli(home, &["init"]), true)?;
     assert_eq!(init["file"], "zipci.toml");
+    assert_eq!(init["next"], "zipci check --pipeline zipci.toml");
     assert_eq!(git(home, &["rev-parse", "HEAD"])?, head);
     assert_eq!(git(home, &["status", "--porcelain"])?, "?? zipci.toml\n");
     let out = report(&mut cli(home, &["check", "--pipeline", "zipci.toml"]), true)?;
@@ -287,6 +288,32 @@ fn plan_uses_the_named_connection_offline_and_rejects_mixed_routing() -> Result<
         );
     }
     assert!(!dir.join("state").exists());
+    // An exact hit through the client namespace must not need a connection.
+    let obj = home
+        .join("repo/state/objects")
+        .join(result["jobs"]["test"]["key"].as_str().unwrap());
+    fs::create_dir_all(obj.join("outputs"))?;
+    fs::write(
+        obj.join("digest"),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    )?;
+    let run = cli(
+        home,
+        &[
+            "client",
+            "run",
+            "--connection",
+            "lab",
+            "--json",
+            "--state",
+            "state",
+        ],
+    )
+    .output()?;
+    ensure!(run.status.success(), "{run:?}");
+    let status: Value = serde_json::from_slice(&run.stdout)?;
+    assert_eq!(status["passed"], true);
+    assert_eq!(status["executed"], 0);
     let file = dir.join("workers.toml");
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644))?;
     assert!(!plan().output()?.status.success());
@@ -294,6 +321,92 @@ fn plan_uses_the_named_connection_offline_and_rejects_mixed_routing() -> Result<
     fs::rename(&file, home.join("inventory"))?;
     symlink(home.join("inventory"), &file)?;
     assert!(!plan().output()?.status.success());
+    assert!(!home.join("ssh.log").exists());
+    Ok(())
+}
+
+#[test]
+fn command_help_and_preflight_are_scoped_to_the_requested_role() -> Result<()> {
+    let tmp = fixture()?;
+    let home = tmp.path();
+    for role in ["client", "server"] {
+        let help = cli(home, &[role, "--help"]).output()?;
+        ensure!(help.status.success(), "{help:?}");
+        let text = String::from_utf8(help.stdout)?;
+        assert!(text.contains(&format!("zipci {role} setup")));
+        assert!(!text.contains("setup-server"));
+        let doctor = cli(home, &[role, "doctor", "--help", "--json"]).output()?;
+        ensure!(doctor.status.success(), "{doctor:?}");
+        let value: Value = serde_json::from_slice(&doctor.stdout)?;
+        assert_eq!(value["role"], role);
+    }
+    for args in [
+        ["client", "guest"],
+        ["server", "init"],
+        ["client", "worker"],
+    ] {
+        assert!(!cli(home, &args).output()?.status.success());
+    }
+    assert!(!home.join("ssh.log").exists());
+    Ok(())
+}
+
+#[test]
+fn client_commands_share_the_legacy_pipeline_and_keep_json_next_steps_usable() -> Result<()> {
+    let tmp = fixture()?;
+    let home = tmp.path();
+    repository(home)?;
+    let init = report(&mut cli(home, &["client", "init"]), true)?;
+    assert_eq!(init["next"], "zipci client check --pipeline zipci.toml");
+    let setup = report(
+        &mut cli(home, &["client", "setup", "--host", "ci-test"]),
+        true,
+    )?;
+    assert_eq!(setup["next"], "zipci client plan --connection default");
+    assert_eq!(
+        report(&mut cli(home, SETUP), true)?["next"],
+        "zipci plan --connection default"
+    );
+    git(home, &["add", "zipci.toml"])?;
+    git(home, &["commit", "-qm", "pipeline"])?;
+    fs::write(
+        home.join("repo/ci.yml"),
+        "jobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - run: echo ok\n",
+    )?;
+    fs::remove_file(home.join("ssh.log"))?;
+    for args in [
+        &["check", "--json"][..],
+        &["graph"],
+        &["plan", "--connection", "default", "--json"],
+        &["diff", "--base", "HEAD~1"],
+        &["import", "ci.yml"],
+    ] {
+        let old = cli(home, args).output()?;
+        let new = cli(home, &["client"]).args(args).output()?;
+        ensure!(
+            old.status.success() && new.status.success(),
+            "{old:?} {new:?}"
+        );
+        assert_eq!(old.stdout, new.stdout);
+    }
+    assert!(!home.join("ssh.log").exists());
+    Ok(())
+}
+
+#[test]
+fn server_setup_dry_run_needs_no_privileges_or_host_tools() -> Result<()> {
+    let tmp = fixture()?;
+    let home = tmp.path();
+    let preview = report(
+        cli(home, &["server", "setup", "--dry-run"]).env("PATH", ""),
+        true,
+    )?;
+    assert_eq!(preview["dry_run"], true);
+    assert_eq!(preview["role"], "server");
+    assert_eq!(preview["profile"], "/srv/zipci/bundle/profile.toml");
+    assert!(!preview["steps"].as_array().unwrap().is_empty());
+    assert_eq!(fs::read_dir(home.join("repo"))?.count(), 0);
+    assert!(!home.join(".config").exists());
     assert!(!home.join("ssh.log").exists());
     Ok(())
 }

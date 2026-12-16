@@ -37,9 +37,16 @@ def wait(proc, ready):
     raise TimeoutError("guest or API readiness")
 
 
-def digest(path):
+def update_hash(hasher, path):
     with path.open("rb") as source:
-        return hashlib.file_digest(source, "sha256").hexdigest()
+        while block := source.read(1024 * 1024):
+            hasher.update(block)
+
+
+def digest(path):
+    hasher = hashlib.sha256()
+    update_hash(hasher, path)
+    return hasher.hexdigest()
 
 
 def main():
@@ -100,9 +107,7 @@ def main():
         for name in ("binary", "state", "memory", "rootfs"):
             path = bundle / name
             fingerprint.update(path.stat().st_size.to_bytes(8, "little"))
-            with path.open("rb") as source:
-                while block := source.read(1024 * 1024):
-                    fingerprint.update(block)
+            update_hash(fingerprint, path)
         (bundle / "inputs.json").write_text(json.dumps(lock, sort_keys=True) + "\n")
         (bundle / "profile.toml").write_text(
             f'id = "{fingerprint.hexdigest()}"\nfirecracker = "binary"\nsnapshot = "state"\n'

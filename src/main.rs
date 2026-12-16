@@ -6,6 +6,7 @@ mod input_cache;
 mod merkle;
 mod observe;
 mod onboard;
+mod provision;
 mod remote;
 mod setup_server;
 mod store;
@@ -1094,34 +1095,92 @@ impl Run<'_> {
         })
     }
 }
-const HELP: &str = "Client
-  zipci init [--json]
-  zipci doctor [--json]
-  zipci setup-client --host SSH_ALIAS [--name NAME] [--json]
-  zipci plan|run --connection NAME [--json]
+const HELP: &str = "ZipCI
 
-Server (Linux KVM)
-  zipci doctor --server [--profile FILE] [--json]
-  zipci setup-server --help
+  zipci client setup --host SSH_ALIAS   Connect to an existing worker
+  zipci client init                     Create a starter pipeline
+  zipci client run --connection default Run a trusted commit
+  zipci server setup                    Prepare a Linux KVM worker
 
-Pipelines
-zipci <run|plan|check|graph|diff> [--pipeline FILE] [--target JOB] [--repo DIR] [--rev COMMIT]\n  run and plan require --connection NAME or --profile FILE and accept --state DIR --shared-cache DIR --bundles DIR --profiles DIR --observer FILE\n  run also accepts --jobs N --artifacts DIR --report FILE\n  run and plan accept --workers FILE\n  diff requires --base COMMIT\nzipci worker --profile FILE [--profiles DIR] [--input-cache DIR]  (stdio transport)\nzipci import FILE [--cache] [--baked]\nzipci listen --repo OWNER/REPO --ref refs/heads/main --listen 127.0.0.1:8080 --secret-file PATH --handler PATH\nzipci guest\nzipci fingerprint FILE [FILE ...]";
+Use zipci client --help or zipci server --help for commands and JSON options.
+Other commands include worker, listen, guest, fingerprint and --version.";
+
+const CLIENT_HELP: &str = "ZipCI client
+
+  zipci client doctor [--profile FILE] [--json]
+  zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
+  zipci client init [--json]
+  zipci client check [--json]
+  zipci client graph
+  zipci client diff --base COMMIT [--json]
+  zipci client plan --connection NAME [--json]
+  zipci client run --connection NAME [--jobs N] [--artifacts DIR] [--report FILE] [--json]
+  zipci client import FILE [--cache] [--baked]
+
+Pipeline commands accept --pipeline FILE, --target JOB, --repo DIR and --rev COMMIT.
+For local execution use --profile FILE in place of --connection NAME.
+For a worker pool use --profile FILE and --workers FILE.
+Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
+--profiles DIR and --observer FILE.";
+
+const SERVER_HELP: &str = "ZipCI server (Linux KVM)
+
+  zipci server setup [--dry-run] [--json]
+  zipci server doctor [--profile FILE] [--json]
+
+Default profile: /srv/zipci/bundle/profile.toml
+Connect from a client with zipci client setup --host SSH_ALIAS.";
+
 fn cli() -> Result<()> {
     let mut args = env::args().skip(1);
-    let Some(action) = args.next() else {
+    let mut action = args.next().unwrap_or_default();
+    if matches!(action.as_str(), "" | "--help" | "-h") {
         println!("{HELP}");
         return Ok(());
-    };
-    if action == "--help" || action == "-h" {
-        println!("{HELP}");
-        return Ok(());
+    }
+    let client = action == "client";
+    if client || action == "server" {
+        let help = if client { CLIENT_HELP } else { SERVER_HELP };
+        action = args.next().unwrap_or_default();
+        if matches!(action.as_str(), "" | "-h" | "--help") {
+            if args.any(|a| a == "--json") {
+                println!("{}", serde_json::json!({"ok":true,"usage":help}));
+            } else {
+                println!("{help}");
+            }
+            return Ok(());
+        }
+        // Keep each role's public commands explicit. Never fall through to
+        // internal guest/worker entry points for an unknown subcommand.
+        match (client, action.as_str()) {
+            (false, "setup") => return provision::run(args),
+            (false, "doctor") => {
+                let mut options = vec!["--server".into()];
+                options.extend(args);
+                if !options.iter().any(|a| a == "--profile") {
+                    options.extend(["--profile".into(), onboard::DEFAULT_PROFILE.into()]);
+                }
+                return doctor::run(options.into_iter());
+            }
+            (true, "doctor") => {
+                let options: Vec<_> = args.collect();
+                ensure!(
+                    !options.iter().any(|a| a == "--server"),
+                    "use zipci server doctor"
+                );
+                return doctor::run(options.into_iter());
+            }
+            (true, "setup") => action = "setup-client".into(),
+            (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
+            _ => anyhow::bail!("{help}"),
+        }
     }
     if action == "--version" {
         println!("zipci {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
     if matches!(action.as_str(), "init" | "setup-client") {
-        return onboard::run(&action, args);
+        return onboard::run(&action, args, client);
     }
     if action == "doctor" {
         return doctor::run(args);

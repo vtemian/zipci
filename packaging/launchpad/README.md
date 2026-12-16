@@ -8,7 +8,7 @@
 | `noble` | 24.04 | `cargo-1.91` and `rustc-1.91` |
 | `resolute` | 26.04 | Distribution Cargo and Rust |
 
-Both architectures support client use. Snapshot provisioning currently requires an amd64 Linux server with KVM. The PPA uses the native GNU toolchain. For a minimal guest, supply the matching static Linux release with `--guest` and `--guest-sha256` to `zipci setup-server`. The snapshot builder needs Python 3.11+ on `PATH`, including on Jammy.
+Both architectures support the client. APT installs Git, the OpenSSH client and Python 3.10 or later. On an amd64 Linux server with KVM, `zipci server setup` installs missing server tools through APT and provisions the Firecracker snapshot. Use `zipci server doctor` to verify the server. Run trusted jobs only.
 
 ## Prepare unsigned source
 
@@ -58,5 +58,5 @@ sudo apt-get update
 apt-cache policy zipci
 sudo apt-get install -y zipci
 zipci --version
-zipci doctor --json
+zipci client doctor --json
 ```

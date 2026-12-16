@@ -115,7 +115,7 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(parts["debian-binary"], b"2.0\n")
             control = unpack(parts["control.tar.gz"])["control"][0].decode()
             self.assertIn(f"Architecture: {arch}\n", control)
-            self.assertIn("Depends: git, openssh-client\n", control)
+            self.assertIn("Depends: git, openssh-client, python3 (>= 3.10)\n", control)
             files = unpack(parts["data.tar.gz"])
             self.assertEqual(set(files), {f"usr/share/zipci/{name}" for name in FILES}
                              | {"usr/bin/zipci", "usr/share/doc/zipci/copyright"})

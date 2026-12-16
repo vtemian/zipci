@@ -122,8 +122,8 @@ Section: devel
 Priority: optional
 Maintainer: Vlad Temian <vladtemian@gmail.com>
 Installed-Size: {size}
-Depends: git, openssh-client
-Suggests: python3 (>= 3.11), e2fsprogs, busybox-static, strace
+Depends: git, openssh-client, python3 (>= 3.10)
+Suggests: ca-certificates, curl, e2fsprogs, busybox-static, strace, sudo
 Homepage: https://github.com/vtemian/zipci
 Description: Self-hosted CI runner for Firecracker snapshots
  Plan and submit reviewed Git jobs over SSH. Workers need Linux KVM

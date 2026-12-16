@@ -11,12 +11,12 @@ Vcs-Browser: https://github.com/vtemian/zipci
 
 Package: zipci
 Architecture: amd64 arm64
-Depends: ${misc:Depends}, ${shlibs:Depends}, git, openssh-client
-Recommends: python3
-Suggests: busybox-static, e2fsprogs, strace
+Depends: ${misc:Depends}, ${shlibs:Depends}, git, openssh-client, python3 (>= 3.10)
+Suggests: curl, ca-certificates, tar, gzip, e2fsprogs, busybox-static, util-linux,
+ passwd, sudo, strace
 Description: self-hosted CI client and Firecracker worker
  ZipCI schedules a dependency graph of jobs, checks cached results and
  dispatches misses to workers over SSH or to a local KVM host. The same
- command-line tool supports both roles. Running trusted jobs requires a
- compatible, separately provisioned Firecracker snapshot. Both architectures
- support client use. Snapshot provisioning currently requires an amd64 host.
+ command-line tool supports both roles. Both architectures support client
+ use. Server setup provisions a Firecracker snapshot on an amd64 host
+ with KVM. Run trusted jobs only.
