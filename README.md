@@ -19,6 +19,6 @@ Repeat the last command to see two hits and zero executions. To try it offline, 
 
 ## Server · x86-64 Linux with KVM
 
-[Set up the worker once](docs/install.md#server) using the same ZipCI version. Start with `zipci doctor --server --json` as the dedicated worker user. Use **trusted jobs only** and separate caches for each trust level.
+[Set up the worker once](docs/first-worker.md) using the same ZipCI version. Start with `zipci doctor --server --json` as the dedicated worker user. Use **trusted jobs only** and separate caches for each trust level.
 
 [Install and automate](docs/install.md) · [Pipelines](docs/pipelines.md) · [Caching](docs/caching.md) · [Workers](docs/workers.md) · [GitHub Actions migration](docs/github.md) · [Benchmarks](docs/benchmarks.md) · [MIT](LICENSE)

@@ -39,6 +39,8 @@ Enrollment runs a remote diagnostic without sending repository contents. It pins
 
 ## Server
 
+For a first smoke test on Ubuntu, use the [step-by-step demo with pinned downloads](first-worker.md). The instructions below cover operator-supplied inputs.
+
 Use a dedicated x86-64 Linux KVM host. Only run reviewed, trusted jobs. Read the [trust model](snapshots.md#trust-model) before granting SSH access. The minimal snapshot runs the starter pipeline. Build a [custom guest](snapshots.md) to include additional compilers, runtimes or tools.
 
 1. Install ZipCI, Python 3.11+ as `python3`, e2fsprogs and static BusyBox. On Ubuntu 24.04 or newer the additional packages are `python3 e2fsprogs busybox-static`. Create a dedicated non-root SSH account with read/write access to `/dev/kvm`, usually through the `kvm` group. Log in again after changing groups. Run `zipci doctor --server --json` from that account.

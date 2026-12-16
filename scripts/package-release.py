@@ -23,7 +23,7 @@ TARGETS = {
 # Never recursively package a checkout, a target directory or unreviewed local docs.
 FILES = (
     "LICENSE", "README.md", "Cargo.toml", "zipci.toml",
-    "docs/benchmarks.md", "docs/caching.md", "docs/github.md", "docs/install.md",
+    "docs/benchmarks.md", "docs/caching.md", "docs/first-worker.md", "docs/github.md", "docs/install.md",
     "docs/pipelines.md", "docs/releases.md", "docs/snapshots.md", "docs/workers.md",
     "scripts/init", "scripts/snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",
 )
