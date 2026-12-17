@@ -2,6 +2,8 @@
 
 ZipCI first checks for a successful result with the same job definition, selected files, runtime and dependency outputs. A hit skips the VM. Set `cache = true` only on deterministic jobs and include all inputs that can affect the result.
 
+For cold runs, the [per-run Git blob cache](blob-cache.md) shares reads of large files between jobs. [Fixture producers](pipelines.md#share-deterministic-fixtures) can generate common data once for several consumers.
+
 ## Inspect a plan
 
 Run the following commands in a repository with at least two commits. Use the same [snapshot profile](snapshots.md) and state directory as the run you want to inspect.

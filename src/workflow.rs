@@ -45,6 +45,7 @@ struct Task {
     content_only: Vec<String>,
     profile: Option<String>,
     bundles: Option<BTreeMap<String, String>>,
+    fixture: Option<crate::fixture::Fixture>,
     #[serde(
         default,
         deserialize_with = "crate::cases::nonempty",
@@ -468,6 +469,7 @@ impl ActionJob {
             content_only: vec![],
             profile: None,
             bundles: None,
+            fixture: None,
             cases: vec![],
             discover: None,
             shards: None,

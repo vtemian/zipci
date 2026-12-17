@@ -1,5 +1,7 @@
 # Balance test shards
 
+Use [automatic shard selection](shard-capacity.md) to weigh available slots and measured setup cost. To select a fixed maximum yourself, follow the steps below.
+
 Run the [individual tests](pipelines.md#cache-individual-tests) once to learn
 their timings. Preview how ZipCI would group them on the same connection. Replace `NAME` with the connection returned by onboarding.
 

@@ -21,6 +21,27 @@ TOML uses `[jobs.build]` and `command`. YAML uses `tasks` and `run`. Each job ru
 - `cache` defaults to false. Enable it for deterministic jobs. Keep it off for deployments, live checks and other side effects. Include scripts, fixtures, lockfiles and configuration when narrowing inputs.
 - `--repo DIR` and `--rev COMMIT` select a repository and revision. Uncommitted edits are excluded. `--pipeline FILE` overrides the workflow with a local TOML or YAML file. `--target JOB` selects the job and its prerequisites. `zipci graph` emits Graphviz DOT.
 
+## Share deterministic fixtures
+
+Declare a cacheable producer and give consumers a dependency on it.
+
+```toml
+[jobs.orders]
+inputs = ["scripts/orders.sh"]
+cache = true
+fixture = { version = "v1", outputs = ["orders.csv"] }
+command = 'sh scripts/orders.sh > "$ZIPCI_OUT/orders.csv"'
+
+[jobs.pricing]
+inputs = ["scripts/test-pricing.sh"]
+needs = ["orders"]
+command = 'sh scripts/test-pricing.sh "$ZIPCI_DEPS/orders/orders.csv"'
+```
+
+The optional `fixture` table works in TOML and YAML. Its version accepts 1–64 ASCII letters, digits, underscores or hyphens. List the exact regular files relative to `$ZIPCI_OUT`. ZipCI rejects missing or undeclared files before caching a result or accepting a hit. It checks paths and artifact digests. Keep checks for the meaning of the data in the consumer.
+
+Bump the fixture version to regenerate data when the format changes. The producer's cache key also includes its inputs, command and runtime. A consumer depends on the output digest, so identical bytes and modes still allow reuse. Generate only deterministic fixtures and isolate caches by trust scope.
+
 The [shared fixtures example](../examples/shared-fixtures/zipci.toml) generates a CSV once. Pricing and billing then run in parallel, each with a private copy. If the generator reruns and produces identical files, both checks can still hit their caches. When adapting it, list every script and data file the generator reads in its `inputs`.
 
 ## Scheduling

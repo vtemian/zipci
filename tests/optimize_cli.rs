@@ -129,25 +129,30 @@ impl Fixture {
         );
         Ok(serde_json::from_slice::<Value>(&out.stdout)?["jobs"].take())
     }
+
+    fn timing(&self, name: &str, ms: u64) -> Result<()> {
+        let history = self.0.path().join("state/history-v1");
+        fs::create_dir_all(&history)?;
+        let key = Sha256::digest(name.as_bytes());
+        fs::write(
+            history.join(format!("{key:x}.json")),
+            json!({"samples":2,"last_ms":1,"estimate_ms":ms}).to_string(),
+        )?;
+        Ok(())
+    }
 }
 
 #[test]
 fn historical_balancing_coverage_inference_and_cache_boundaries() -> Result<()> {
     let fixture = Fixture::new(SUITE)?;
     let dir = fixture.0.path();
-    let history = dir.join("state/history-v1");
-    fs::create_dir_all(&history)?;
     for (name, ms) in [
         ("unit__a", 90),
         ("unit__b", 60),
         ("unit__c", 40),
         ("unit__d", 10),
     ] {
-        let key = Sha256::digest(name.as_bytes());
-        fs::write(
-            history.join(format!("{key:x}.json")),
-            json!({"samples":2,"last_ms":1,"estimate_ms":ms}).to_string(),
-        )?;
+        fixture.timing(name, ms)?;
     }
     let args = [
         "--target",
@@ -401,6 +406,138 @@ fn optimization_preserves_batch_and_per_shard_cache_boundaries() -> Result<()> {
         assert_eq!(before[name]["tree"] != after[name]["tree"], touched);
         assert!(before[name]["recipe"].is_string());
         assert_eq!(before[name]["recipe"] != after[name]["recipe"], touched);
+    }
+    Ok(())
+}
+
+const AUTO: &[&str] = &[
+    "--target",
+    "unit",
+    "--shards",
+    "auto",
+    "--jobs",
+    "4",
+    "--setup-ms",
+    "10",
+];
+
+#[test]
+fn auto_freezes_batch_members_and_plan_keys_for_run() -> Result<()> {
+    let suite = SUITE
+        .replace("cargo test \"$ZIPCI_TEST\"", "run-tests -- \"$@\"")
+        .replace("cases=[", "slots=2\nshards={count=1,batch=true}\ncases=[");
+    let f = Fixture::new(&suite)?;
+    for id in ["unit__a", "unit__b", "unit__c", "unit__d"] {
+        f.timing(id, 110)?;
+    }
+    let args = [AUTO, &["--output", "candidate.toml"]].concat();
+    let result = f.optimize(&args, true)?;
+    let review = &result["jobs"]["unit"];
+    assert_eq!(review["capacity"]["count"], 2);
+    assert_eq!(review["capacity"]["longest_ms"], 210);
+    assert_eq!(review["capacity"]["score_ms"], 215);
+    assert_eq!(review["capacity"]["unmeasured_jobs"], 1);
+    assert_eq!(review["shards"][0]["cases"], json!(["a", "c"]));
+    assert_eq!(review["shards"][1]["cases"], json!(["b", "d"]));
+    let dir = f.0.path();
+    let source = fs::read_to_string(dir.join("candidate.toml"))?;
+    let toml: toml::Value = toml::from_str(&source)?;
+    let plan = &toml["jobs"]["unit"]["shards"];
+    assert_eq!(plan["count"].as_integer(), Some(2));
+    assert_eq!(plan["batch"].as_bool(), Some(true));
+    assert_eq!(plan["timings_ms"]["a"].as_integer(), Some(100));
+    let jobs = f.plan()?;
+    for name in ["unit__shard_1", "unit__shard_2"] {
+        let obj = dir
+            .join("state/objects")
+            .join(jobs[name]["key"].as_str().unwrap());
+        fs::create_dir_all(obj.join("outputs"))?;
+        fs::write(obj.join("digest"), format!("{:x}", Sha256::digest([])))?;
+    }
+    f.timing("unit__a", 9000)?;
+    f.timing("build", 50000)?;
+    let hinted = f.optimize(&[AUTO, &["--apply-hints"]].concat(), true)?;
+    assert_eq!(hinted["jobs"]["unit"]["capacity"]["parallel_slot_ms"], 0);
+    let frozen = f.optimize(&["--pipeline", "candidate.toml"], true)?;
+    assert_eq!(frozen["jobs"]["unit"]["shards"], review["shards"]);
+    let run = f
+        .command("run")
+        .args([
+            "--pipeline",
+            "candidate.toml",
+            "--target",
+            "unit",
+            "--state",
+            "state",
+            "--profile",
+            "profile",
+            "--jobs",
+            "4",
+            "--report",
+            "run.json",
+        ])
+        .output()?;
+    ensure!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let report: Value = serde_json::from_slice(&fs::read(dir.join("run.json"))?)?;
+    assert_eq!(
+        report["suites"]["unit"],
+        json!(["unit__shard_1", "unit__shard_2"])
+    );
+    assert_eq!(report["hits"], 2);
+    assert_eq!(report["executed"], 0);
+    Ok(())
+}
+
+#[test]
+fn auto_charges_setup_and_only_independent_work() -> Result<()> {
+    let suite = SUITE.replace(
+        "cases=[",
+        r#"
+slots=2
+needs=["build"]
+shards={count=1,timings_ms={a=100,b=100,c=100,d=100}}
+cases=["#,
+    );
+    let f = Fixture::new(&format!(
+        "{suite}\n[jobs.other]\nslots=2\ninputs=[]\ncommand='true'"
+    ))?;
+    f.timing("build", 8000)?;
+    f.timing("report", 8000)?;
+    let preview = f.optimize(AUTO, true)?;
+    assert_eq!(preview["jobs"]["unit"]["capacity"]["parallel_slot_ms"], 0);
+    assert_eq!(preview["jobs"]["unit"]["capacity"]["count"], 2);
+    let mut costly = AUTO.to_vec();
+    *costly.last_mut().unwrap() = "500";
+    let overhead = f.optimize(&costly, true)?;
+    assert_eq!(overhead["jobs"]["unit"]["capacity"]["count"], 1);
+    f.timing("other", 1000)?;
+    let busy = f.optimize(AUTO, true)?;
+    assert_eq!(busy["jobs"]["unit"]["capacity"]["parallel_slot_ms"], 2000);
+    assert_eq!(busy["jobs"]["unit"]["capacity"]["count"], 1);
+    Ok(())
+}
+
+#[test]
+fn auto_rejects_missing_costs_invalid_capacity_and_impossible_timeouts() -> Result<()> {
+    let f = Fixture::new(&SUITE.replace("cases=[", "timeout_secs=1\nslots=2\ncases=["))?;
+    f.optimize(AUTO, false)?;
+    f.timing("unit__a", 900)?;
+    f.optimize(AUTO, false)?;
+    f.timing("unit__a", 300)?;
+    assert_eq!(
+        f.optimize(AUTO, true)?["jobs"]["unit"]["capacity"]["count"],
+        2
+    );
+    f.optimize(&AUTO[2..], false)?;
+    f.optimize(&AUTO[..6], false)?;
+    f.optimize(&["--shards", "2", "--jobs", "4"], false)?;
+    for (jobs, setup) in [("1", "0"), ("65", "0"), ("4", "86400001")] {
+        let bad = [&AUTO[..4], &["--jobs", jobs, "--setup-ms", setup]].concat();
+        f.optimize(&bad, false)?;
     }
     Ok(())
 }

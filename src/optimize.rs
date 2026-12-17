@@ -1,6 +1,8 @@
 //! Preview deterministic sharding and review input/dependency hints on a
 //! pinned Git tree. This command never executes the pipeline or connects to a worker.
 
+mod capacity;
+
 use crate::{
     Job, Pipeline, Repository,
     cases::{self, Case, Shards},
@@ -17,11 +19,14 @@ use std::{
 };
 
 const HELP: &str = "zipci client optimize [--repo DIR] [--rev COMMIT] [--pipeline FILE]
-    [--target JOB] [--shards N] [--state DIR | --connection NAME] [--timings FILE]
+    [--target JOB] [--shards N | --shards auto --jobs N --setup-ms M]
+    [--state DIR | --connection NAME] [--timings FILE]
     [--apply-hints] [--output FILE.toml] [--dry-run] [--json]
 
 Preview a pipeline without running code. Group declared cases or discovered files
 into at most N parallel jobs. Timing JSON maps suite__case names to milliseconds.
+Use auto with --target to choose a count for N slots and M ms of setup per shard.
+Give case times excluding setup. Auto subtracts setup from local run history.
 --apply-hints adds missing inputs and dependency edges. It never removes inputs.
 --output writes a new TOML file for review. Existing files are never replaced.";
 
@@ -35,6 +40,14 @@ struct Review {
     case_count: usize,
     measured_cases: usize,
     shards: Vec<Shard>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    capacity: Option<capacity::Decision>,
+}
+
+#[derive(Clone, Copy)]
+enum Request {
+    Fixed(usize),
+    Auto(capacity::Budget),
 }
 
 #[derive(Serialize)]
@@ -193,13 +206,16 @@ fn schedule(
     cases: &[Case],
     job: &mut Job,
     hints: &mut Review,
-    count: Option<usize>,
+    request: Option<Request>,
     state: &Path,
     timings: &mut BTreeMap<String, u64>,
 ) -> Result<()> {
     hints.case_count = cases.len();
     let mut plan = Shards {
-        count: count.unwrap_or(cases.len()),
+        count: match request {
+            Some(Request::Fixed(n)) => n,
+            _ => 1,
+        },
         batch: job.shards.as_ref().is_some_and(|s| s.batch),
         timings_ms: BTreeMap::new(),
     };
@@ -207,14 +223,24 @@ fn schedule(
         let id = format!("{suite}__{}", case.name);
         let duration = timings
             .remove(&id)
-            .or_else(|| history::estimate(state, &id))
+            .or_else(|| {
+                let elapsed = history::estimate(state, &id)?;
+                Some(match request {
+                    Some(Request::Auto(budget)) => elapsed.saturating_sub(budget.setup_ms).max(1),
+                    _ => elapsed,
+                })
+            })
             .or_else(|| job.shards.as_ref()?.timings_ms.get(&case.name).copied());
         if let Some(ms) = duration {
             plan.timings_ms.insert(case.name.clone(), ms);
         }
     }
     hints.measured_cases = plan.timings_ms.len();
-    if count.is_some() {
+    if let Some(Request::Auto(budget)) = request {
+        let decision = budget.choose(job, cases, &mut plan)?;
+        hints.capacity = Some(decision);
+    }
+    if request.is_some() {
         job.shards = Some(plan);
     } else if job.shards.is_none() {
         for case in cases {
@@ -265,7 +291,7 @@ fn optimize(args: Vec<String>) -> Result<Report> {
         let value = match flag.as_str() {
             "--apply-hints" | "--dry-run" | "--json" => String::new(),
             "--repo" | "--rev" | "--pipeline" | "--output" | "--shards" | "--target"
-            | "--timings" | "--connection" | "--state" => args
+            | "--timings" | "--connection" | "--state" | "--jobs" | "--setup-ms" => args
                 .next()
                 .filter(|s| !s.is_empty() && !s.starts_with("--"))
                 .with_context(|| format!("missing value for {flag}"))?,
@@ -295,18 +321,14 @@ fn optimize(args: Vec<String>) -> Result<Report> {
         None => repo.config()?,
     };
     let members = validate(&repo, pipeline.clone())?;
-    let count = cfg
-        .get("--shards")
-        .map(|s| s.parse::<usize>())
-        .transpose()
-        .context("expected 1–64 shards")?;
+    let shards = cfg.get("--shards").map(String::as_str);
     ensure!(
-        count.is_none_or(|n| (1..=64).contains(&n)),
-        "expected 1–64 shards"
+        shards == Some("auto") || !(cfg.contains_key("--jobs") || cfg.contains_key("--setup-ms")),
+        "--jobs and --setup-ms require --shards auto"
     );
     let mut timings = match cfg.get("--timings") {
         Some(file) => {
-            ensure!(count.is_some(), "--timings requires --shards");
+            ensure!(shards.is_some(), "--timings requires --shards");
             let values: BTreeMap<String, u64> = serde_json::from_str(&read(file)?)?;
             ensure!(
                 values.len() <= 4096
@@ -332,23 +354,40 @@ fn optimize(args: Vec<String>) -> Result<Report> {
         if cfg.get("--target").is_some_and(|target| target != name) {
             continue;
         }
-        let mut hints = review(&repo, &pipeline, &members, name, job);
+        let hints = review(&repo, &pipeline, &members, name, job);
         if report.applied_hints {
             job.inputs.extend(hints.missing_inputs.iter().cloned());
             job.needs.extend(hints.missing_needs.iter().cloned());
         }
+        report.jobs.insert(name.clone(), hints);
+    }
+    ensure!(!report.jobs.is_empty(), "unknown target job");
+    // Applied dependency hints can change which jobs compete with the suite.
+    let request = match shards {
+        Some("auto") => Some(Request::Auto(capacity::Budget::read(
+            &cfg, &candidate, &members, &state,
+        )?)),
+        Some(value) => {
+            let count = value
+                .parse::<usize>()
+                .context("expected 1–64 shards or auto")?;
+            ensure!((1..=64).contains(&count), "expected 1–64 shards");
+            Some(Request::Fixed(count))
+        }
+        None => None,
+    };
+    for (name, hints) in &mut report.jobs {
+        let job = candidate.jobs.get_mut(name).unwrap();
         let cases = match &job.discover {
             Some(discover) => discover.collect(&repo, name, 4096)?,
             None => job.cases.clone(),
         };
         if !cases.is_empty() {
-            schedule(name, &cases, job, &mut hints, count, &state, &mut timings)?;
+            schedule(name, &cases, job, hints, request, &state, &mut timings)?;
         }
-        report.jobs.insert(name.clone(), hints);
     }
-    ensure!(!report.jobs.is_empty(), "unknown target job");
     ensure!(
-        count.is_none() || report.jobs.values().any(|r| r.case_count > 0),
+        request.is_none() || report.jobs.values().any(|r| r.case_count > 0),
         "--shards requires a selected suite with cases or discover"
     );
     ensure!(
@@ -412,6 +451,12 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
                 "{name}  {} cases  {} measured",
                 job.case_count, job.measured_cases
             );
+            if let Some(c) = &job.capacity {
+                println!(
+                    "  {} shards on {} slots, ~{} ms longest including setup, {} unmeasured independent jobs",
+                    c.count, c.budget.jobs, c.longest_ms, c.budget.unmeasured_jobs
+                );
+            }
             if !job.missing_inputs.is_empty() {
                 println!("  missing inputs  {}", job.missing_inputs.join(", "));
             }

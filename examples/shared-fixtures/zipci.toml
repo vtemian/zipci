@@ -1,5 +1,6 @@
 # Generate one deterministic order book for both test jobs.
 [jobs.orders]
+fixture = { version = "v1", outputs = ["orders.csv"] }
 inputs = []
 cache = true
 command = '''

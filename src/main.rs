@@ -1,9 +1,11 @@
 mod agent;
 mod benchmark;
+mod blob_cache;
 mod cases;
 mod doctor;
 mod environment;
 mod explain;
+mod fixture;
 mod github;
 mod history;
 mod hook;
@@ -72,6 +74,8 @@ struct Job {
     content_only: Vec<String>,
     #[serde(default)]
     bundles: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixture: Option<fixture::Fixture>,
     #[serde(
         default,
         deserialize_with = "crate::cases::nonempty",
@@ -147,6 +151,11 @@ impl Pipeline {
                     (path == "." || path_ok(path)) && reviewed.insert(path),
                     "{name}: invalid or duplicate content_only path {path:?}"
                 );
+            }
+            if let Some(contract) = &j.fixture {
+                contract
+                    .validate(j)
+                    .with_context(|| format!("job {name}"))?;
             }
             for (file, pin) in &j.bundles {
                 ensure!(
@@ -382,7 +391,11 @@ fn cache_key(
 ) -> Result<String> {
     let mut h = Sha256::new();
     for field in [
-        b"zipci:v2".as_slice(),
+        if j.fixture.is_some() {
+            b"zipci:fixture:v1".as_slice()
+        } else {
+            b"zipci:v2".as_slice()
+        },
         name.as_bytes(),
         profile.as_bytes(),
         // Only the resolved files affect the guest. Different spellings,
@@ -390,6 +403,9 @@ fn cache_key(
         &serde_json::to_vec(&(&j.command, j.timeout_secs))?,
     ] {
         mix(&mut h, field);
+    }
+    if let Some(contract) = &j.fixture {
+        mix(&mut h, &serde_json::to_vec(contract)?);
     }
     if j.auto_inputs || !j.bundles.is_empty() {
         mix(&mut h, b"zipci:extensions:v1");
@@ -420,13 +436,13 @@ enum Source<'a> {
 }
 fn transfer(
     repo: &Repository,
-    blobs: &[&Blob],
+    selected: blob_cache::Selection<'_>,
     needs: &BTreeMap<String, Product>,
     extra: &[(Entry, Source<'_>)],
     s: &mut dyn Write,
 ) -> Result<()> {
     let mut files = extra.to_vec();
-    for blob in blobs {
+    for blob in selected.blobs {
         let mut entry = blob.entry.clone();
         entry.path = format!("src/{}", entry.path);
         files.push((entry, Source::Git(blob)));
@@ -443,24 +459,9 @@ fn transfer(
     wire::validate_entries(&entries)?;
     benchmark::sent(&entries);
     wire::send(s, &entries)?;
-    let mut git = if blobs.is_empty() {
-        None
-    } else {
-        Some(
-            repo.git()
-                .args(["cat-file", "--batch"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()?,
-        )
-    };
+    let mut git = None;
     let result = (|| {
-        let mut pipe = git.as_mut().map(|p| {
-            (
-                p.stdin.take().unwrap(),
-                BufReader::new(p.stdout.take().unwrap()),
-            )
-        });
+        let mut pipe = None;
         for (e, source) in files {
             match source {
                 Source::Observer(bytes) => s.write_all(bytes)?,
@@ -470,21 +471,37 @@ fn transfer(
                         "short dependency file"
                     );
                 }
-                Source::Git(b) => {
-                    let (input, output) = pipe.as_mut().context("missing Git subprocess")?;
+                Source::Git(b) => selected.cache.copy(b, s, |target| {
+                    let (input, output) = match &mut pipe {
+                        Some(pair) => pair,
+                        None => {
+                            let child = repo
+                                .git()
+                                .args(["cat-file", "--batch"])
+                                .stdin(Stdio::piped())
+                                .stdout(Stdio::piped())
+                                .spawn()?;
+                            let child = git.insert(child);
+                            pipe.insert((
+                                child.stdin.take().unwrap(),
+                                BufReader::new(child.stdout.take().unwrap()),
+                            ))
+                        }
+                    };
                     writeln!(input, "{}", b.oid)?;
                     let mut line = String::new();
                     output.read_line(&mut line)?;
                     let expected = format!("{} blob {}", b.oid, e.size);
                     ensure!(line.trim_end() == expected, "Git blob header mismatch");
                     ensure!(
-                        io::copy(&mut output.take(e.size), s)? == e.size,
+                        io::copy(&mut output.take(e.size), target)? == e.size,
                         "short Git blob"
                     );
                     let mut end = [0];
                     output.read_exact(&mut end)?;
                     ensure!(end == [b'\n'], "missing Git blob delimiter");
-                }
+                    Ok(())
+                })?,
             }
         }
         Ok(())
@@ -617,6 +634,7 @@ fn try_cache_lock(state: &Path, key: &str) -> Result<Option<File>> {
 }
 
 struct Prepared {
+    fixture: Option<fixture::Fixture>,
     key: String,
     deps: BTreeMap<String, Product>,
     since: Instant,
@@ -660,6 +678,7 @@ impl Prepared {
             index_base,
             index: OnceLock::new(),
             content_only: job.content_only.clone(),
+            fixture: job.fixture.clone(),
             content_index: OnceLock::new(),
         })
     }
@@ -684,7 +703,14 @@ impl Prepared {
         inputs: &[&Blob],
         dry: bool,
     ) -> Result<Option<(Product, &'static str, usize)>> {
+        let verify = |product: &Product| -> Result<()> {
+            if let Some(contract) = &self.fixture {
+                contract.check(&product.path)?;
+            }
+            Ok(())
+        };
         if let Some(p) = cache_read(&self.path(state))? {
+            verify(&p)?;
             if let Some(root) = shared.filter(|_| !dry) {
                 store::publish(state, root, &self.key)?
             }
@@ -706,6 +732,7 @@ impl Prepared {
                 store::fetch(state, root, &self.key)?
             };
             if let Some(p) = found {
+                verify(&p)?;
                 return Ok(Some((p, "shared", inputs.len())));
             }
         }
@@ -714,7 +741,11 @@ impl Prepared {
             let Some((key, count)) = trace::lookup(state, index, inputs) else {
                 return Ok(None);
             };
-            Ok(cache_read(&state.join("objects").join(key))?.map(|p| (p, source, count)))
+            let Some(p) = cache_read(&state.join("objects").join(key))? else {
+                return Ok(None);
+            };
+            verify(&p)?;
+            Ok(Some((p, source, count)))
         };
         if let Some(strict) = self.strict_index(inputs) {
             if let Some(hit) = observed(strict, "observed")? {
@@ -826,7 +857,7 @@ impl Run<'_> {
         &self,
         n: &str,
         job: &Job,
-        inputs: &[&Blob],
+        selected: blob_cache::Selection<'_>,
         item: Prepared,
         _lock: Option<File>,
         worker: Option<&workers::Worker>,
@@ -848,7 +879,7 @@ impl Run<'_> {
         fs::create_dir(&output)?;
         let executor = self.options.executor(job, self.vm)?;
         let timeout = Duration::from_secs(job.timeout_secs);
-        let mut send = |s: &mut dyn Write| transfer(self.repo, inputs, &deps, &extras, s);
+        let mut send = |s: &mut dyn Write| transfer(self.repo, selected, &deps, &extras, s);
         let reply = if let Some(w) = worker {
             eprintln!("{n}: worker {}", w.name);
             w.bind(job.profile.as_deref(), executor.identity())
@@ -872,6 +903,9 @@ impl Run<'_> {
         } else {
             None
         };
+        if let Some(contract) = &job.fixture {
+            contract.check(&output)?;
+        }
         let digest = wire::tree_digest(&output)?;
         let persisted = if job.cache {
             store::deduplicate(self.state, &output)?;
@@ -905,6 +939,7 @@ impl Run<'_> {
                 store::publish(self.state, shared, &item.key)?;
             }
             if let (Some(index), Some(paths)) = (item.index.get(), observation) {
+                let inputs = selected.blobs;
                 eprintln!("{n}: observed {} of {} files", paths.len(), inputs.len());
                 trace::save(self.state, index, &item.key, inputs, paths)?;
                 if let Some(reviewed) = item.content_index.get() {
@@ -921,6 +956,13 @@ impl Run<'_> {
 
     fn all(&self, pipeline: &Pipeline, max: usize) -> Result<BTreeMap<String, Product>> {
         let selected = self.repo.selections(pipeline)?;
+        let blobs = &blob_cache::Cache::new(
+            pipeline
+                .jobs
+                .values()
+                .map(|job| selected[job.inputs.as_slice()].blobs.as_slice())
+                .collect(),
+        )?;
         let report_file = self
             .options
             .report
@@ -1043,7 +1085,7 @@ impl Run<'_> {
                     scope.spawn(move || {
                         let scheduled = started.elapsed();
                         let result = self
-                            .job(next, job, &inputs.blobs, item, lock, worker)
+                            .job(next, job, blobs.select(&inputs.blobs), item, lock, worker)
                             .with_context(|| format!("job {next}"));
                         if result.is_ok() {
                             explanation.save();
@@ -1100,6 +1142,7 @@ impl Run<'_> {
                     Err(e) => eprintln!("{e:#}"),
                 }
             }
+            blobs.report();
             if report_file.is_some() || self.options.print_json {
                 let mut summary = serde_json::json!({
                     "commit":self.repo.commit,"jobs":report,"executed":launched,
@@ -1683,6 +1726,26 @@ cache = true
         commit("change input")?;
         execute("v2")?;
         assert_eq!(fake.0.load(Ordering::SeqCst), 5);
+        // A new fixture version reruns generation, while an identical output
+        // digest lets the downstream consumer skip its VM.
+        let mut fixture = config.clone();
+        let producer = fixture.jobs.get_mut("a").unwrap();
+        producer.fixture = Some(toml::from_str("version='v2'\noutputs=['result']")?);
+        r.all(&fixture, 2)?;
+        r.all(&fixture, 2)?;
+        assert_eq!(fake.0.load(Ordering::SeqCst), 6);
+        fixture.jobs.get_mut("a").unwrap().fixture =
+            Some(toml::from_str("version='v3'\noutputs=['missing']")?);
+        let error = r
+            .all(&fixture, 2)
+            .err()
+            .context("unexpected fixture success")?;
+        assert!(format!("{error:#}").contains("missing fixture output"));
+        let failed = plan(&repo, &fake, state.path(), &fixture, Options::default())?;
+        assert_eq!(failed["jobs"]["a"]["status"], "miss");
+        assert_eq!(failed["jobs"]["b"]["status"], "pending");
+        assert_eq!(fake.0.load(Ordering::SeqCst), 7);
+
         let done = r.all(&config, 2)?;
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(
@@ -1692,7 +1755,7 @@ cache = true
         fs::write(done["a"].path.join("result"), "corrupted")?;
         assert!(plan(&repo, &fake, state.path(), &config, Options::default()).is_err());
         assert!(r.all(&config, 2).is_err());
-        assert_eq!(fake.0.load(Ordering::SeqCst), 5);
+        assert_eq!(fake.0.load(Ordering::SeqCst), 7);
         Ok(())
     }
     fn input_repo() -> Repository {
@@ -1832,7 +1895,13 @@ auto_inputs=true",
 
         // A replacement after verification cannot affect the bytes sent.
         let (mut host, mut guest) = UnixStream::pair()?;
-        transfer(&repo, &[], &BTreeMap::new(), &extra, &mut host)?;
+        transfer(
+            &repo,
+            blob_cache::Cache::default().select(&[]),
+            &BTreeMap::new(),
+            &extra,
+            &mut host,
+        )?;
         let entries: Vec<Entry> = wire::recv(&mut guest)?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].path, "deps/.zipci/observer");
@@ -1970,7 +2039,14 @@ cache=true",
             let other = scope.spawn(|| run.all(&pipeline, 1));
             // Always release the lock on timeout, so regressions fail without hanging.
             let first = receive.recv_timeout(Duration::from_secs(5));
-            let published = run.job("a", &pipeline.jobs["a"], &[], item, Some(lock), None)?;
+            let published = run.job(
+                "a",
+                &pipeline.jobs["a"],
+                blob_cache::Cache::default().select(&[]),
+                item,
+                Some(lock),
+                None,
+            )?;
             assert_eq!(first?, "b");
             assert_eq!(receive.recv_timeout(Duration::from_secs(5))?, "a");
             assert_eq!(other.join().unwrap()?["a"].path, published.path);

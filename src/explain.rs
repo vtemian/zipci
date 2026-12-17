@@ -34,6 +34,8 @@ struct Record {
     timeout_secs: u64,
     runtime: String,
     bundles: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fixture: Option<String>,
     observer: Option<String>,
     upstream: String,
     // Preserve names for a normal graph and only a digest for huge fan-ins.
@@ -273,6 +275,10 @@ impl<'a> History<'a> {
             tree: inputs.root().into(),
             selection: format!("{:x}", selection.finalize()),
             command: digest(&job.command),
+            fixture: job
+                .fixture
+                .as_ref()
+                .map(|contract| digest(serde_json::to_vec(contract).unwrap_or_default())),
             timeout_secs: job.timeout_secs,
             runtime: digest(vm.identity()),
             bundles: digest(serde_json::to_vec(&job.bundles).unwrap_or_default()),
@@ -311,6 +317,7 @@ impl<'a> History<'a> {
             (old.command != new.command, "command_changed"),
             (old.timeout_secs != new.timeout_secs, "timeout_changed"),
             (old.bundles != new.bundles, "bundles_changed"),
+            (old.fixture != new.fixture, "fixture_changed"),
             (old.observer != new.observer, "observer_changed"),
         ] {
             if changed {
