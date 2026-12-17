@@ -200,6 +200,7 @@ fn schedule(
     hints.case_count = cases.len();
     let mut plan = Shards {
         count: count.unwrap_or(cases.len()),
+        batch: job.shards.as_ref().is_some_and(|s| s.batch),
         timings_ms: BTreeMap::new(),
     };
     for case in cases {

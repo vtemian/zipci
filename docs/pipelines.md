@@ -67,6 +67,23 @@ tasks:
 
 Use either `cases` or `discover`. Empty suites fail validation. YAML defaults to the full tree, so specify common inputs explicitly. Include all configuration, fixtures and support files needed for representative results. The fixed-selector history comparison script understands explicit cases and rejects dynamic discovery.
 
+### Run a test command once per shard
+
+When interpreter startup or fixture loading dominates, pass a group of selectors to one test runner. For example, split all matching files into two pytest invocations.
+
+```toml
+[jobs.unit]
+cache = true
+inputs = ["src", "tests/conftest.py", "pyproject.toml"]
+discover = { dir = "tests", suffix = "_test.py" }
+shards = { count = 2, batch = true }
+command = 'python -m pytest -q -- "$@"'
+```
+
+ZipCI supplies each selector as a separate positional argument in stable case-name order. Use the literal `"$@"` and your runner's end-of-options marker where supported. The command must check every selector and return a failure if any case fails. A batch has one workspace, one `ZIPCI_OUT` and one cache entry. Changing an input reruns its entire shard. A tool may still isolate files internally.
+
+Enable batching only for tests that can share process state. Compare test identities, skips and failures against isolated runs first. Omitting `batch` keeps the default per-case shell, `ZIPCI_TEST` and per-case output directories within each shard. `zipci client optimize --shards N` preserves an explicit batch setting when rebalancing.
+
 ## Profiles and pinned files
 
 `--profile FILE` sets the required default snapshot. Add `--profiles DIR` to allow named profiles. A job with `profile = "build"` in TOML or `profile: build` in YAML selects `DIR/build/profile.toml`. Treat the directory as an administrator-controlled allowlist.

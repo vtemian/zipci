@@ -34,6 +34,9 @@ pub(crate) struct Discover {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Shards {
     pub count: usize,
+    /// Pass all shard selectors as positional arguments in one invocation.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub batch: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub timings_ms: BTreeMap<String, u64>,
 }
@@ -98,20 +101,31 @@ impl Shards {
     }
 }
 
-/// Quote whole arguments even for hostile filenames. A fresh shell isolates
-/// each case's variables, cwd, exit status, traps and exit/exec commands.
-/// The shared workspace is intentional and makes grouping an opt-in change.
-fn shard(mut job: Job, cases: &[Case], group: Group) -> Job {
-    let mut command = String::from("result=0\nfor pair in");
+/// Quote each selector once. By default a fresh shell isolates each case.
+/// Batch mode uses one shell and one output directory for the whole shard.
+fn shard(mut job: Job, cases: &[Case], group: Group, batch: bool) -> Job {
+    let mut command = String::from(if batch {
+        "set --"
+    } else {
+        "result=0\nfor pair in"
+    });
     for i in group.indexes {
         let case = &cases[i];
         job.inputs.extend(case.inputs.iter().cloned());
         let selector = case.test.replace('\'', "'\\''");
-        command.push_str(&format!(" '{}:{selector}'", case.name));
+        if batch {
+            command.push_str(&format!(" '{selector}'"));
+        } else {
+            command.push_str(&format!(" '{}:{selector}'", case.name));
+        }
     }
-    let body = job.command.replace('\'', "'\\''");
-    command.push_str(&format!(
-        r#"; do
+    if batch {
+        command.push('\n');
+        command.push_str(&job.command);
+    } else {
+        let body = job.command.replace('\'', "'\\''");
+        command.push_str(&format!(
+            r#"; do
     out="$ZIPCI_OUT/${{pair%%:*}}"
     if command -v mkdir >/dev/null; then
         mkdir -p "$out"
@@ -121,7 +135,8 @@ fn shard(mut job: Job, cases: &[Case], group: Group) -> Job {
     ZIPCI_OUT="$out" ZIPCI_TEST="${{pair#*:}}" /bin/sh -ec '{body}' || result=$?
 done
 exit "$result""#
-    ));
+        ));
+    }
     job.command = command;
     job.inputs.sort_unstable();
     job.inputs.dedup();
@@ -214,10 +229,17 @@ fn references_test(command: &str) -> bool {
 
 fn members(suite: &str, job: &Job, reserved: &mut BTreeSet<String>) -> Result<Vec<String>> {
     ensure!(job.cache, "{suite}: cases require cache=true");
-    ensure!(
-        references_test(&job.command),
-        "{suite}: command must reference $ZIPCI_TEST"
-    );
+    if job.shards.as_ref().is_some_and(|s| s.batch) {
+        ensure!(
+            job.command.contains(r#""$@""#) && !references_test(&job.command),
+            "{suite}: batch command must use quoted \"$@\" instead of $ZIPCI_TEST"
+        );
+    } else {
+        ensure!(
+            references_test(&job.command),
+            "{suite}: command must reference $ZIPCI_TEST"
+        );
+    }
     let mut names = Vec::with_capacity(job.cases.len());
     let mut selectors = BTreeSet::new();
     for case in &job.cases {
@@ -296,7 +318,7 @@ pub(crate) fn expand(
                     );
                     ids.push(child);
                 }
-                assignments.insert(name.clone(), groups);
+                assignments.insert(name.clone(), (groups, shards.batch));
             }
             suites.insert(name.clone(), ids);
         } else {
@@ -327,14 +349,14 @@ pub(crate) fn expand(
             jobs.insert(name, job);
             continue;
         }
-        if let Some(groups) = assignments.remove(&name) {
+        if let Some((groups, batch)) = assignments.remove(&name) {
             for (group, child) in groups.into_iter().zip(&suites[&name]) {
                 for &i in &group.indexes {
                     let case = &cases[i];
                     charge(&mut inputs, case.inputs.len(), 1, "input count")?;
                     charge(&mut bytes, serde_json::to_vec(case)?.len(), 1, "size")?;
                 }
-                let member = shard(job.clone(), &cases, group);
+                let member = shard(job.clone(), &cases, group, batch);
                 ensure!(
                     member.command.len() < 128 * 1024,
                     "{child}: shard command too long, increase shard count"
@@ -450,6 +472,70 @@ if [ "$ZIPCI_TEST" = "early" ]; then exit 7; fi'''
     }
 
     #[test]
+    fn batch_passes_each_selector_once_and_preserves_exit_status() -> Result<()> {
+        let mut p: Pipeline = toml::from_str(
+            r#"
+            [jobs.unit]
+            inputs = ["common"]
+            cache = true
+            command = '''printf '%s\n' "$#" "$@" >> "$ZIPCI_OUT/run"
+exit 9'''
+            cases = [
+              {name = "z", test = "O'Brien:$(touch hacked); $HOME", inputs = ["z"]},
+              {name = "a", test = "-a *", inputs = ["a","common"]},
+            ]
+            shards = {count = 1, batch = true}
+            [jobs.report]
+            command = "publish"
+            inputs = []
+            needs = ["unit"]
+        "#,
+        )?;
+        let repo = repository(&["common", "a", "z"]);
+        expand(&mut p, &repo)?;
+        assert_eq!(p.jobs["report"].needs, ["unit__shard_1"]);
+        let group = &p.jobs["unit__shard_1"];
+        assert_eq!(group.inputs, ["a", "common", "z"]);
+        let dir = tempfile::tempdir()?;
+        let status = Command::new("/bin/sh")
+            .args(["-ec", &group.command])
+            .current_dir(dir.path())
+            .env("ZIPCI_OUT", dir.path())
+            .status()?;
+        assert_eq!(status.code(), Some(9));
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("run"))?,
+            "2\n-a *\nO'Brien:$(touch hacked); $HOME\n"
+        );
+        assert!(!dir.path().join("hacked").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn batch_requires_quoted_arguments_and_no_individual_selector() -> Result<()> {
+        for command in [
+            "test",
+            "run $@",
+            "run \"$ZIPCI_TEST\"",
+            "run \"$@\" \"$ZIPCI_TEST\"",
+        ] {
+            let mut pipeline: Pipeline = toml::from_str(&format!(
+                r#"
+                [jobs.unit]
+                cache = true
+                inputs = []
+                command = '{command}'
+                cases = [{{ name = "a", test = "one" }}]
+                shards = {{ count = 1, batch = true }}
+                "#
+            ))?;
+            let err = expand(&mut pipeline, &repository(&[])).unwrap_err();
+            assert!(err.to_string().contains("batch command"), "{err}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn assignment_is_deterministic_bounded_and_covers_each_case_once() -> Result<()> {
         let cases: Vec<Case> = (0..97)
             .map(|i| Case {
@@ -460,6 +546,7 @@ if [ "$ZIPCI_TEST" = "early" ]; then exit 7; fi'''
             .collect();
         let mut costs = Shards {
             count: 0,
+            batch: false,
             timings_ms: BTreeMap::from([
                 ("case_0".into(), 300),
                 ("case_1".into(), 20),

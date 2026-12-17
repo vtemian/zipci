@@ -367,3 +367,40 @@ fn literal_member_outputs_are_detected_even_outside_target() -> Result<()> {
     assert!(!fixture.0.path().join("bad.toml").exists());
     Ok(())
 }
+
+#[test]
+fn optimization_preserves_batch_and_per_shard_cache_boundaries() -> Result<()> {
+    let source = SUITE
+        .replace("cargo test \"$ZIPCI_TEST\"", "run-tests -- \"$@\"")
+        .replace("cases=[", "shards = {count = 1, batch = true}\ncases=[");
+    let fixture = Fixture::new(&source)?;
+    let args = [
+        "--target",
+        "unit",
+        "--shards",
+        "2",
+        "--output",
+        "candidate.toml",
+    ];
+    let result = fixture.optimize(&args, true)?;
+    let groups = result["jobs"]["unit"]["shards"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    let path = fixture.0.path().join("candidate.toml");
+    let frozen: toml::Value = toml::from_str(&fs::read_to_string(&path)?)?;
+    assert_eq!(
+        frozen["jobs"]["unit"]["shards"]["batch"].as_bool(),
+        Some(true)
+    );
+    let before = fixture.plan()?;
+    fs::write(fixture.repo().join("tests/a.rs"), "changed")?;
+    fixture.commit()?;
+    let after = fixture.plan()?;
+    for group in groups {
+        let name = group["job"].as_str().unwrap();
+        let touched = group["cases"].as_array().unwrap().iter().any(|c| c == "a");
+        assert_eq!(before[name]["tree"] != after[name]["tree"], touched);
+        assert!(before[name]["recipe"].is_string());
+        assert_eq!(before[name]["recipe"] != after[name]["recipe"], touched);
+    }
+    Ok(())
+}

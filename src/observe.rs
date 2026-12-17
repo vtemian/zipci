@@ -32,13 +32,11 @@ mod linux {
         mem::size_of,
         os::{
             fd::{AsRawFd, FromRawFd},
-            unix::{ffi::OsStrExt, process::CommandExt},
+            unix::{ffi::OsStrExt, net::UnixStream, process::CommandExt},
         },
         path::Path,
         process::Command,
-        sync::mpsc,
         thread,
-        time::Duration,
     };
 
     const MANIFEST: &str = ".zipci-reads-v1";
@@ -52,7 +50,9 @@ mod linux {
 
     struct Watch {
         queue: File,
-        sources: BTreeMap<i32, String>,
+        // Move each path into the manifest on its first read. Keep its watch
+        // active so later mutations still invalidate the entire trace.
+        sources: BTreeMap<i32, Option<String>>,
         output: i32,
         trace: Trace,
     }
@@ -100,7 +100,7 @@ mod linux {
             for entry in wire::scan(src)? {
                 let wd = add(&queue, &src.join(&entry.path), READ | CHANGE)?;
                 ensure!(
-                    wd != output && sources.insert(wd, entry.path).is_none(),
+                    wd != output && sources.insert(wd, Some(entry.path)).is_none(),
                     "ambiguous watch"
                 );
             }
@@ -136,12 +136,14 @@ mod linux {
                 {
                     self.trace.collision |=
                         name.split(|&b| b == 0).next() == Some(MANIFEST.as_bytes());
-                } else if event.mask & READ != 0
-                    && event.mask & !READ == 0
-                    && name.is_empty()
-                    && self.sources.contains_key(&event.wd)
-                {
-                    self.trace.reads.insert(self.sources[&event.wd].clone());
+                } else if event.mask & READ != 0 && event.mask & !READ == 0 && name.is_empty() {
+                    if let Some(path) = self.sources.get_mut(&event.wd) {
+                        if let Some(path) = path.take() {
+                            self.trace.reads.insert(path);
+                        }
+                    } else {
+                        self.trace.incomplete = true;
+                    }
                 } else {
                     // Includes queue overflow, unexpected descriptors, watch
                     // removal, unmounts and any write or move of an input.
@@ -166,22 +168,41 @@ mod linux {
             anyhow::bail!("inotify queue saturated")
         }
 
-        fn start(mut self) -> io::Result<(mpsc::Sender<()>, thread::JoinHandle<Trace>)> {
-            let (stop, rx) = mpsc::channel();
+        fn collect(&mut self, stop: UnixStream) -> Result<()> {
+            let mut fds = [self.queue.as_raw_fd(), stop.as_raw_fd()].map(|fd| libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            loop {
+                // SAFETY: both descriptors and the writable array live through poll.
+                let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, -1) };
+                if ready < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(error.into());
+                }
+                // Dropping the other end signals shell exit. Always drain once
+                // more, even when only the stop socket was reported ready.
+                self.drain()?;
+                ensure!(
+                    fds[0].revents & !libc::POLLIN == 0
+                        && fds[1].revents & !(libc::POLLIN | libc::POLLHUP) == 0,
+                    "unexpected observer poll event"
+                );
+                if fds[1].revents != 0 {
+                    return Ok(());
+                }
+            }
+        }
+
+        fn start(mut self) -> io::Result<(UnixStream, thread::JoinHandle<Trace>)> {
+            let (stop, rx) = UnixStream::pair()?;
             let join = thread::Builder::new().spawn(move || {
-                // Drain during long jobs and once more after shell exit.
-                loop {
-                    let done = !matches!(
-                        rx.recv_timeout(Duration::from_millis(10)),
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                    );
-                    if self.drain().is_err() {
-                        self.trace.incomplete = true;
-                        break;
-                    }
-                    if done {
-                        break;
-                    }
+                if self.collect(rx).is_err() {
+                    self.trace.incomplete = true;
                 }
                 self.trace
             })?;
@@ -337,6 +358,41 @@ mod linux {
                 .is_err()
             );
             assert!(run(r#"echo '[]' > "$ZIPCI_OUT/.zipci-reads-v1""#, &src, &out).is_err());
+            Ok(())
+        }
+
+        #[test]
+        fn collector_stops_when_idle_and_drains_queued_reads() -> Result<()> {
+            let (_dir, src, out) = fixture()?;
+            for read in [false, true] {
+                let watch = Watch::install(&src, &out)?;
+                if read {
+                    fs::read(src.join("nested/input"))?;
+                }
+                let (stop, join) = watch.start()?;
+                drop(stop);
+                let trace = join.join().unwrap();
+                assert!(!trace.incomplete);
+                assert_eq!(trace.reads.contains("nested/input"), read);
+                assert_eq!(trace.reads.len(), usize::from(read));
+            }
+            Ok(())
+        }
+
+        #[test]
+        fn repeated_reads_keep_the_watch_for_later_changes() -> Result<()> {
+            let (_dir, src, out) = fixture()?;
+            let mut watch = Watch::install(&src, &out)?;
+            for _ in 0..3 {
+                fs::read(src.join("unused"))?;
+                watch.drain()?;
+                assert!(!watch.trace.incomplete);
+                assert_eq!(watch.trace.reads.len(), 1);
+                assert!(watch.trace.reads.contains("unused"));
+            }
+            fs::remove_file(src.join("unused"))?;
+            watch.drain()?;
+            assert!(watch.trace.incomplete);
             Ok(())
         }
 
