@@ -1,0 +1,35 @@
+# Generate one deterministic order book for both test jobs.
+[jobs.orders]
+inputs = []
+cache = true
+command = '''
+for quantity in 1 2 3 4; do
+    printf '%s,%s\n' "$quantity" "$((quantity * 125))"
+done > "$ZIPCI_OUT/orders.csv"
+'''
+
+[jobs.pricing]
+needs = ["orders"]
+inputs = []
+cache = true
+command = '''
+count=0
+while IFS=, read -r quantity cents; do
+    count=$((count + 1))
+    test "$quantity" -eq "$count"
+    test "$cents" -eq "$((quantity * 125))"
+done < "$ZIPCI_DEPS/orders/orders.csv"
+test "$count" -eq 4
+'''
+
+[jobs.billing]
+needs = ["orders"]
+inputs = []
+cache = true
+command = '''
+total=0
+while IFS=, read -r quantity cents; do
+    total=$((total + cents))
+done < "$ZIPCI_DEPS/orders/orders.csv"
+test "$total" -eq 1250
+'''

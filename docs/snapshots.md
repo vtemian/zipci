@@ -69,6 +69,34 @@ The first smoke script checks outputs and VM launch counts across cold, warm and
 
 For Firecracker v1.18.0, use `scripts/snapshot.py --fixed-root` with `firecracker_commit` set to `v1.18.0` in the input lock. Provision the read-only disk at a permanent administrator-controlled path before boot. The snapshot embeds the absolute path and the bundle links to it. Protect the disk and ancestors like the bundle. The builder also accepts `--cpus N` and `--memory MiB`.
 
+## Snapshot installed dependencies
+
+For a toolchain you manage, prepare the installed tree once. Every restore gets the same read-only files at `/opt/zipci-deps`. A cold result cache still runs the tests. Use [shared fixtures](../examples/shared-fixtures/zipci.toml) for data generated from source during a run.
+
+Use a trusted Linux ext4 guest with a shell `/init`, `/opt`, `/proc`, GNU tar, mount and umount. The minimal BusyBox example lacks these prerequisites. Allow free space for the archive on disk and RAM for the unpacked files plus the job. The builder requires Python 3.10+ and e2fsprogs. Run it unprivileged in a private directory on the worker.
+
+For example, stage an offline installation under `stage/node_modules` using the guest OS, architecture and pinned Node version. Record the exact manifests used for the install. Exclude credentials, npm configuration, registry caches, source and test results.
+
+```sh
+sha256sum package.json package-lock.json > stage/manifests
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --hard-dereference --mode='a+rX' -cf deps.tar -C stage node_modules manifests
+sha256sum deps.tar
+```
+
+Record and approve that digest as `DEPS_SHA256` in the provisioning lock. Use the reviewed base disk and its existing snapshot input lock. The helper verifies copies of both the archive and base disk, rejects unsafe paths, and writes a new disk and lock. Use relative links directly to regular files in the tree. Hard links, chained links and special files are rejected.
+
+```sh
+python3 scripts/dependency_snapshot.py base/rootfs base/inputs.json deps.tar image --sha256 "$DEPS_SHA256" --size-mib 1024
+```
+
+For Firecracker v1.18.0, have the administrator install `image` at a permanent protected path such as `/srv/zipci/image`. Keep the directory 0550 and its two files 0440 with a group readable by the builder and worker. Boot from that path once to populate the read-only tmpfs before capture.
+
+```sh
+python3 scripts/snapshot.py "$FC" "$VMLINUX" /srv/zipci/image/rootfs /srv/zipci/image/inputs.json bundle --fixed-root --memory 4096
+```
+
+Seal and verify the resulting bundle as above. List the manifests in every consuming job's inputs or in a required dependency check. Inside the workspace, run `sha256sum -c /opt/zipci-deps/manifests` before linking `ln -s /opt/zipci-deps/node_modules node_modules`. Use `cp -a` in jobs that need writable files or check resolved paths. Rebuild and select the new profile whenever a pin changes. Its fingerprint invalidates results tied to the old disk. Report snapshot preparation time separately from cold and warm runs.
+
 ## Trust model
 
 Run only reviewed jobs on a dedicated unprivileged worker. The guest executes shell commands, and the host starts Firecracker directly without a jailer, per-job host cgroups, or quotas for VM logs and cache growth. The recipe attaches no network device, shares a read-only root disk and mounts a fresh in-memory workspace. Snapshots capture RAM and machine state, including secrets, clocks and randomness. Create them before processing jobs and keep credentials out of the image and memory. Review [Firecracker's production host guidance](https://github.com/firecracker-microvm/firecracker/blob/535f6894c13f93ea2f83e1037a06ffcdefd6c386/docs/prod-host-setup.md).

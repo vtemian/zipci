@@ -19,7 +19,8 @@ ROOT = HERE.parents[1]
 TARGETS = ("x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu")
 RELEASES = {"jammy": "22.04", "noble": "24.04", "resolute": "26.04"}
 CRATES = "registry+https://github.com/rust-lang/crates.io-index"
-SOURCES = ("Cargo.toml", "Cargo.lock", "LICENSE", "zipci.toml", "src", "tests", "scripts", "skills/zipci/SKILL.md")
+SOURCES = ("Cargo.toml", "Cargo.lock", "LICENSE", "zipci.toml", "src", "tests", "scripts",
+           "examples/shared-fixtures/zipci.toml", "skills/zipci/SKILL.md")
 CONFIG = """[source.crates-io]
 replace-with = "vendored"
 

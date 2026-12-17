@@ -18,7 +18,8 @@ FILES = {
     "docs/benchmarks.md", "docs/caching.md", "docs/first-worker.md", "docs/github.md", "docs/install.md",
     "docs/pipelines.md", "docs/releases.md", "docs/snapshots.md", "docs/workers.md",
     "skills/zipci/SKILL.md",
-    "scripts/init", "scripts/snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",
+    "examples/shared-fixtures/zipci.toml",
+    "scripts/init", "scripts/snapshot.py", "scripts/dependency_snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",
 }
 
 
