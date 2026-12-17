@@ -541,3 +541,31 @@ fn auto_rejects_missing_costs_invalid_capacity_and_impossible_timeouts() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn explicit_large_pipeline_round_trips_with_separate_timing_limit() -> Result<()> {
+    let f = Fixture::new(SUITE)?;
+    let dir = f.0.path();
+    let mut large = SUITE.to_string();
+    for index in 0..10 {
+        large.push_str(&format!(
+            "\n[jobs.extra_{index}]\ninputs=[]\ncommand='{}'\n",
+            "x".repeat(110_000)
+        ));
+    }
+    fs::write(dir.join("large.toml"), large)?;
+    f.optimize(
+        &["--pipeline", "large.toml", "--output", "result.toml"],
+        true,
+    )?;
+    assert!(dir.join("result.toml").metadata()?.len() > 1024 * 1024);
+    f.optimize(&["--pipeline", "result.toml"], true)?;
+    fs::File::create(dir.join("oversize.toml"))?.set_len(8 * 1024 * 1024 + 1)?;
+    f.optimize(&["--pipeline", "oversize.toml"], false)?;
+    let padded = format!("{{}}{}", " ".repeat(1024 * 1024));
+    fs::write(dir.join("times.json"), padded)?;
+    f.optimize(&["--shards", "2", "--timings", "times.json"], false)?;
+    std::os::unix::fs::symlink("large.toml", dir.join("link.toml"))?;
+    f.optimize(&["--pipeline", "link.toml"], false)?;
+    Ok(())
+}

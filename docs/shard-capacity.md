@@ -56,3 +56,8 @@ capacity. The smallest `score_ms` wins, with ties favoring fewer shards.
 This score helps compare partitions. Actual timing depends on cache hits,
 job overlap, hardware and contention. Compare cold runs with identical test
 IDs and outcomes before adopting the candidate.
+
+The optimizer accepts local `--pipeline` files and writes candidates up to
+8 MiB. Timing JSON is limited to 1 MiB. The default pipeline read directly
+from a Git commit has a 1 MiB limit. For a larger generated pipeline, keep
+using the explicit `--pipeline` path for planning and execution.

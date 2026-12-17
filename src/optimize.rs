@@ -14,7 +14,8 @@ use serde_json::json;
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::Write,
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
 
@@ -30,7 +31,10 @@ Give case times excluding setup. Auto subtracts setup from local run history.
 --apply-hints adds missing inputs and dependency edges. It never removes inputs.
 --output writes a new TOML file for review. Existing files are never replaced.";
 
-const MAX_FILE: u64 = 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+// A generated local manifest can repeat selectors across many jobs. Keep
+// the tighter bound on timing imports and on automatic Git config loading.
+const PIPELINE_LIMIT: u64 = 8 * MIB;
 
 #[derive(Default, Serialize)]
 struct Review {
@@ -67,13 +71,26 @@ struct Report {
     created: bool,
 }
 
-fn read(file: &str) -> Result<String> {
-    let meta = fs::symlink_metadata(file).with_context(|| format!("cannot read {file}"))?;
+fn read(file: &str, limit: u64) -> Result<String> {
+    let source = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(file)
+        .with_context(|| format!("cannot read {file}"))?;
+    let meta = source.metadata()?;
     ensure!(
-        meta.is_file() && meta.len() <= MAX_FILE,
-        "expected a regular file up to 1 MiB"
+        meta.is_file() && meta.len() <= limit,
+        "expected a regular file up to {} MiB",
+        limit / MIB
     );
-    Ok(fs::read_to_string(file)?)
+    let mut body = String::new();
+    source.take(limit + 1).read_to_string(&mut body)?;
+    ensure!(
+        body.len() as u64 <= limit,
+        "file exceeds {} MiB",
+        limit / MIB
+    );
+    Ok(body)
 }
 
 fn tracked(repo: &Repository, path: &str) -> bool {
@@ -317,7 +334,7 @@ fn optimize(args: Vec<String>) -> Result<Report> {
             .join(".cache/zipci"),
     };
     let pipeline = match cfg.get("--pipeline") {
-        Some(file) => Pipeline::from_file(file, &read(file)?)?,
+        Some(file) => Pipeline::from_file(file, &read(file, PIPELINE_LIMIT)?)?,
         None => repo.config()?,
     };
     let members = validate(&repo, pipeline.clone())?;
@@ -329,7 +346,7 @@ fn optimize(args: Vec<String>) -> Result<Report> {
     let mut timings = match cfg.get("--timings") {
         Some(file) => {
             ensure!(shards.is_some(), "--timings requires --shards");
-            let values: BTreeMap<String, u64> = serde_json::from_str(&read(file)?)?;
+            let values: BTreeMap<String, u64> = serde_json::from_str(&read(file, MIB)?)?;
             ensure!(
                 values.len() <= 4096
                     && values
@@ -395,7 +412,11 @@ fn optimize(args: Vec<String>) -> Result<Report> {
         "unrecognized case identifiers in --timings"
     );
     let body = toml::to_string(&candidate)?;
-    ensure!(body.len() as u64 <= MAX_FILE, "candidate exceeds 1 MiB");
+    ensure!(
+        body.len() as u64 <= PIPELINE_LIMIT,
+        "candidate exceeds {} MiB",
+        PIPELINE_LIMIT / MIB
+    );
     let proposed = validate(&repo, Pipeline::parse(&body)?)?;
     // Check *all* consumers, including those outside --target. The graph
     // remains valid even when grouping changes an artifact's directory.
