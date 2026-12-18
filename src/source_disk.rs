@@ -1,13 +1,16 @@
 //! Optional second drive shared by snapshots of a single trusted repository.
 //! Use the normal checkout for every file absent from the pinned base.
-use crate::wire;
+use crate::{
+    Source,
+    wire::{self, Entry},
+};
 use anyhow::{Result, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::File,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::PathBuf,
     sync::OnceLock,
 };
@@ -108,12 +111,131 @@ impl Disk {
     }
 }
 
+// A different JSON shape makes legacy guests reject this frame before running
+// a command. An inline-only transfer remains byte-for-byte compatible.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    entries: Vec<Entry>,
+    disk: Vec<(usize, u64, String)>,
+}
+
+pub(crate) fn send(
+    s: &mut dyn Write,
+    files: &[(Entry, Source<'_>)],
+    disk: Option<&Disk>,
+) -> Result<Vec<bool>> {
+    let entries: Vec<_> = files.iter().map(|(e, _)| e.clone()).collect();
+    wire::validate_entries(&entries)?;
+    let mut skip = vec![false; entries.len()];
+    let mut refs = vec![];
+    if let Some(disk) = disk {
+        let index = disk.index()?;
+        for (i, (e, source)) in files.iter().enumerate() {
+            let Source::Git(b) = source else { continue };
+            if let Some(Record(oid, size, mode, offset, digest)) = index.get(&b.entry.path) {
+                if oid == &b.oid && *size == e.size && *mode == e.executable && *size > 0 {
+                    refs.push((i, *offset, digest.clone()));
+                }
+            }
+        }
+    }
+    let manifest = Manifest {
+        entries,
+        disk: refs,
+    };
+    if !manifest.disk.is_empty() && serde_json::to_vec(&manifest)?.len() <= wire::MAX_HEADER {
+        wire::send(s, &manifest)?;
+        for (i, _, _) in &manifest.disk {
+            skip[*i] = true;
+        }
+    } else {
+        wire::send(s, &manifest.entries)?;
+    }
+    crate::benchmark::sent_sources(&manifest.entries, &skip);
+    Ok(skip)
+}
+
+#[cfg(any(target_os = "linux", test))]
+mod guest {
+    use super::*;
+    use anyhow::Context;
+    use std::{io, path::Path};
+
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Frame {
+        Inline(Vec<Entry>),
+        Shared(Manifest),
+    }
+
+    struct Checked<'a>(&'a mut File, Sha256);
+
+    impl Read for Checked<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.update(&buf[..n]);
+            Ok(n)
+        }
+    }
+
+    pub(crate) fn receive(
+        input: &mut impl Read,
+        dest: &Path,
+        open: impl FnOnce() -> Result<File>,
+    ) -> Result<()> {
+        let frame: Frame = wire::recv(input)?;
+        let Manifest { entries, disk } = match frame {
+            Frame::Inline(entries) => Manifest {
+                entries,
+                disk: vec![],
+            },
+            Frame::Shared(m) => m,
+        };
+        wire::validate_entries(&entries)?;
+        let mut previous = None;
+        for (idx, offset, digest) in &disk {
+            let e = entries.get(*idx).context("invalid source reference")?;
+            ensure!(
+                previous.is_none_or(|p| p < *idx)
+                    && e.path.starts_with("src/")
+                    && hex(digest)
+                    && *offset >= DATA
+                    && e.size > 0
+                    && *offset <= DATA + wire::MAX_BYTES - e.size,
+                "invalid source extent"
+            );
+            previous = Some(*idx);
+        }
+        let mut drive = (!disk.is_empty()).then(open).transpose()?;
+        let mut refs = disk.iter().peekable();
+        for (i, e) in entries.iter().enumerate() {
+            let path = dest.join(&e.path);
+            if let Some((_, offset, hash)) = refs.next_if(|(idx, _, _)| *idx == i) {
+                let file = drive.as_mut().context("missing source drive")?;
+                file.seek(SeekFrom::Start(*offset))?;
+                let mut reader = Checked(file, Sha256::new());
+                wire::reader_to_file(&mut reader, &path, e)?;
+                ensure!(
+                    format!("{:x}", reader.1.finalize()) == *hash,
+                    "corrupt source disk payload"
+                );
+            } else {
+                wire::reader_to_file(input, &path, e)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use guest::receive;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Blob;
-    use crate::wire::Entry;
-    use std::io::Write;
+    use std::{fs, os::unix::fs::PermissionsExt};
 
     fn fixture() -> Result<(tempfile::TempDir, Disk, Blob)> {
         let temp = tempfile::tempdir()?;
@@ -152,6 +274,91 @@ mod tests {
         let (_temp, mut disk, _) = fixture()?;
         disk.index_sha256 = "b".repeat(64);
         assert!(disk.check().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn disk_and_stream_recreate_fresh_private_checkouts() -> Result<()> {
+        let (_temp, disk, blob) = fixture()?;
+        let files = vec![
+            (
+                Entry {
+                    path: "deps/x/y".into(),
+                    size: 1,
+                    executable: false,
+                },
+                Source::Observer(b"x"),
+            ),
+            (
+                Entry {
+                    path: "src/tool".into(),
+                    ..blob.entry.clone()
+                },
+                Source::Git(&blob),
+            ),
+        ];
+        let mut frame = vec![];
+        assert_eq!(send(&mut frame, &files, Some(&disk))?, [false, true]);
+        frame.push(b'x');
+        for _ in 0..2 {
+            let tmp = tempfile::tempdir()?;
+            receive(&mut &frame[..], tmp.path(), || Ok(File::open(&disk.path)?))?;
+            let tool = tmp.path().join("src/tool");
+            assert_eq!(fs::read(&tool)?, b"abc");
+            assert_eq!(fs::metadata(&tool)?.permissions().mode() & 0o777, 0o755);
+            assert_eq!(fs::read(tmp.path().join("deps/x/y"))?, b"x");
+            fs::write(tool, "change")?;
+        }
+        let mut drive = File::options().write(true).open(&disk.path)?;
+        drive.seek(SeekFrom::Start(DATA))?;
+        drive.write_all(b"bad")?;
+        let tmp = tempfile::tempdir()?;
+        assert!(receive(&mut &frame[..], tmp.path(), || Ok(File::open(&disk.path)?)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn different_path_mode_or_object_uses_original_inline_protocol() -> Result<()> {
+        let (_temp, disk, mut blob) = fixture()?;
+        for (name, oid, mode) in [
+            ("tool", 'b', true),
+            ("tool", 'a', false),
+            ("other", 'a', true),
+        ] {
+            blob.oid = oid.to_string().repeat(40);
+            blob.entry.path = name.into();
+            blob.entry.executable = mode;
+            let file = (
+                Entry {
+                    path: format!("src/{name}"),
+                    ..blob.entry.clone()
+                },
+                Source::Git(&blob),
+            );
+            let mut frame = vec![];
+            assert_eq!(send(&mut frame, &[file], Some(&disk))?, [false]);
+            let entries: Vec<Entry> = wire::recv(&mut &frame[..])?;
+            assert_eq!(entries[0].path, format!("src/{name}"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dependency_references_fail_closed() -> Result<()> {
+        let mut frame = vec![];
+        wire::send(
+            &mut frame,
+            &Manifest {
+                entries: vec![Entry {
+                    path: "deps/x/y".into(),
+                    size: 3,
+                    executable: false,
+                }],
+                disk: vec![(0, DATA, "a".repeat(64))],
+            },
+        )?;
+        let tmp = tempfile::tempdir()?;
+        assert!(receive(&mut &frame[..], tmp.path(), || panic!("must not open")).is_err());
         Ok(())
     }
 }

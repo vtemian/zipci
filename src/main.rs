@@ -512,17 +512,18 @@ fn transfer(
     selected: blob_cache::Selection<'_, '_>,
     needs: &BTreeMap<String, Product>,
     extra: &[(Entry, Source<'_>)],
+    disk: Option<&source_disk::Disk>,
     s: &mut dyn Write,
 ) -> Result<()> {
     let files = transfer_files(selected.blobs, needs, extra)?;
-    let entries: Vec<_> = files.iter().map(|(e, _)| e.clone()).collect();
-    wire::validate_entries(&entries)?;
-    benchmark::sent(&entries);
-    wire::send(s, &entries)?;
+    let skip = source_disk::send(s, &files, disk)?;
     let mut git = None;
     let result = (|| {
         let mut pipe = None;
-        for (e, source) in files {
+        for ((e, source), on_disk) in files.into_iter().zip(skip) {
+            if on_disk {
+                continue;
+            }
             match source {
                 Source::Observer(bytes) => s.write_all(bytes)?,
                 Source::File(path) => {
@@ -940,7 +941,8 @@ impl Run<'_> {
         fs::create_dir(&output)?;
         let executor = self.options.executor(job, self.vm)?;
         let timeout = Duration::from_secs(job.timeout_secs);
-        let mut send = |s: &mut dyn Write| transfer(self.repo, selected, deps, &extras, s);
+        let disk = worker.is_none().then(|| executor.source_disk()).flatten();
+        let mut send = |s: &mut dyn Write| transfer(self.repo, selected, deps, &extras, disk, s);
         let reply = if let Some(w) = worker {
             eprintln!("{n}: worker {}", w.name);
             w.bind(job.profile.as_deref(), executor.identity())
@@ -2191,6 +2193,7 @@ auto_inputs=true",
             blob_cache::Cache::default().select(&[]),
             &BTreeMap::new(),
             &extra,
+            None,
             &mut host,
         )?;
         let entries: Vec<Entry> = wire::recv(&mut guest)?;

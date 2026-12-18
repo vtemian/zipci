@@ -20,6 +20,7 @@ use std::{
 
 const METRICS: &str = "ZIPCI_BENCHMARK_METRICS";
 static INPUT: AtomicU64 = AtomicU64::new(0);
+static DISK: AtomicU64 = AtomicU64::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 static LAUNCHES: AtomicU64 = AtomicU64::new(0);
 static SETUP_US: AtomicU64 = AtomicU64::new(0);
@@ -29,9 +30,17 @@ fn enabled() -> bool {
     *ENABLED.get_or_init(|| env::var(METRICS).is_ok_and(|v| v == "1"))
 }
 
-pub fn sent(entries: &[Entry]) {
+pub fn sent_sources(entries: &[Entry], from_disk: &[bool]) {
     if enabled() {
-        INPUT.fetch_add(entries.iter().map(|e| e.size).sum(), Relaxed);
+        let total: u64 = entries.iter().map(|e| e.size).sum();
+        let disk: u64 = entries
+            .iter()
+            .zip(from_disk)
+            .filter(|(_, d)| **d)
+            .map(|(e, _)| e.size)
+            .sum();
+        INPUT.fetch_add(total - disk, Relaxed);
+        DISK.fetch_add(disk, Relaxed);
     }
 }
 pub fn received(entries: &[Entry]) {
@@ -53,6 +62,7 @@ pub fn add_metrics(summary: &mut Value) {
     if enabled() {
         summary["benchmark"] = json!({
             "input_bytes":INPUT.load(Relaxed),
+            "source_disk_bytes":DISK.load(Relaxed),
             "output_bytes":OUTPUT.load(Relaxed),
             "vm_launches":LAUNCHES.load(Relaxed),
             "vm_setup_ms":SETUP_US.load(Relaxed) as f64/1000.0
@@ -277,6 +287,8 @@ struct Runner {
 #[derive(Deserialize)]
 struct Metrics {
     input_bytes: u64,
+    #[serde(default)]
+    source_disk_bytes: u64,
     output_bytes: u64,
     vm_launches: u64,
     vm_setup_ms: f64,
@@ -317,6 +329,8 @@ struct Sample {
     critical_path_ms: u64,
     local_cpu_ms: f64,
     input_bytes: u64,
+    #[serde(default)]
+    source_disk_bytes: u64,
     output_bytes: u64,
     vm_launches: Option<u64>,
     vm_setup_ms: Option<f64>,
@@ -439,6 +453,7 @@ fn timed(
         scheduler_ms: result.elapsed_ms,
         critical_path_ms: path.into_values().max().unwrap_or(0),
         input_bytes: metrics.input_bytes,
+        source_disk_bytes: metrics.source_disk_bytes,
         output_bytes: metrics.output_bytes,
         vm_launches: measured.then_some(metrics.vm_launches),
         vm_setup_ms: measured.then_some(metrics.vm_setup_ms),
@@ -749,7 +764,10 @@ fn validate(report: &Report) -> Result<()> {
         let calls = validate_dispatches(s)? as u64;
         ensure!(
             if s.executed == 0 {
-                s.vm_launches == Some(0) && s.input_bytes == 0 && s.output_bytes == 0
+                s.vm_launches == Some(0)
+                    && s.input_bytes == 0
+                    && s.source_disk_bytes == 0
+                    && s.output_bytes == 0
             } else if report.remote {
                 s.vm_launches.is_none() && s.vm_setup_ms.is_none()
             } else {

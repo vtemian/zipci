@@ -302,10 +302,11 @@ impl Run<'_> {
         let timeout = batch.timeout;
         let cmd = r#"exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest"#;
         let selected = first.selected.cache.select(&batch.union);
-        let mut send = |s: &mut dyn std::io::Write| {
-            crate::transfer(self.repo, selected, &first.item.deps, &extra, s)
-        };
         let executor = self.options.executor(first.job, self.vm)?;
+        let disk = worker.is_none().then(|| executor.source_disk()).flatten();
+        let mut send = |s: &mut dyn std::io::Write| {
+            crate::transfer(self.repo, selected, &first.item.deps, &extra, disk, s)
+        };
         let reply = match worker {
             Some(w) => w
                 .bind(first.job.profile.as_deref(), executor.identity())

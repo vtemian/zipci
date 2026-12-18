@@ -76,6 +76,9 @@ impl Profile {
     }
 }
 pub trait Executor: Sync {
+    fn source_disk(&self) -> Option<&crate::source_disk::Disk> {
+        None
+    }
     fn identity(&self) -> &str;
     fn execute(
         &self,
@@ -245,6 +248,9 @@ fn reflink(_: &Path, _: &Path) -> Result<()> {
 }
 
 impl Executor for Profile {
+    fn source_disk(&self) -> Option<&crate::source_disk::Disk> {
+        self.source_disk.as_ref()
+    }
     fn identity(&self) -> &str {
         &self.cache_identity
     }
@@ -480,6 +486,9 @@ pub fn guest() -> Result<()> {
     if rc != 0 || unsafe { libc::listen(fd.as_raw_fd(), 8) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
+    if source_drive().is_ok() {
+        eprintln!("ZIPCI_SOURCE_READY v1");
+    }
     eprintln!("ZIPCI_READY v{}", wire::VERSION);
     loop {
         let s = unsafe {
@@ -509,6 +518,19 @@ pub fn guest() -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", test))]
+fn source_drive() -> Result<File> {
+    use std::os::{fd::AsFd, unix::fs::FileTypeExt};
+    // Init opens the read-only drive before dropping privileges. The shell
+    // receives /dev/null, and this clone closes before command execution.
+    let drive = File::from(std::io::stdin().as_fd().try_clone_to_owned()?);
+    ensure!(
+        drive.metadata()?.file_type().is_block_device(),
+        "missing source block device"
+    );
+    Ok(drive)
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     let request: Request = wire::recv(s)?;
     ensure!(
@@ -522,7 +544,7 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     for d in [&src, &deps, &out] {
         fs::create_dir(d)?;
     }
-    wire::receive_files(s, tmp.path())?;
+    crate::source_disk::receive(s, tmp.path(), source_drive)?;
     let log_path = tmp.path().join("job.log");
     let log = File::create(&log_path)?;
     let status = Command::new("/bin/sh")

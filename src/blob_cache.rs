@@ -279,7 +279,14 @@ mod tests {
         };
         for job in [&a, &b] {
             let mut frame = Vec::new();
-            transfer(&repo, cache.select(job), &BTreeMap::new(), &[], &mut frame)?;
+            transfer(
+                &repo,
+                cache.select(job),
+                &BTreeMap::new(),
+                &[],
+                None,
+                &mut frame,
+            )?;
             let dst = tempfile::tempdir()?;
             wire::receive_files(&mut frame.as_slice(), dst.path())?;
             let path = dst.path().join("src").join(&job[0].entry.path);

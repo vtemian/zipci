@@ -10,7 +10,7 @@ use std::{
 
 pub const VERSION: u32 = 1;
 pub const PORT: u32 = 5252;
-const MAX_HEADER: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_HEADER: usize = 8 * 1024 * 1024;
 const MAX_FILES: usize = 100_000;
 pub(crate) const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const LOG_LIMIT: u64 = 256 * 1024;
