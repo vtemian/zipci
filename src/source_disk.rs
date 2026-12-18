@@ -259,6 +259,89 @@ mod guest {
         Shared(Manifest),
     }
 
+    // The guest already has a writable copy in tmpfs. Keeping the same
+    // payload in the guest block cache can double the RAM touched per VM.
+    // Retire completed windows as we stream, even within a single large file.
+    // Leave the current partial window and read-ahead pages alone.
+    const WINDOW: u64 = 4 * 1024 * 1024;
+    struct Drive {
+        file: File,
+        position: u64,
+    }
+
+    impl Drive {
+        fn at(&mut self, offset: u64) -> io::Result<&mut Self> {
+            if self.position != offset {
+                self.position = self.file.seek(SeekFrom::Start(offset))?;
+            }
+            Ok(self)
+        }
+    }
+
+    fn completed_windows(start: u64, end: u64) -> Option<(u64, u64)> {
+        let first = start / WINDOW * WINDOW;
+        let last = end / WINDOW * WINDOW;
+        (last > first).then(|| (first, last - first))
+    }
+
+    impl Read for Drive {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.file.read(buf)?;
+            #[cfg(target_os = "linux")]
+            let start = self.position;
+            self.position += n as u64;
+            #[cfg(target_os = "linux")]
+            if let Some((offset, len)) = completed_windows(start, self.position) {
+                use std::os::fd::AsRawFd;
+                // SAFETY: the live descriptor is the guest's read-only drive.
+                // Validated extents fit in off_t. Unsupported cache hints have
+                // no bearing on the mandatory size and digest checks.
+                unsafe {
+                    libc::posix_fadvise(
+                        self.file.as_raw_fd(),
+                        offset as libc::off_t,
+                        len as libc::off_t,
+                        libc::POSIX_FADV_DONTNEED,
+                    );
+                }
+            }
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn discard_only_finished_source_windows() {
+        assert_eq!(completed_windows(DATA, DATA + WINDOW - 1), None);
+        assert_eq!(
+            completed_windows(DATA + 1, DATA + WINDOW),
+            Some((DATA, WINDOW))
+        );
+        assert_eq!(completed_windows(DATA + WINDOW, DATA + WINDOW), None);
+        assert_eq!(
+            completed_windows(DATA + WINDOW + 2, DATA + 3 * WINDOW + 1),
+            Some((DATA + WINDOW, 2 * WINDOW))
+        );
+    }
+
+    #[test]
+    fn drive_handles_adjacent_skipped_and_revisited_extents() -> Result<()> {
+        let mut file = tempfile::tempfile()?;
+        let offset = DATA + WINDOW - 3;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(b"abcde--xyz")?;
+        let mut drive = Drive { file, position: 0 };
+        let mut bytes = [0; 3];
+        for (start, expected) in [(offset, b"abc"), (offset + 7, b"xyz"), (offset, b"abc")] {
+            drive.at(start)?.read_exact(&mut bytes)?;
+            assert_eq!(&bytes, expected);
+        }
+        let mut next = [0; 2];
+        drive.at(offset + 3)?.read_exact(&mut next)?;
+        assert_eq!(&next, b"de");
+        assert!(drive.at(offset + 9)?.read_exact(&mut next).is_err());
+        Ok(())
+    }
+
     struct Payload<'a, R> {
         input: &'a mut R,
         sha: Option<Sha256>,
@@ -344,14 +427,22 @@ mod guest {
             );
             previous = Some(*idx);
         }
-        let mut drive = (!disk.is_empty()).then(open).transpose()?;
+        let mut drive = (!disk.is_empty())
+            .then(open)
+            .transpose()?
+            .map(|file| Drive { file, position: 0 });
         let mut refs = disk.iter().peekable();
         for (i, e) in entries.iter().enumerate() {
             let path = dest.join(&e.path);
             if let Some((_, offset, hash)) = refs.next_if(|(idx, _, _)| *idx == i) {
-                let file = drive.as_mut().context("missing source drive")?;
-                file.seek(SeekFrom::Start(*offset))?;
-                materialize(file, &path, e, Some(hash), timings.as_deref_mut())?;
+                let drive = drive.as_mut().context("missing source drive")?;
+                materialize(
+                    drive.at(*offset)?,
+                    &path,
+                    e,
+                    Some(hash),
+                    timings.as_deref_mut(),
+                )?;
             } else {
                 materialize(input, &path, e, None, timings.as_deref_mut())?;
             }
