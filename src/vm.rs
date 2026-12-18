@@ -29,6 +29,7 @@ pub struct Profile {
     pub fixed_root: bool,
     #[serde(default)]
     pub https_host: Option<String>,
+    pub source_disk: Option<crate::source_disk::Disk>,
 }
 impl Profile {
     pub fn load(path: &Path) -> Result<Self> {
@@ -42,6 +43,13 @@ impl Profile {
             !(p.fixed_root && p.writable_root),
             "fixed disk must be read-only"
         );
+        if let Some(disk) = &p.source_disk {
+            ensure!(
+                p.fixed_root,
+                "source disk requires a fixed read-only snapshot"
+            );
+            disk.validate()?;
+        }
         let parent = path.parent().context("missing profile directory")?;
         for f in [
             &mut p.firecracker,
@@ -60,6 +68,10 @@ impl Profile {
             p.fixed_root,
             &p.https_host,
         ))?;
+        if let Some(disk) = &p.source_disk {
+            p.cache_identity.push_str(":source-v1:");
+            p.cache_identity.push_str(&disk.index_sha256);
+        }
         Ok(p)
     }
 }

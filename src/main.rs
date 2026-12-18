@@ -23,6 +23,7 @@ mod remote;
 mod requirements;
 mod setup_server;
 mod skill;
+mod source_disk;
 mod store;
 mod trace;
 mod vm;
