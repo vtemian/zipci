@@ -60,6 +60,8 @@ struct Job {
     command: String,
     profile: Option<String>,
     inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_inputs: Vec<String>,
     #[serde(default)]
     needs: Vec<String>,
     #[serde(default)]
@@ -90,6 +92,14 @@ struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shards: Option<crate::cases::Shards>,
 }
+type Selectors<'a> = (&'a [String], &'a [String]);
+
+impl Job {
+    fn selectors(&self) -> Selectors<'_> {
+        (&self.inputs, &self.exclude_inputs)
+    }
+}
+
 fn one_slot() -> usize {
     1
 }
@@ -158,6 +168,16 @@ impl Pipeline {
                     !j.bundles.contains_key("batch-runner"),
                     "{name}: batch-runner is reserved"
                 );
+            }
+            if !j.exclude_inputs.is_empty() {
+                let includes: BTreeSet<_> = j.inputs.iter().collect();
+                let mut seen = BTreeSet::new();
+                for path in &j.exclude_inputs {
+                    ensure!(
+                        path_ok(path) && !includes.contains(path) && seen.insert(path),
+                        "{name}: invalid, explicitly included or duplicate exclusion {path:?}"
+                    );
+                }
             }
             let mut reviewed = BTreeSet::new();
             for path in &j.content_only {
@@ -335,18 +355,34 @@ impl Repository {
         Ok(blobs)
     }
 
+    // Resolve positive selectors first. An exclusion is one reviewed file,
+    // never a directory, glob or permission to ignore a file still sent to a VM.
+    fn project(&self, job: &Job) -> Result<Vec<&Blob>> {
+        let mut files = self.select(&job.inputs)?;
+        if !job.exclude_inputs.is_empty() {
+            let omit: BTreeSet<_> = job.exclude_inputs.iter().collect();
+            for path in &omit {
+                ensure!(
+                    files.binary_search_by(|b| b.entry.path.cmp(*path)).is_ok(),
+                    "exclude_inputs must match a selected regular file: {path:?}"
+                );
+            }
+            files.retain(|b| !omit.contains(&b.entry.path));
+            ensure!(!files.is_empty(), "exclude_inputs removed every input");
+        }
+        Ok(files)
+    }
+
     // Share selections only within this pipeline and immutable Git revision.
     fn selections<'r, 'p>(
         &'r self,
         pipeline: &'p Pipeline,
-    ) -> Result<BTreeMap<&'p [String], Inputs<'r>>> {
+    ) -> Result<BTreeMap<Selectors<'p>, Inputs<'r>>> {
         let mut selected = BTreeMap::new();
         for (name, job) in &pipeline.jobs {
-            let inputs = match selected.entry(job.inputs.as_slice()) {
+            let inputs = match selected.entry(job.selectors()) {
                 btree_map::Entry::Vacant(slot) => slot.insert(Inputs {
-                    blobs: self
-                        .select(&job.inputs)
-                        .with_context(|| format!("job {name}"))?,
+                    blobs: self.project(job).with_context(|| format!("job {name}"))?,
                     root: OnceLock::new(),
                 }),
                 btree_map::Entry::Occupied(slot) => slot.into_mut(),
@@ -803,7 +839,7 @@ fn plan(
     for n in pipeline.order()? {
         let job = &pipeline.jobs[n];
         let vm = options.executor(job, vm)?;
-        let inputs = &selected[job.inputs.as_slice()];
+        let inputs = &selected[&job.selectors()];
         let missing: Vec<_> = job
             .needs
             .iter()
@@ -1011,7 +1047,7 @@ impl Run<'_> {
             pipeline
                 .jobs
                 .values()
-                .map(|job| selected[job.inputs.as_slice()].blobs.as_slice())
+                .map(|job| selected[&job.selectors()].blobs.as_slice())
                 .collect(),
         )?;
         let report_file = self
@@ -1069,7 +1105,7 @@ impl Run<'_> {
                     };
                     visited.insert(next);
                     let job = &pipeline.jobs[next];
-                    let inputs = &selected[job.inputs.as_slice()];
+                    let inputs = &selected[&job.selectors()];
                     let prior = blocked.remove(next);
                     let waited = prior.is_some();
                     let item = match prior {
@@ -1144,7 +1180,7 @@ impl Run<'_> {
                     }];
                     if self.options.batch_helper.is_some() && job.batch_group.is_some() {
                         let peers = planner.peers(choice, &waiting, |name, other| {
-                            let inputs = &selected[other.inputs.as_slice()];
+                            let inputs = &selected[&other.selectors()];
                             let probe = adaptive::probe(self, name, other, inputs, &done)?;
                             Ok(probe
                                 .lookup(self.state, self.options.shared, &inputs.blobs, true)?
@@ -1156,7 +1192,7 @@ impl Run<'_> {
                                 continue;
                             }
                             let other = &pipeline.jobs[name];
-                            let inputs = &selected[other.inputs.as_slice()];
+                            let inputs = &selected[&other.selectors()];
                             let item = adaptive::probe(self, name, other, inputs, &done)?;
                             let Some(lock) = try_cache_lock(self.state, &item.key)? else {
                                 continue;
@@ -1569,10 +1605,12 @@ fn cli() -> Result<()> {
         let new = repo.select(&[".".into()])?;
         let mut jobs = BTreeMap::new();
         for (name, job) in &pipeline.jobs {
-            let selected = repo.select(&job.inputs)?;
+            let selected = repo.project(job).with_context(|| format!("job {name}"))?;
+            let omit: BTreeSet<_> = job.exclude_inputs.iter().collect();
             let previous: Vec<_> = old
                 .iter()
                 .copied()
+                .filter(|b| !omit.contains(&b.entry.path))
                 .filter(|b| {
                     job.inputs.iter().any(|p| {
                         p == "."
@@ -1792,6 +1830,95 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn exact_exclusions_project_the_same_files_for_keys_and_guests() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = root.path();
+        git(p, &["init", "-q"])?;
+        fs::create_dir(p.join("lib"))?;
+        fs::write(p.join("lib/a"), "production")?;
+        fs::write(p.join("lib/a.test"), "first")?;
+        git(p, &["add", "lib"])?;
+        let commit = || {
+            git(
+                p,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qam",
+                    "edit",
+                ],
+            )
+        };
+        commit()?;
+        let pipeline = Pipeline::from_file(
+            "ci.yaml",
+            r#"
+tasks:
+  build:
+    run: "cat lib/a"
+    inputs: [lib]
+    exclude_inputs: [lib/a.test]
+    cache: true
+  suite:
+    run: "cat lib/a.test"
+    inputs: [lib]
+    cache: true
+"#,
+        )?;
+        let keys = || -> Result<_> {
+            let repo = Repository::open(p, "HEAD")?;
+            let selected = repo.selections(&pipeline)?;
+            assert_eq!(selected.len(), 2);
+            let mut keys = BTreeMap::new();
+            for (name, job) in &pipeline.jobs {
+                let input = &selected[&job.selectors()];
+                if name == "build" {
+                    let files = transfer_files(&input.blobs, &BTreeMap::new(), &[])?;
+                    assert_eq!(files.len(), 1);
+                    assert_eq!(files[0].0.path, "src/lib/a");
+                }
+                keys.insert(
+                    name.clone(),
+                    cache_key(name, job, "vm", None, input, &BTreeMap::new())?,
+                );
+            }
+            Ok(keys)
+        };
+        let base = keys()?;
+        fs::write(p.join("lib/a.test"), "edited title")?;
+        commit()?;
+        let partial = keys()?;
+        assert_eq!(base["build"], partial["build"]);
+        assert_ne!(base["suite"], partial["suite"]);
+        fs::write(p.join("lib/a"), "production edit")?;
+        commit()?;
+        let runtime = keys()?;
+        assert_ne!(partial["build"], runtime["build"]);
+        assert_ne!(partial["suite"], runtime["suite"]);
+        let repo = Repository::open(p, "HEAD")?;
+        for excluded in [
+            "['.']",
+            "['../a']",
+            "['lib']",
+            "['lib/a','lib/a']",
+            "['lib/missing']",
+            "['lib/a','lib/a.test']",
+        ] {
+            let text =
+                format!("[jobs.x]\ninputs=['lib']\ncommand='true'\nexclude_inputs={excluded}");
+            assert!(
+                Pipeline::parse(&text)
+                    .and_then(|p| repo.selections(&p).map(|_| ()))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn cache_skips_executor_and_tracks_selected_blobs_and_dependencies() -> Result<()> {
         let repo = tempfile::tempdir()?;
         let p = repo.path();
@@ -1957,7 +2084,7 @@ archive='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
         )?;
         let selected = repo.selections(&pipeline)?;
         assert_eq!(selected.len(), 1);
-        let inputs = &selected[pipeline.jobs["a"].inputs.as_slice()];
+        let inputs = &selected[&pipeline.jobs["a"].selectors()];
         let key = |n: &str| {
             cache_key(
                 n,
@@ -1977,7 +2104,7 @@ archive='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
             key("b")?,
             "d58fa05707ad5aec4f3c212f416e74593df4e1e47826ae32be9aaf968af0922d"
         );
-        let second = &selected[pipeline.jobs["b"].inputs.as_slice()];
+        let second = &selected[&pipeline.jobs["b"].selectors()];
         assert!(std::ptr::eq(inputs, second));
         assert_eq!(second.root.get().unwrap(), &merkle::root(&inputs.blobs));
         Ok(())
@@ -2017,7 +2144,7 @@ auto_inputs=true",
         assert_eq!(receive.try_recv()?, trace::command("read-a"));
 
         let selected = repo.selections(&pipeline)?;
-        let inputs = &selected[job.inputs.as_slice()];
+        let inputs = &selected[&job.selectors()];
         let item = Prepared::new(
             "observe",
             job,

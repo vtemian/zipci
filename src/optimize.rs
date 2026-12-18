@@ -210,7 +210,9 @@ fn review(
     for path in candidates {
         if tracked(repo, path) {
             hints.suggested_inputs.insert(path.to_owned());
-            if !covered(&job.inputs, path) && !covered(&hints.missing_inputs, path) {
+            if (!covered(&job.inputs, path) || job.exclude_inputs.iter().any(|e| e == path))
+                && !covered(&hints.missing_inputs, path)
+            {
                 hints.missing_inputs.push(path.to_owned());
             }
         }
@@ -373,6 +375,13 @@ fn optimize(args: Vec<String>) -> Result<Report> {
         }
         let hints = review(&repo, &pipeline, &members, name, job);
         if report.applied_hints {
+            ensure!(
+                !hints
+                    .missing_inputs
+                    .iter()
+                    .any(|p| job.exclude_inputs.contains(p)),
+                "{name}: a suggested input is explicitly excluded, review exclude_inputs"
+            );
             job.inputs.extend(hints.missing_inputs.iter().cloned());
             job.needs.extend(hints.missing_needs.iter().cloned());
         }
