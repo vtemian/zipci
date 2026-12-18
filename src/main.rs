@@ -1,4 +1,6 @@
+mod adaptive;
 mod agent;
+mod batch_guest;
 mod benchmark;
 mod blob_cache;
 mod cases;
@@ -68,6 +70,8 @@ struct Job {
     slots: usize,
     #[serde(default)]
     priority: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    batch_group: Option<String>,
     #[serde(default)]
     auto_inputs: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -145,6 +149,16 @@ impl Pipeline {
                 j.content_only.is_empty() || j.auto_inputs,
                 "{name}: content_only requires auto_inputs=true"
             );
+            if let Some(group) = &j.batch_group {
+                ensure!(
+                    name_ok(group) && j.cache && j.slots == 1,
+                    "{name}: batch_group needs a valid group name, cache=true and one slot"
+                );
+                ensure!(
+                    !j.bundles.contains_key("batch-runner"),
+                    "{name}: batch-runner is reserved"
+                );
+            }
             let mut reviewed = BTreeSet::new();
             for path in &j.content_only {
                 ensure!(
@@ -434,15 +448,13 @@ enum Source<'a> {
     File(PathBuf),
     Observer(&'a [u8]),
 }
-fn transfer(
-    repo: &Repository,
-    selected: blob_cache::Selection<'_>,
+fn transfer_files<'a>(
+    blobs: &[&'a Blob],
     needs: &BTreeMap<String, Product>,
-    extra: &[(Entry, Source<'_>)],
-    s: &mut dyn Write,
-) -> Result<()> {
+    extra: &[(Entry, Source<'a>)],
+) -> Result<Vec<(Entry, Source<'a>)>> {
     let mut files = extra.to_vec();
-    for blob in selected.blobs {
+    for blob in blobs {
         let mut entry = blob.entry.clone();
         entry.path = format!("src/{}", entry.path);
         files.push((entry, Source::Git(blob)));
@@ -455,6 +467,17 @@ fn transfer(
         }
     }
     files.sort_by(|a, b| a.0.path.cmp(&b.0.path));
+    Ok(files)
+}
+
+fn transfer(
+    repo: &Repository,
+    selected: blob_cache::Selection<'_, '_>,
+    needs: &BTreeMap<String, Product>,
+    extra: &[(Entry, Source<'_>)],
+    s: &mut dyn Write,
+) -> Result<()> {
+    let files = transfer_files(selected.blobs, needs, extra)?;
     let entries: Vec<_> = files.iter().map(|(e, _)| e.clone()).collect();
     wire::validate_entries(&entries)?;
     benchmark::sent(&entries);
@@ -546,6 +569,7 @@ fn cache_read(p: &Path) -> Result<Option<Product>> {
 #[derive(Clone, Copy, Default)]
 struct Options<'a> {
     observer: Option<&'a trace::Observer>,
+    batch_helper: Option<&'a trace::Observer>,
     shared: Option<&'a Path>,
     bundles: Option<&'a Path>,
     report: Option<&'a Path>,
@@ -857,20 +881,20 @@ impl Run<'_> {
         &self,
         n: &str,
         job: &Job,
-        selected: blob_cache::Selection<'_>,
+        selected: blob_cache::Selection<'_, '_>,
         item: Prepared,
         _lock: Option<File>,
         worker: Option<&workers::Worker>,
     ) -> Result<Product> {
         let t = Instant::now();
-        let cache_dir = item.path(self.state);
+
         let extras = self.options.extras(job)?;
         let command = if job.auto_inputs {
             trace::command(&job.command)
         } else {
             job.command.clone()
         };
-        let deps = item.deps;
+        let deps = &item.deps;
         eprintln!("{n}: start");
         let stage = tempfile::Builder::new()
             .prefix("job-")
@@ -879,7 +903,7 @@ impl Run<'_> {
         fs::create_dir(&output)?;
         let executor = self.options.executor(job, self.vm)?;
         let timeout = Duration::from_secs(job.timeout_secs);
-        let mut send = |s: &mut dyn Write| transfer(self.repo, selected, &deps, &extras, s);
+        let mut send = |s: &mut dyn Write| transfer(self.repo, selected, deps, &extras, s);
         let reply = if let Some(w) = worker {
             eprintln!("{n}: worker {}", w.name);
             w.bind(job.profile.as_deref(), executor.identity())
@@ -888,6 +912,33 @@ impl Run<'_> {
         } else {
             executor.execute(&command, timeout, &output, &mut |s| send(s))?
         };
+        self.finish(
+            n,
+            job,
+            selected,
+            &item,
+            adaptive::Delivered {
+                reply,
+                output,
+                duration: t.elapsed(),
+            },
+        )
+    }
+
+    fn finish(
+        &self,
+        n: &str,
+        job: &Job,
+        selected: blob_cache::Selection<'_, '_>,
+        item: &Prepared,
+        delivery: adaptive::Delivered,
+    ) -> Result<Product> {
+        let adaptive::Delivered {
+            reply,
+            output,
+            duration,
+        } = delivery;
+        let cache_dir = item.path(self.state);
         let log: String = reply
             .log
             .chars()
@@ -949,8 +1000,8 @@ impl Run<'_> {
                 eprintln!("{n}: incomplete observation, using exact key only");
             }
         }
-        history::record(self.state, n, t.elapsed());
-        eprintln!("{n}: success in {:.3}s", t.elapsed().as_secs_f64());
+        history::record(self.state, n, duration);
+        eprintln!("{n}: success in {:.3}s", duration.as_secs_f64());
         Ok(persisted)
     }
 
@@ -988,6 +1039,9 @@ impl Run<'_> {
             let mut failed = None;
             let mut blocked = BTreeMap::<&String, Prepared>::new();
             let mut launched = 0;
+            let mut executor_calls = 0usize;
+            let mut batches = 0usize;
+            let mut planner = adaptive::Planner::new(pipeline, max);
             let mut shared = 0;
             let mut observed = 0;
             let mut coalesced = 0;
@@ -1080,28 +1134,97 @@ impl Run<'_> {
                         explain::Finding::simple("disabled")
                     };
                     explanation.announce(next);
+                    let mut tasks = vec![adaptive::Ticket {
+                        name: next,
+                        job,
+                        selected: blobs.select(&inputs.blobs),
+                        item,
+                        lock,
+                        reason: explanation,
+                    }];
+                    if self.options.batch_helper.is_some() && job.batch_group.is_some() {
+                        let peers = planner.peers(choice, &waiting, |name, other| {
+                            let inputs = &selected[other.inputs.as_slice()];
+                            let probe = adaptive::probe(self, name, other, inputs, &done)?;
+                            Ok(probe
+                                .lookup(self.state, self.options.shared, &inputs.blobs, true)?
+                                .is_none())
+                        })?;
+                        for candidate in peers {
+                            let name = candidate.1;
+                            if blocked.contains_key(name) {
+                                continue;
+                            }
+                            let other = &pipeline.jobs[name];
+                            let inputs = &selected[other.inputs.as_slice()];
+                            let item = adaptive::probe(self, name, other, inputs, &done)?;
+                            let Some(lock) = try_cache_lock(self.state, &item.key)? else {
+                                continue;
+                            };
+                            // A concurrent run may have published between the
+                            // dry probe and acquiring this member's key lock.
+                            if item
+                                .lookup(self.state, self.options.shared, &inputs.blobs, false)?
+                                .is_some()
+                            {
+                                continue;
+                            }
+                            let reason = explanations.miss(
+                                name,
+                                other,
+                                self.options.executor(other, self.vm)?,
+                                inputs,
+                                &item,
+                            );
+                            waiting.remove(&candidate);
+                            tasks.push(adaptive::Ticket {
+                                name,
+                                job: other,
+                                selected: blobs.select(&inputs.blobs),
+                                item,
+                                lock: Some(lock),
+                                reason,
+                            });
+                        }
+                    }
+                    let batch = self.prepare_batch(&tasks)?;
+                    if batch.is_none() {
+                        // A union can exceed the wire budget even when its
+                        // members fit individually. Release their key locks.
+                        for peer in tasks.drain(1..) {
+                            waiting.insert((
+                                std::cmp::Reverse((peer.job.priority, ranks[peer.name])),
+                                peer.name,
+                            ));
+                        }
+                    }
+                    for peer in &tasks[1..] {
+                        peer.reason.announce(peer.name);
+                    }
                     let send = send.clone();
                     let worker = capacity.reserve(index, job.slots);
+                    let size = tasks.len();
+                    launched += size;
+                    executor_calls += 1;
+                    let id = executor_calls;
+                    if size > 1 {
+                        batches += 1;
+                        eprintln!("batch {id}: {size} jobs, one guest");
+                    }
                     scope.spawn(move || {
                         let scheduled = started.elapsed();
-                        let result = self
-                            .job(next, job, blobs.select(&inputs.blobs), item, lock, worker)
-                            .with_context(|| format!("job {next}"));
-                        if result.is_ok() {
-                            explanation.save();
-                        }
+                        let group = self.dispatch(tasks, worker, batch);
                         let _ = send.send((
-                            next,
-                            result,
-                            explanation,
+                            group,
                             scheduled,
                             started.elapsed(),
                             index,
                             worker.map(|w| w.name.as_str()),
+                            job.slots,
+                            id,
                         ));
                     });
                     occupied += job.slots.min(max);
-                    launched += 1;
                 }
                 if occupied == 0 {
                     if failed.is_none() && !blocked.is_empty() {
@@ -1110,7 +1233,7 @@ impl Run<'_> {
                     }
                     break;
                 }
-                let (name, result, explanation, begin, end, index, worker) =
+                let (group, begin, end, index, worker, slots, id) =
                     if occupied < max && !blocked.is_empty() && failed.is_none() {
                         match receive.recv_timeout(RETRY) {
                             Err(mpsc::RecvTimeoutError::Timeout) => continue,
@@ -1119,33 +1242,56 @@ impl Run<'_> {
                     } else {
                         receive.recv()?
                     };
-                occupied -= pipeline.jobs[name].slots.min(max);
-                capacity.release(index, pipeline.jobs[name].slots);
-                let mut row = serde_json::json!({
-                    "status": if result.is_ok() {"executed"} else {"failed"},
-                    "cache_explanation": explanation,
-                    "start_ms": begin.as_millis(),
-                    "elapsed_ms": (end-begin).as_millis(),
-                    "digest": result.as_ref().ok().map(|p|&p.digest)
-                });
-                if let Some(worker) = worker {
-                    row["worker"] = worker.into();
-                }
-                report.insert(name.clone(), row);
-                match result {
-                    Ok(product) => {
-                        done.insert(name.clone(), product);
+                occupied -= slots.min(max);
+                capacity.release(index, slots);
+                let size = group.len();
+                let mut offset = begin;
+                for adaptive::Completed {
+                    name,
+                    result,
+                    reason: explanation,
+                    duration,
+                } in group
+                {
+                    if result.is_ok() {
+                        explanation.save();
                     }
-                    Err(e) if failed.is_none() => {
-                        failed = Some(e);
+                    let result = result.with_context(|| format!("job {name}"));
+                    let mut row = serde_json::json!({
+                        "status": if result.is_ok() {"executed"} else {"failed"},
+                        "cache_explanation": explanation,
+                        "start_ms": begin.as_millis(),
+                        "elapsed_ms": (end-begin).as_millis(),
+                        "digest": result.as_ref().ok().map(|p|&p.digest)
+                    });
+                    if size > 1 {
+                        row["batch_id"] = id.into();
+                        row["batch_size"] = size.into();
+                        row["batch_elapsed_ms"] = serde_json::json!((end - begin).as_millis());
+                        row["start_ms"] = serde_json::json!(offset.as_millis());
+                        row["elapsed_ms"] = serde_json::json!(duration.as_millis());
+                        offset += duration;
                     }
-                    Err(e) => eprintln!("{e:#}"),
+                    if let Some(worker) = worker {
+                        row["worker"] = worker.into();
+                    }
+                    report.insert(name.clone(), row);
+                    match result {
+                        Ok(product) => {
+                            done.insert(name.clone(), product);
+                        }
+                        Err(e) if failed.is_none() => {
+                            failed = Some(e);
+                        }
+                        Err(e) => eprintln!("{e:#}"),
+                    }
                 }
             }
             blobs.report();
             if report_file.is_some() || self.options.print_json {
                 let mut summary = serde_json::json!({
                     "commit":self.repo.commit,"jobs":report,"executed":launched,
+                    "executor_calls":executor_calls,"batches":batches,
                     "hits":report.len()-launched,"shared_hits":shared,"observed_hits":observed,
                     "waited_hits":coalesced,"elapsed_ms":started.elapsed().as_millis(),
                     "passed":failed.is_none() && done.len()==pipeline.jobs.len()
@@ -1211,7 +1357,7 @@ Pipeline commands accept --pipeline FILE, --target JOB, --repo DIR and --rev COM
 For local execution use --profile FILE in place of --connection NAME.
 For a worker pool use --profile FILE and --workers FILE.
 Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
---profiles DIR and --observer FILE.";
+--profiles DIR, --observer FILE and --batch-helper LINUX_ZIPCI.";
 
 const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
@@ -1294,6 +1440,10 @@ fn cli() -> Result<()> {
     if action == "listen" {
         return hook::listen(args);
     }
+    if action == "batch-guest" {
+        ensure!(args.next().is_none(), "batch-guest takes no arguments");
+        return batch_guest::guest();
+    }
     if action == "observe" {
         let command = args.next().context("missing job command")?;
         ensure!(args.next().is_none(), "unexpected arguments");
@@ -1364,6 +1514,7 @@ fn cli() -> Result<()> {
                     | "--shared-cache"
                     | "--bundles"
                     | "--observer"
+                    | "--batch-helper"
                     | "--report"
                     | "--base"
             ),
@@ -1517,7 +1668,19 @@ fn cli() -> Result<()> {
     } else {
         None
     };
+    // The guest needs an executable for its own architecture. On other
+    // platforms an explicit Linux helper opts in. Without it run standalone.
+    let helper = cfg.get("--batch-helper").map(Path::new);
+    let batch_helper = if action == "run"
+        && pipeline.jobs.values().any(|j| j.batch_group.is_some())
+        && (helper.is_some() || setup_server::static_elf(&std::env::current_exe()?)?)
+    {
+        Some(trace::Observer::load(helper).context("loading batch helper")?)
+    } else {
+        None
+    };
     let options = Options {
+        batch_helper: batch_helper.as_ref(),
         observer: observer.as_ref(),
         profiles: Some(&profiles),
         pool: pool.as_ref(),

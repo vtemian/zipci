@@ -48,9 +48,36 @@ The [shared fixtures example](../examples/shared-fixtures/zipci.toml) generates 
 
 `--jobs` sets a slot budget of 1–64, default 2. A job costs one slot unless it sets `slots`. A larger job can take the entire budget. The scheduler prefers higher `priority`, then the longest estimated remaining chain of dependent jobs. It learns durations from successful executions in local state. Unknown durations appear as `estimate_ms: 0` in plans. Scheduling hints leave cache keys unchanged and provide no resource isolation.
 
+### Share a guest across short jobs
+
+Set `batch_group = "unit"` on each compatible job or suite to opt in. This works best for many short tests with overlapping inputs.
+
+```toml
+[jobs.parser]
+cache = true
+batch_group = "unit"
+inputs = ["src", "tests/parser.sh"]
+command = "sh tests/parser.sh"
+
+[jobs.writer]
+cache = true
+batch_group = "unit"
+inputs = ["src", "tests/writer.sh"]
+command = "sh tests/writer.sh"
+```
+
+ZipCI checks each cache entry first. With one slot and two misses, this example uses one guest. With two free slots, the jobs run in parallel. Editing only `tests/parser.sh` reruns just the parser. An unchanged replay starts no VM.
+
+- Only cacheable, single-slot jobs with no downstream consumers can share a guest. They must have the same group, dependencies, profile, bundles and input observation mode. Each group uses one slot per active guest.
+- ZipCI adapts to remaining misses and the slot budget. It runs up to six jobs in sequence per guest, aiming to keep two waves available for parallel work. It uses local history to avoid grouping more than a minute of estimated work. Oversized input sets fall back to individual launches.
+- Each job keeps its own inputs, cache key, time limit, log, outputs and result. A failed command does not invalidate successful siblings. An incomplete guest response fails the batch. ZipCI never retries a partially executed batch on its own. See [benchmark counters](benchmarks.md) to compare physical launches with logical jobs.
+- A static x86-64 Linux ZipCI can act as its own guest helper. Other clients run jobs individually unless you pass `--batch-helper FILE` with a trusted, matching static Linux build to `run` or `benchmark`.
+
+**Use only trusted, independent jobs.** The helper creates fresh workspaces, dependency copies, home and temporary directories. The guest filesystem, services and absolute paths remain shared. Jobs must tolerate a private `TMPDIR` and changing paths. Avoid jobs that leave background work, use shared databases or depend on VM state. Budget guest space for the input union, one working copy, the helper, logs and all outputs. The input and output transfers each have a 2 GiB limit for the entire batch. Compare test counts and output digests against individual launches before enabling a group.
+
 ## Cache individual tests
 
-Use `cases` for named tests or `discover` for tracked test files. Each member gets a separate cache entry, workspace and result. A miss restores one VM. Choose cases for expensive, independently runnable tests. When setup dominates, keep related tests in the same file or shard.
+Use `cases` for named tests or `discover` for tracked test files. Each member gets a separate cache entry, workspace and result. By default each miss restores a separate VM. Choose cases for expensive, independently runnable tests. When setup dominates, keep related tests in the same file or shard.
 
 ```toml
 [jobs.unit]

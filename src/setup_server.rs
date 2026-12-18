@@ -210,7 +210,7 @@ fn install_runtime(root: &Path, runtime: &Runtime) -> Result<()> {
 
 // Keep the guest agent and BusyBox static. Check ELF64 headers without running
 // either guest executable on the host or depending on binutils.
-fn static_elf(path: &Path) -> Result<bool> {
+pub(crate) fn static_elf(path: &Path) -> Result<bool> {
     let file = File::open(path)?;
     let mut hdr = [0; 64];
     file.read_exact_at(&mut hdr, 0)?;

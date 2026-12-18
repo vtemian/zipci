@@ -30,9 +30,9 @@ pub(crate) struct Cache<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Selection<'a> {
-    pub blobs: &'a [&'a Blob],
-    pub cache: &'a Cache<'a>,
+pub(crate) struct Selection<'s, 'a> {
+    pub blobs: &'s [&'s Blob],
+    pub cache: &'s Cache<'a>,
 }
 
 impl<'a> Cache<'a> {
@@ -51,7 +51,7 @@ impl<'a> Cache<'a> {
         })
     }
 
-    pub fn select(&'a self, blobs: &'a [&'a Blob]) -> Selection<'a> {
+    pub fn select<'s>(&'s self, blobs: &'s [&'s Blob]) -> Selection<'s, 'a> {
         Selection { blobs, cache: self }
     }
 

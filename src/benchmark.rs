@@ -63,7 +63,8 @@ pub fn add_metrics(summary: &mut Value) {
 const HELP: &str = r#"zipci client benchmark (--profile FILE [--workers FILE] | --connection NAME)
                        [--allow-remote] [--example | --repo DIR --rev BASE --change REV ...]
                        [--target JOB] [--jobs N] [--pipeline FILE] [--profiles DIR]
-                       [--observer FILE] [--bundles DIR] [--trials N] [--json]
+                       [--observer FILE] [--bundles DIR] [--batch-helper FILE]
+                       [--trials N] [--json]
                        [--hardware DESCRIPTION] [--toolchain FILE]
                        [--hourly-usd RATE --utilization FRACTION]
 zipci client benchmark --from ZIPCI.json --compare PROVIDER.json [--compare FILE ...] [--json]
@@ -91,9 +92,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--example" | "--allow-remote" | "--json" => String::new(),
             "--rev" | "--change" | "--repo" | "--pipeline" | "--target" | "--observer"
-            | "--bundles" | "--profile" | "--profiles" | "--workers" | "--connection"
-            | "--trials" | "--jobs" | "--toolchain" | "--hardware" | "--from" | "--compare"
-            | "--hourly-usd" | "--utilization" => {
+            | "--bundles" | "--batch-helper" | "--profile" | "--profiles" | "--workers"
+            | "--connection" | "--trials" | "--jobs" | "--toolchain" | "--hardware" | "--from"
+            | "--compare" | "--hourly-usd" | "--utilization" => {
                 args.next().with_context(|| format!("{k} needs a value"))?
             }
             _ => bail!("unknown benchmark flag {k}"),
@@ -268,6 +269,8 @@ struct Runner {
     elapsed_ms: u64,
     executed: usize,
     hits: usize,
+    executor_calls: usize,
+    batches: usize,
     jobs: BTreeMap<String, JobTiming>,
     benchmark: Metrics,
 }
@@ -286,6 +289,12 @@ struct JobTiming {
     start_ms: Option<u64>,
     #[serde(default)]
     queue_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_id: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_size: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch_elapsed_ms: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -299,6 +308,11 @@ struct Sample {
     jobs: BTreeMap<String, JobTiming>,
     executed: usize,
     hits: usize,
+    // Version 1 reports written before adaptive execution omit both fields.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    executor_calls: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batches: Option<usize>,
     scheduler_ms: u64,
     critical_path_ms: u64,
     local_cpu_ms: f64,
@@ -420,6 +434,8 @@ fn timed(
         jobs: result.jobs,
         executed: result.executed,
         hits: result.hits,
+        executor_calls: Some(result.executor_calls),
+        batches: Some(result.batches),
         scheduler_ms: result.elapsed_ms,
         critical_path_ms: path.into_values().max().unwrap_or(0),
         input_bytes: metrics.input_bytes,
@@ -654,6 +670,43 @@ fn hex(s: &str, len: usize) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+// One executor call may run several jobs. Only complete, internally
+// consistent memberships can justify fewer VM starts than executed jobs.
+fn validate_dispatches(sample: &Sample) -> Result<usize> {
+    let mut groups = BTreeMap::new();
+    let mut singles = 0;
+    for job in sample.jobs.values() {
+        match (job.batch_id, job.batch_size) {
+            (None, None) if job.batch_elapsed_ms.is_none() => {
+                singles += usize::from(job.status == "executed")
+            }
+            (Some(id), Some(size @ 2..=8)) if job.status == "executed" => {
+                let (expected, elapsed, seen) =
+                    groups.entry(id).or_insert((size, job.batch_elapsed_ms, 0));
+                ensure!(
+                    *expected == size && *elapsed == job.batch_elapsed_ms,
+                    "conflicting batch metadata"
+                );
+                *seen += 1;
+            }
+            _ => bail!("invalid batch membership"),
+        }
+    }
+    let calls = singles + groups.len();
+    ensure!(
+        groups
+            .iter()
+            .all(|(id, (expected, _, seen))| (1..=calls).contains(id) && expected == seen),
+        "invalid batch ID or incomplete batch"
+    );
+    match (sample.executor_calls, sample.batches) {
+        (None, None) if groups.is_empty() => (),
+        (Some(n), Some(b)) if n == calls && b == groups.len() => (),
+        _ => bail!("inconsistent executor call or batch count"),
+    }
+    Ok(calls)
+}
+
 fn validate(report: &Report) -> Result<()> {
     let count = report.revisions.len();
     ensure!(
@@ -693,6 +746,7 @@ fn validate(report: &Report) -> Result<()> {
             "incomplete or inconsistent ZipCI sample {}",
             i + 1
         );
+        let calls = validate_dispatches(s)? as u64;
         ensure!(
             if s.executed == 0 {
                 s.vm_launches == Some(0) && s.input_bytes == 0 && s.output_bytes == 0
@@ -700,7 +754,7 @@ fn validate(report: &Report) -> Result<()> {
                 s.vm_launches.is_none() && s.vm_setup_ms.is_none()
             } else {
                 s.vm_launches
-                    .is_some_and(|n| (s.executed as u64..=4 * s.executed as u64).contains(&n))
+                    .is_some_and(|n| (calls..=4 * calls).contains(&n))
             },
             "inconsistent VM metrics"
         );
@@ -752,6 +806,18 @@ fn summary(report: &Report) -> Vec<Value> {
             row["phase"] = json!(phase);
             row["executed"] = json!(samples.iter().map(|s| s.executed).sum::<usize>());
             row["hits"] = json!(samples.iter().map(|s| s.hits).sum::<usize>());
+            row["executor_calls"] = json!(
+                samples
+                    .iter()
+                    .map(|s| s.executor_calls.unwrap_or(s.executed))
+                    .sum::<usize>()
+            );
+            row["batches"] = json!(
+                samples
+                    .iter()
+                    .map(|s| s.batches.unwrap_or(0))
+                    .sum::<usize>()
+            );
             row["vm_launches"] = json!(samples.iter().map(|s| s.vm_launches).sum::<Option<u64>>());
             row
         })
@@ -849,6 +915,12 @@ fn print_report(report: &Value) {
                 .as_u64()
                 .map_or_else(|| "unknown".into(), |n| n.to_string())
         );
+        if row["batches"].as_u64().unwrap() > 0 {
+            println!(
+                "  {} executor calls including {} batches",
+                row["executor_calls"], row["batches"]
+            );
+        }
         for provider in ["github-actions", "rwx"] {
             if let Some(ratio) = row[provider]["provider_over_zipci"].as_f64() {
                 println!(
@@ -861,5 +933,112 @@ fn print_report(report: &Value) {
     println!("Job and VM counts are totals across trials. Use --json for individual samples.");
     if let Some(source) = report["source"].as_str() {
         println!("{source}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn report() -> Report {
+        let commit = "a".repeat(40);
+        let digest = "b".repeat(64);
+        let sample = |phase: &str, warm: bool| {
+            let job = json!({"status":if warm {"hit"} else {"executed"},
+                "digest":digest,"elapsed_ms":1});
+            let jobs = json!({"a":job,"b":job,"c":job});
+            let output = outputs(&serde_json::from_value(jobs.clone()).unwrap()).unwrap();
+            json!({
+                "trial":1,"phase":phase,"commit":commit,"passed":true,"wall_ms":5.0,
+                "output_sha256":output,"jobs":jobs,
+                "executed":if warm {0} else {3},"hits":if warm {3} else {0},
+                "scheduler_ms":4,"critical_path_ms":1,"local_cpu_ms":1.0,
+                "input_bytes":0,"output_bytes":0,"vm_launches":if warm {0} else {3},"vm_setup_ms":0.0
+            })
+        };
+        serde_json::from_value(json!({
+            "version":1,"provider":"zipci","zipci_version":"0.2.0","workload_sha256":digest,
+            "snapshot_sha256":{"":digest},"trials":1,"revisions":[commit],"jobs":2,"remote":false,
+            "samples":[sample("cold",false),sample("warm",true)]
+        }))
+        .unwrap()
+    }
+
+    fn grouped() -> Report {
+        let mut r = report();
+        let cold = &mut r.samples[0];
+        for name in ["a", "b"] {
+            let j = cold.jobs.get_mut(name).unwrap();
+            j.batch_id = Some(2);
+            j.batch_size = Some(2);
+            j.batch_elapsed_ms = Some(3);
+        }
+        cold.vm_launches = Some(2);
+        cold.executor_calls = Some(2);
+        cold.batches = Some(1);
+        r.samples[1].executor_calls = Some(0);
+        r.samples[1].batches = Some(0);
+        r
+    }
+
+    #[test]
+    fn legacy_reports_still_require_a_launch_per_executed_job() -> Result<()> {
+        let mut r = report();
+        validate(&r)?;
+        let rows = summary(&r);
+        assert_eq!(rows[0]["executor_calls"], 3);
+        assert_eq!(rows[0]["batches"], 0);
+        r.samples[0].vm_launches = Some(2);
+        assert!(validate(&r).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grouped_reports_bound_retries_per_call_and_preserve_remote_unknowns() -> Result<()> {
+        let mut r = grouped();
+        validate(&r)?;
+        let rows = summary(&r);
+        assert_eq!(rows[0]["executed"], 3);
+        assert_eq!(rows[0]["executor_calls"], 2);
+        assert_eq!(rows[0]["batches"], 1);
+        assert_eq!(rows[1]["executor_calls"], 0);
+        for n in [1, 2, 3, 8, 9] {
+            r.samples[0].vm_launches = Some(n);
+            assert_eq!(validate(&r).is_ok(), (2..=8).contains(&n));
+        }
+        r.remote = true;
+        r.samples[0].vm_launches = None;
+        r.samples[0].vm_setup_ms = None;
+        validate(&r)
+    }
+
+    #[test]
+    fn incomplete_or_miscounted_memberships_cannot_reduce_launches() -> Result<()> {
+        let original = serde_json::to_value(grouped())?;
+        for (field, value) in [
+            ("0/batches", json!(0)),
+            ("0/executor_calls", json!(null)),
+            ("0/executor_calls", json!(1)),
+            ("0/jobs/a/batch_size", json!(null)),
+            ("0/jobs/a/batch_size", json!(1)),
+            ("0/jobs/a/batch_size", json!(3)),
+            ("0/jobs/a/batch_id", json!(1)),
+            ("0/jobs/a/batch_elapsed_ms", json!(4)),
+            ("1/executor_calls", json!(1)),
+        ] {
+            let mut bad = original.clone();
+            *bad.pointer_mut(&format!("/samples/{field}")).unwrap() = value;
+            assert!(validate(&serde_json::from_value(bad)?).is_err(), "{field}");
+        }
+        for (index, id, size) in [(0, 0, 2), (0, 3, 2), (0, 2, 3), (1, 1, 2)] {
+            let mut r = grouped();
+            for name in ["a", "b"] {
+                let j = r.samples[index].jobs.get_mut(name).unwrap();
+                j.batch_id = Some(id);
+                j.batch_size = Some(size);
+            }
+            assert!(validate(&r).is_err());
+        }
+        Ok(())
     }
 }

@@ -41,6 +41,7 @@ struct Task {
     slots: Option<usize>,
     priority: Option<u32>,
     auto_inputs: Option<bool>,
+    batch_group: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     content_only: Vec<String>,
     profile: Option<String>,
@@ -466,6 +467,7 @@ impl ActionJob {
             slots: None,
             priority: None,
             auto_inputs: None,
+            batch_group: None,
             content_only: vec![],
             profile: None,
             bundles: None,
