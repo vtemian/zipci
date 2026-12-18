@@ -1,4 +1,5 @@
 mod adaptive;
+mod affinity;
 mod agent;
 mod batch_guest;
 mod benchmark;
@@ -1476,6 +1477,7 @@ fn cli() -> Result<()> {
         return setup_server::run(args);
     }
     if action == "worker" {
+        affinity::configure()?;
         return remote::worker(args);
     }
     if action == "listen" {
@@ -1672,6 +1674,8 @@ fn cli() -> Result<()> {
         .transpose()?;
     if let Some(workers) = &pool {
         workers.check(&pipeline)?;
+    } else if action == "run" {
+        affinity::configure()?;
     }
     let max = cfg
         .get("--jobs")
