@@ -1,6 +1,6 @@
 use crate::wire::{self, Reply, Request};
 use anyhow::{Context, Result, bail, ensure};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File},
@@ -12,6 +12,24 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+
+// These optional fields are local to the VM protocol. Older snapshots
+// ignore the request flag and return a plain reply without measurements.
+#[derive(Serialize, Deserialize)]
+struct VmRequest {
+    #[serde(flatten)]
+    request: Request,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    benchmark: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct VmReply {
+    #[serde(flatten)]
+    reply: Reply,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    timings: Option<crate::benchmark::GuestTimings>,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,7 +265,9 @@ fn reflink(_: &Path, _: &Path) -> Result<()> {
 
 impl Executor for Profile {
     fn source_disk(&self) -> Option<&crate::source_disk::Disk> {
-        self.source_disk.as_ref()
+        self.source_disk
+            .as_ref()
+            .filter(|_| !crate::benchmark::force_inline())
     }
     fn identity(&self) -> &str {
         &self.cache_identity
@@ -358,13 +378,19 @@ impl Executor for Profile {
                 phase = RestorePhase::Submitted;
                 wire::send(
                     &mut s,
-                    &Request {
-                        version: wire::VERSION,
-                        command: command.into(),
+                    &VmRequest {
+                        request: Request {
+                            version: wire::VERSION,
+                            command: command.into(),
+                        },
+                        benchmark: crate::benchmark::enabled(),
                     },
                 )?;
                 send_inputs(&mut s)?;
-                let reply: Reply = wire::recv(&mut s)?;
+                let VmReply { reply, timings } = wire::recv(&mut s)?;
+                if let Some(t) = timings {
+                    crate::benchmark::record_guest(t);
+                }
                 if reply.code == 0 {
                     wire::receive_files(&mut s, out)?;
                 }
@@ -531,7 +557,7 @@ fn source_drive() -> Result<File> {
 
 #[cfg(any(target_os = "linux", test))]
 fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
-    let request: Request = wire::recv(s)?;
+    let VmRequest { request, benchmark } = wire::recv(s)?;
     ensure!(
         request.version == wire::VERSION,
         "guest protocol version mismatch"
@@ -543,9 +569,11 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     for d in [&src, &deps, &out] {
         fs::create_dir(d)?;
     }
-    crate::source_disk::receive(s, tmp.path(), source_drive)?;
+    let mut timings = benchmark.then(crate::benchmark::GuestTimings::default);
+    crate::source_disk::receive(s, tmp.path(), source_drive, timings.as_mut())?;
     let log_path = tmp.path().join("job.log");
     let log = File::create(&log_path)?;
+    let start = Instant::now();
     let status = Command::new("/bin/sh")
         .arg("-ec")
         .arg(request.command)
@@ -560,12 +588,18 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         .stdout(log.try_clone()?)
         .stderr(log)
         .status()?;
+    if let Some(t) = timings.as_mut() {
+        t.command = start.elapsed();
+    }
     let code = status.code().unwrap_or(1);
     wire::send(
         s,
-        &Reply {
-            code,
-            log: wire::limit_log(log_path)?,
+        &VmReply {
+            reply: Reply {
+                code,
+                log: wire::limit_log(log_path)?,
+            },
+            timings,
         },
     )?;
     if code == 0 {
@@ -600,6 +634,40 @@ mod tests {
         assert!(summary.source_disk().is_none());
         assert!(worker.source_disk().is_some());
         Ok(())
+    }
+
+    #[test]
+    fn guest_timings_are_opt_in_and_compatible_with_old_snapshots() -> Result<()> {
+        let request = Request {
+            version: wire::VERSION,
+            command: "true".into(),
+        };
+        let plain = serde_json::to_value(&request)?;
+        let legacy: VmRequest = serde_json::from_value(plain.clone())?;
+        assert!(!legacy.benchmark);
+        assert_eq!(serde_json::to_value(legacy)?, plain);
+        let old: VmReply = serde_json::from_value(json!({"code": 0, "log": ""}))?;
+        assert!(old.timings.is_none());
+
+        let (mut host, mut guest) = UnixStream::pair()?;
+        let worker = thread::spawn(move || guest_request(&mut guest));
+        wire::send(
+            &mut host,
+            &VmRequest {
+                request,
+                benchmark: true,
+            },
+        )?;
+        let inputs = tempfile::tempdir()?;
+        fs::write(inputs.path().join("input"), b"test")?;
+        wire::send_files(&mut host, inputs.path())?;
+        let reply: VmReply = wire::recv(&mut host)?;
+        assert_eq!(reply.reply.code, 0);
+        let t = reply.timings.unwrap();
+        assert!(t.command > Duration::ZERO && t.materialize > Duration::ZERO);
+        assert_eq!(t.verify, Duration::ZERO);
+        wire::receive_files(&mut host, tempfile::tempdir()?.path())?;
+        worker.join().unwrap()
     }
 
     #[test]

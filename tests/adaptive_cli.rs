@@ -179,6 +179,10 @@ fn cli() -> Result<PathBuf> {
 }
 
 fn run(root: &Path, phase: &str, success: bool) -> Result<Value> {
+    run_with_transport(root, phase, success, false)
+}
+
+fn run_with_transport(root: &Path, phase: &str, success: bool, inline: bool) -> Result<Value> {
     let cli = cli()?;
     let report = format!("{phase}.json");
     let launches = || {
@@ -192,6 +196,7 @@ fn run(root: &Path, phase: &str, success: bool) -> Result<Value> {
         .current_dir(root)
         .env("TEST_CLI", &cli)
         .env("ZIPCI_BENCHMARK_METRICS", "1")
+        .env("ZIPCI_BENCHMARK_INLINE", if inline { "1" } else { "0" })
         .args([
             "run",
             "--jobs",
@@ -199,7 +204,7 @@ fn run(root: &Path, phase: &str, success: bool) -> Result<Value> {
             "--profile",
             "profile",
             "--state",
-            "state",
+            if inline { "inline-state" } else { "state" },
             "--artifacts",
             phase,
             "--report",
@@ -499,6 +504,17 @@ fn shared_source_disk_projects_only_selected_files_across_runs() -> Result<()> {
         cold["benchmark"]["source_disk_bytes"],
         6 * cold["executor_calls"].as_u64().unwrap()
     );
+    let inline = run_with_transport(root, "inline-cold", true, true)?;
+    assert_eq!(inline["executed"], JOBS);
+    assert_eq!(inline["benchmark"]["source_disk_bytes"], 0);
+    assert_eq!(
+        inline["benchmark"]["input_bytes"],
+        cold["benchmark"]["input_bytes"].as_u64().unwrap()
+            + cold["benchmark"]["source_disk_bytes"].as_u64().unwrap()
+    );
+    for (name, job) in cold["jobs"].as_object().unwrap() {
+        assert_eq!(inline["jobs"][name]["digest"], job["digest"]);
+    }
     fs::write(root.join("parts/3"), "edited")?;
     git(root, &["commit", "-qam", "edit one file"])?;
     let diff = Command::new(cli()?)

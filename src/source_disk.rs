@@ -248,8 +248,9 @@ pub(crate) fn send(
 #[cfg(any(target_os = "linux", test))]
 mod guest {
     use super::*;
+    use crate::benchmark::GuestTimings;
     use anyhow::Context;
-    use std::{io, path::Path};
+    use std::{io, path::Path, time::Instant};
 
     #[derive(Deserialize)]
     #[serde(untagged)]
@@ -258,20 +259,67 @@ mod guest {
         Shared(Manifest),
     }
 
-    struct Checked<'a>(&'a mut File, Sha256);
+    struct Payload<'a, R> {
+        input: &'a mut R,
+        sha: Option<Sha256>,
+        timings: Option<&'a mut GuestTimings>,
+    }
 
-    impl Read for Checked<'_> {
+    impl<R: Read> Read for Payload<'_, R> {
         fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-            let n = self.0.read(buf)?;
-            self.1.update(&buf[..n]);
+            let start = self.timings.as_ref().map(|_| Instant::now());
+            let n = self.input.read(buf)?;
+            if let (Some(t), Some(start)) = (&mut self.timings, start) {
+                t.read += start.elapsed();
+            }
+            if let Some(sha) = &mut self.sha {
+                let start = self.timings.as_ref().map(|_| Instant::now());
+                sha.update(&buf[..n]);
+                if let (Some(t), Some(start)) = (&mut self.timings, start) {
+                    t.verify += start.elapsed();
+                }
+            }
             Ok(n)
         }
+    }
+
+    fn materialize(
+        input: &mut impl Read,
+        path: &Path,
+        e: &Entry,
+        hash: Option<&str>,
+        timings: Option<&mut GuestTimings>,
+    ) -> Result<()> {
+        let start = timings.as_ref().map(|t| (Instant::now(), t.read, t.verify));
+        let mut reader = Payload {
+            input,
+            sha: hash.map(|_| Sha256::new()),
+            timings,
+        };
+        wire::reader_to_file(&mut reader, path, e)?;
+        if let (Some(hash), Some(sha)) = (hash, reader.sha) {
+            let before = reader.timings.as_ref().map(|_| Instant::now());
+            ensure!(
+                format!("{:x}", sha.finalize()) == hash,
+                "corrupt source disk payload"
+            );
+            if let (Some(t), Some(before)) = (&mut reader.timings, before) {
+                t.verify += before.elapsed();
+            }
+        }
+        if let (Some(t), Some((start, read, verify))) = (reader.timings, start) {
+            t.materialize += start
+                .elapsed()
+                .saturating_sub((t.read - read) + (t.verify - verify));
+        }
+        Ok(())
     }
 
     pub(crate) fn receive(
         input: &mut impl Read,
         dest: &Path,
         open: impl FnOnce() -> Result<File>,
+        mut timings: Option<&mut GuestTimings>,
     ) -> Result<()> {
         let frame: Frame = wire::recv(input)?;
         let Manifest { entries, disk } = match frame {
@@ -303,14 +351,9 @@ mod guest {
             if let Some((_, offset, hash)) = refs.next_if(|(idx, _, _)| *idx == i) {
                 let file = drive.as_mut().context("missing source drive")?;
                 file.seek(SeekFrom::Start(*offset))?;
-                let mut reader = Checked(file, Sha256::new());
-                wire::reader_to_file(&mut reader, &path, e)?;
-                ensure!(
-                    format!("{:x}", reader.1.finalize()) == *hash,
-                    "corrupt source disk payload"
-                );
+                materialize(file, &path, e, Some(hash), timings.as_deref_mut())?;
             } else {
-                wire::reader_to_file(input, &path, e)?;
+                materialize(input, &path, e, None, timings.as_deref_mut())?;
             }
         }
         Ok(())
@@ -392,7 +435,14 @@ mod tests {
         frame.push(b'x');
         for _ in 0..2 {
             let tmp = tempfile::tempdir()?;
-            receive(&mut &frame[..], tmp.path(), || Ok(File::open(&disk.path)?))?;
+            let mut t = crate::benchmark::GuestTimings::default();
+            receive(
+                &mut &frame[..],
+                tmp.path(),
+                || Ok(File::open(&disk.path)?),
+                Some(&mut t),
+            )?;
+            assert!(!t.verify.is_zero());
             let tool = tmp.path().join("src/tool");
             assert_eq!(fs::read(&tool)?, b"abc");
             assert_eq!(fs::metadata(&tool)?.permissions().mode() & 0o777, 0o755);
@@ -403,7 +453,15 @@ mod tests {
         drive.seek(SeekFrom::Start(DATA))?;
         drive.write_all(b"bad")?;
         let tmp = tempfile::tempdir()?;
-        assert!(receive(&mut &frame[..], tmp.path(), || Ok(File::open(&disk.path)?)).is_err());
+        assert!(
+            receive(
+                &mut &frame[..],
+                tmp.path(),
+                || Ok(File::open(&disk.path)?),
+                None
+            )
+            .is_err()
+        );
         Ok(())
     }
 
@@ -448,7 +506,15 @@ mod tests {
             },
         )?;
         let tmp = tempfile::tempdir()?;
-        assert!(receive(&mut &frame[..], tmp.path(), || panic!("must not open")).is_err());
+        assert!(
+            receive(
+                &mut &frame[..],
+                tmp.path(),
+                || panic!("must not open"),
+                None
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

@@ -25,9 +25,35 @@ static OUTPUT: AtomicU64 = AtomicU64::new(0);
 static LAUNCHES: AtomicU64 = AtomicU64::new(0);
 static SETUP_US: AtomicU64 = AtomicU64::new(0);
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env::var(METRICS).is_ok_and(|v| v == "1"))
+}
+
+// Keep the same sealed profile for both sides of a transport comparison.
+pub(crate) fn force_inline() -> bool {
+    enabled() && env::var("ZIPCI_BENCHMARK_INLINE").is_ok_and(|v| v == "1")
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct GuestTimings {
+    pub read: Duration,
+    pub verify: Duration,
+    pub materialize: Duration,
+    pub command: Duration,
+}
+
+pub(crate) fn record_guest(t: GuestTimings) {
+    // One record per guest. Durations from concurrently running VMs overlap.
+    if enabled() {
+        eprintln!(
+            "guest timings (us): {}",
+            json!({
+                "read":t.read.as_micros(), "verify":t.verify.as_micros(),
+                "materialize":t.materialize.as_micros(), "command":t.command.as_micros(),
+            })
+        );
+    }
 }
 
 pub fn sent_sources(entries: &[Entry], from_disk: &[bool]) {
