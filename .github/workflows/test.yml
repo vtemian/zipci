@@ -24,3 +24,16 @@ jobs:
       - run: python3 tests/test_benchmark.py
       - run: python3 tests/test_matched.py
       - run: python3 tests/test_runtime.py
+  source-drive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: test -c /dev/kvm
+      - run: sudo apt-get update -qq
+      - run: sudo apt-get install -y --no-install-recommends busybox-static musl-tools
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo build --locked --release --target x86_64-unknown-linux-musl
+      - run: sudo -n -u runner -g kvm -- /usr/bin/python3 scripts/source-smoke.py
