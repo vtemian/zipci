@@ -1609,8 +1609,9 @@ fn cli() -> Result<()> {
         let old = before.select(&[".".into()])?;
         let new = repo.select(&[".".into()])?;
         let mut jobs = BTreeMap::new();
+        let projections = repo.selections(&pipeline)?;
         for (name, job) in &pipeline.jobs {
-            let selected = repo.project(job).with_context(|| format!("job {name}"))?;
+            let selected = &projections[&job.selectors()];
             let omit: BTreeSet<_> = job.exclude_inputs.iter().collect();
             let previous: Vec<_> = old
                 .iter()
@@ -1627,9 +1628,8 @@ fn cli() -> Result<()> {
                     })
                 })
                 .collect();
-            let tree = merkle::root(&selected);
-            if tree != merkle::root(&previous) {
-                jobs.insert(name, merkle::changes(&previous, &selected));
+            if selected.root() != merkle::root(&previous) {
+                jobs.insert(name, merkle::changes(&previous, &selected.blobs));
             }
         }
         println!(

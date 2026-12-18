@@ -75,6 +75,7 @@ class Projection:
         if not isinstance(jobs, dict):
             raise ValueError(f"{path}: expected a ZipCI pipeline")
         self.index = defaultdict(set)
+        self.excluded = defaultdict(set)
         self.counts = {}
         self.any = self.all = 0
         for job, spec in jobs.items():
@@ -86,6 +87,15 @@ class Projection:
                 if name in self.counts or (name != job and name in jobs):
                     raise ValueError(f"{path}: duplicate expanded job {name}")
                 self.counts[name] = 0
+                excluded = spec.get("exclude_inputs", [])
+                if not isinstance(excluded, list):
+                    raise ValueError(f"{name}: expected an exclusion list")
+                for item in excluded:
+                    if (not isinstance(item, str) or item in inputs
+                            or any(p in ("", ".", "..") for p in item.split("/"))
+                            or name in self.excluded[item]):
+                        raise ValueError(f"{name}: invalid or conflicting file exclusion")
+                    self.excluded[item].add(name)
                 for selector in inputs:
                     if not isinstance(selector, str) or (
                         selector != "." and any(p in ("", ".", "..") for p in selector.split("/"))
@@ -96,13 +106,16 @@ class Projection:
             raise ValueError(f"{path}: no jobs match the selected prefix")
 
     def record(self, paths):
-        hits = set(self.index.get(".", ())) if paths else set()
+        hits = set()
         for path in paths:
+            omitted = self.excluded.get(path, set())
+            selected = set(self.index.get(".", ()))
             # Ancestor lookup respects directory boundaries. Every job is
             # counted once per change even with overlapping selectors.
             while path:
-                hits.update(self.index.get(path, ()))
+                selected.update(self.index.get(path, ()))
                 path = path.rpartition("/")[0]
+            hits.update(selected - omitted)
         for name in hits:
             self.counts[name] += 1
         self.any += bool(hits)

@@ -48,6 +48,17 @@ class Compare(unittest.TestCase):
             return json.loads(result.stdout)
         return result.stderr
 
+    def test_exclude_only_the_named_file_even_with_mixed_edits(self):
+        self.after.write_text('[jobs.build]\ninputs=["."]\nexclude_inputs=["src/a"]\n'
+                              '[jobs.test]\ninputs=["src"]\n')
+        (self.repo / "src/a").write_text("only excluded")
+        self.commit()
+        self.assertEqual(self.compare()["candidate"]["by_job"], {"build": 0, "test": 1})
+        (self.repo / "src/a").write_text("both")
+        (self.repo / "src/b").write_text("also included")
+        self.commit()
+        self.assertEqual(self.compare()["candidate"]["by_job"], {"build": 1, "test": 2})
+
     def test_literal_boundaries_rename_and_empty_commit(self):
         (self.repo / "src-other").write_text("b")
         self.commit()

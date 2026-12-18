@@ -380,10 +380,9 @@ fn optimize(args: Vec<String>) -> Result<Report> {
         let hints = review(&repo, &pipeline, &members, name, job);
         if report.applied_hints {
             ensure!(
-                !hints
-                    .missing_inputs
+                !job.exclude_inputs
                     .iter()
-                    .any(|p| job.exclude_inputs.contains(p)),
+                    .any(|p| hints.suggested_inputs.contains(p)),
                 "{name}: a suggested input is explicitly excluded, review exclude_inputs"
             );
             job.inputs.extend(hints.missing_inputs.iter().cloned());
