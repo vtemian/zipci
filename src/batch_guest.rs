@@ -36,6 +36,16 @@ pub(crate) struct Outcome {
     pub code: i32,
     pub elapsed_ms: u64,
     pub log: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings_us: Option<MemberTimings>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemberTimings {
+    project: u64,
+    command: u64,
+    cleanup: u64,
 }
 
 struct Inputs {
@@ -197,6 +207,7 @@ fn execute(
     fs::create_dir(&out)?;
     fs::create_dir(&tmp)?;
     let log = tempfile::NamedTempFile::new_in(destination)?;
+    let command = Instant::now();
     let mut child = Command::new("/bin/sh")
         .arg("-ec")
         .arg(&job.command)
@@ -214,6 +225,7 @@ fn execute(
         .process_group(0)
         .spawn()?;
     let code = wait(&mut child, Duration::from_secs(job.timeout_secs))?;
+    let finished = Instant::now();
     cleanup()?;
     if code == 0 {
         wire::scan(&out)?;
@@ -224,9 +236,15 @@ fn execute(
     // Only one private copy of the input union needs to fit alongside the
     // original. A failed cleanup must stop the batch before allocating more.
     workspace.close()?;
+    let end = Instant::now();
     Ok(Outcome {
+        timings_us: crate::benchmark::enabled().then(|| MemberTimings {
+            project: (command - started).as_micros() as u64,
+            command: (finished - command).as_micros() as u64,
+            cleanup: (end - finished).as_micros() as u64,
+        }),
         code,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms: (end - started).as_millis() as u64,
         log: text,
     })
 }

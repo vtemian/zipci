@@ -16,6 +16,7 @@ const RECIPE: &str = r#"set -- parts/*
 test "$#" -eq 1
 test "$(cat common)" = clean
 test ! -e "$HOME/marker"
+test -z "$ZIPCI_BENCHMARK_METRICS"
 test ! -e "$ZIPCI_DEPS/.zipci/batch.json"
 test ! -e "$ZIPCI_DEPS/.zipci/batch-runner"
 echo dirty > common
@@ -96,7 +97,7 @@ for i, entry in enumerate(frame):
 recipe = (root / "recipe").read_text()
 manifest = deps / ".zipci" / "batch.json"
 if manifest.exists():
-    assert job["command"] == 'exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest'
+    assert job["command"] == 'ZIPCI_BENCHMARK_METRICS=1 exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest'
     members = json.loads(manifest.read_bytes())
     assert len(members) >= 2 and all(m["command"] == recipe for m in members)
     cmd = [helper, "batch-guest"]
@@ -106,6 +107,8 @@ else:
 with (root / "sizes").open("a") as f:
     print(len(members) if manifest.exists() else 1, file=f)
 env = dict(PATH="/usr/local/bin:/usr/bin:/bin", LC_ALL="C", HOME=home, ZIPCI_OUT=out, ZIPCI_DEPS=deps)
+if manifest.exists():
+    env["ZIPCI_BENCHMARK_METRICS"] = "1"
 proc = subprocess.run(cmd, cwd=src, env=env, stdin=subprocess.DEVNULL,
                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
 if manifest.exists() and (root / "malformed").exists():
@@ -230,6 +233,22 @@ fn run_with_transport(root: &Path, phase: &str, success: bool, inline: bool) -> 
     assert_eq!(sizes.len(), actual, "{err}");
     assert_eq!(result["batches"], sizes.iter().filter(|&&n| n > 1).count());
     assert_eq!(result["executed"], sizes.iter().sum::<usize>());
+    if success {
+        let timings: Vec<_> = err
+            .lines()
+            .filter_map(|line| line.strip_prefix("batch member timings (us): "))
+            .collect();
+        assert_eq!(
+            timings.len(),
+            sizes.iter().filter(|&&n| n > 1).sum::<usize>()
+        );
+        for line in timings {
+            let t: Value = serde_json::from_str(line)?;
+            for field in ["project", "command", "cleanup"] {
+                assert!(t[field].is_u64(), "{line}");
+            }
+        }
+    }
     Ok(result)
 }
 

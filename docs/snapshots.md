@@ -106,6 +106,15 @@ index or damaged payload fails the run. Cache hits need no disk read or VM.
 With `ZIPCI_BENCHMARK_METRICS=1`, compare `source_disk_bytes` with the remaining
 `input_bytes`. Disk bytes avoid vsock traffic but still require guest reads.
 
+For a local A/B test, run the same revision and profile twice with fresh
+`--state` directories and metrics enabled. Set `ZIPCI_BENCHMARK_INLINE=1`
+only for the inline run. Compare job digests and test summaries before times.
+With a matching guest, `zipci run` writes microseconds to stderr for payload
+reads, SHA-256 verification, file creation and writes, and command execution.
+The command time includes any batch helper. Its per-member records separate
+workspace projection, command execution, and cleanup including output handling.
+Concurrent guests overlap, so use the run report for wall time.
+
 To exercise two parallel restores, a single-job edit, a fully cached replay and
 a shared input change, run the disposable smoke test on a Linux KVM host. Use
 the static musl binary built above and a static BusyBox. It downloads the pinned

@@ -181,6 +181,14 @@ fn result_frames(root: &std::path::Path, count: usize) -> Result<Vec<Delivered>>
                     && outcome.elapsed_ms <= 86_400_000 + 60_000,
                 "invalid batch outcome"
             );
+            if crate::benchmark::enabled() {
+                if let Some(timings) = outcome.timings_us {
+                    eprintln!(
+                        "batch member timings (us): {}",
+                        serde_json::to_string(&timings)?
+                    );
+                }
+            }
             Ok(Delivered {
                 output,
                 reply: wire::Reply {
@@ -300,7 +308,12 @@ impl Run<'_> {
         let first = &tasks[0];
         let extra = batch.extras();
         let timeout = batch.timeout;
-        let cmd = r#"exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest"#;
+        // The helper clears its environment before it launches each member.
+        let cmd = if crate::benchmark::enabled() {
+            r#"ZIPCI_BENCHMARK_METRICS=1 exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest"#
+        } else {
+            r#"exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest"#
+        };
         let selected = first.selected.cache.select(&batch.union);
         let executor = self.options.executor(first.job, self.vm)?;
         let disk = worker.is_none().then(|| executor.source_disk()).flatten();
