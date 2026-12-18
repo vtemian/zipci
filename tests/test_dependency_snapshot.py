@@ -141,6 +141,13 @@ class SourceDisk(unittest.TestCase):
             paths.write_text('["tool"]')
             receipt = json.loads(subprocess.check_output(cmd))
             self.assertEqual(receipt["sha256"], image.digest(dest))
+            snapshot = importlib.util.spec_from_file_location("snapshot", SOURCE.with_name("snapshot.py"))
+            capture = importlib.util.module_from_spec(snapshot)
+            snapshot.loader.exec_module(capture)
+            pin = capture.source_pin(dest, receipt["sha256"])
+            self.assertEqual(len(pin), 64)
+            with self.assertRaises(ValueError):
+                capture.source_pin(dest, "0" * 64)
             self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o400)
             self.assertEqual(dest.stat().st_size % 512, 0)
             with dest.open("rb") as f:

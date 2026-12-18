@@ -492,6 +492,7 @@ if [[ -d /opt/zipci/npm ]]; then
     for i in {1..100}; do (echo > /dev/tcp/127.0.0.1/18765) 2>/dev/null && break; sleep .05; done
     echo > /dev/tcp/127.0.0.1/18765
 fi
+if [[ "${ZIPCI_SOURCE_DISK:-}" = 1 ]]; then exec </dev/vdb; fi
 exec /usr/bin/tini -- /usr/bin/setpriv --reuid=2000 --regid=2000 --clear-groups /usr/local/bin/zipci guest
 """
 

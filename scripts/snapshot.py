@@ -49,11 +49,29 @@ def digest(path):
     return hasher.hexdigest()
 
 
+def source_pin(path, expected):
+    if (path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o6222
+            or path.stat().st_size % 512 or not 8 * 2**20 <= path.stat().st_size <= 2056 * 2**20
+            or digest(path) != expected):
+        raise ValueError("expected a sealed, pinned source image")
+    with path.open("rb") as src:
+        src.seek(4096)
+        n = int.from_bytes(src.read(4), "big")
+        if not 0 < n <= 8 * 2**20 - 4100:
+            raise ValueError("bad source index size")
+        data = src.read(n)
+        if not isinstance(json.loads(data), dict):
+            raise ValueError("expected a source index")
+        return hashlib.sha256(data).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "kernel", "rootfs", "lock", "destination"):
         parser.add_argument(name, type=Path)
     parser.add_argument("--fixed-root", action="store_true", help="use a permanent read-only disk path with Firecracker v1.18.0")
+    parser.add_argument("--source-disk", type=Path)
+    parser.add_argument("--source-sha256")
     parser.add_argument("--cpus", type=int, default=1)
     parser.add_argument("--memory", type=int, default=128)
     args = parser.parse_args()
@@ -63,6 +81,15 @@ def main():
     lock = json.loads(args.lock.read_text())
     if lock["firecracker_commit"] != ("v1.18.0" if args.fixed_root else PIN):
         parser.error("incompatible Firecracker revision")
+    if (args.source_disk is None) != (args.source_sha256 is None):
+        parser.error("pass --source-disk and --source-sha256 together")
+    source = None
+    if args.source_disk:
+        if not args.fixed_root:
+            parser.error("--source-disk requires --fixed-root")
+        index_pin = source_pin(args.source_disk, args.source_sha256)
+        source = args.source_disk.resolve(strict=True)
+        lock["source_sha256"] = args.source_sha256
     dest = args.destination.absolute()
     if dest.exists():
         parser.error("destination must be new")
@@ -88,12 +115,18 @@ def main():
                 wait(proc, sock.exists)
                 api(sock, "PUT", "/machine-config", {"vcpu_count": args.cpus, "mem_size_mib": args.memory})
                 api(sock, "PUT", "/boot-source", {"kernel_image_path": str(bundle / "kernel"),
-                    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/init"})
+                    "boot_args": "console=ttyS0 reboot=k panic=1 pci=off root=/dev/vda ro init=/init"
+                    + (" ZIPCI_SOURCE_DISK=1" if source else "")})
                 api(sock, "PUT", "/drives/rootfs", {"drive_id": "rootfs",
                     "path_on_host": str((bundle / "rootfs").resolve()), "is_root_device": True, "is_read_only": True})
+                if source:
+                    api(sock, "PUT", "/drives/source", {"drive_id": "source",
+                        "path_on_host": str(source), "is_root_device": False, "is_read_only": True})
                 api(sock, "PUT", "/vsock", {"guest_cid": 3, "uds_path": str(Path(temp) / "vsock")})
                 api(sock, "PUT", "/actions", {"action_type": "InstanceStart"})
                 wait(proc, lambda: b"ZIPCI_READY v1" in log.read_bytes())
+                if source and b"ZIPCI_SOURCE_READY v1" not in log.read_bytes():
+                    raise RuntimeError("guest lacks a source drive, check init and agent version")
                 api(sock, "PATCH", "/vm", {"state": "Paused"})
                 api(sock, "PUT", "/snapshot/create", {"snapshot_type": "Full",
                     "snapshot_path": str(bundle / "state"), "mem_file_path": str(bundle / "memory")})
@@ -108,6 +141,11 @@ def main():
             path = bundle / name
             fingerprint.update(path.stat().st_size.to_bytes(8, "little"))
             update_hash(fingerprint, path)
+        if source:
+            if source_pin(source, args.source_sha256) != index_pin:
+                raise ValueError("source changed during capture")
+            fingerprint.update(source.stat().st_size.to_bytes(8, "little"))
+            update_hash(fingerprint, source)
         (bundle / "inputs.json").write_text(json.dumps(lock, sort_keys=True) + "\n")
         (bundle / "profile.toml").write_text(
             f'id = "{fingerprint.hexdigest()}"\nfirecracker = "binary"\nsnapshot = "state"\n'
@@ -115,6 +153,9 @@ def main():
         if args.fixed_root:
             with (bundle / "profile.toml").open("a") as profile:
                 profile.write("fixed_root = true\n")
+                if source:
+                    profile.write("source_disk = { path = " + json.dumps(str(source), ensure_ascii=False)
+                                  + ', index_sha256 = "' + index_pin + '" }\n')
         for path in bundle.iterdir():
             if path.is_symlink():
                 continue
