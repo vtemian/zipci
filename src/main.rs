@@ -1401,6 +1401,7 @@ Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
 const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
   zipci server setup [--dry-run] [--json]
+  zipci server source-disk --output FILE [--group NAME] [--repo DIR] [--rev COMMIT] [--pipeline FILE] [--json]
   zipci server environment --tools python,node [--dry-run] [--json]
   zipci server github <serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
   zipci server doctor [--profile FILE] [--json]
@@ -1431,6 +1432,7 @@ fn cli() -> Result<()> {
         // internal guest/worker entry points for an unknown subcommand.
         match (client, action.as_str()) {
             (false, "setup") => return provision::run(args),
+            (false, "source-disk") => return source_disk::build(args),
             (false, "doctor") => {
                 let mut options = vec!["--server".into()];
                 options.extend(args);

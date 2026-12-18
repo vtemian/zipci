@@ -71,6 +71,10 @@ struct Report {
     created: bool,
 }
 
+pub(crate) fn read_pipeline(file: &str) -> Result<Pipeline> {
+    Pipeline::from_file(file, &read(file, PIPELINE_LIMIT)?)
+}
+
 fn read(file: &str, limit: u64) -> Result<String> {
     let source = fs::File::options()
         .read(true)
@@ -336,7 +340,7 @@ fn optimize(args: Vec<String>) -> Result<Report> {
             .join(".cache/zipci"),
     };
     let pipeline = match cfg.get("--pipeline") {
-        Some(file) => Pipeline::from_file(file, &read(file, PIPELINE_LIMIT)?)?,
+        Some(file) => read_pipeline(file)?,
         None => repo.config()?,
     };
     let members = validate(&repo, pipeline.clone())?;

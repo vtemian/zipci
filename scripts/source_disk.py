@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 
@@ -97,12 +98,13 @@ def write_data(repo, records, disk):
     disk.seek(PREFIX)
     disk.write(len(data).to_bytes(4, "big"))
     disk.write(data)
+    return hashlib.sha256(data).hexdigest()
 
 
 def build(repo, rev, files, output):
     commit, records = tracked(repo, rev, files)
     with tempfile.NamedTemporaryFile(dir=output.parent) as disk:
-        write_data(repo, records, disk)
+        index_pin = write_data(repo, records, disk)
         disk.flush()
         os.fchmod(disk.fileno(), 0o400)
         disk.seek(0)
@@ -110,7 +112,8 @@ def build(repo, rev, files, output):
         while block := disk.read(1024 * 1024):
             digest.update(block)
         os.link(disk.name, output)
-    return {"commit": commit, "files": len(records), "sha256": digest.hexdigest()}
+    return {"commit": commit, "files": len(records), "sha256": digest.hexdigest(),
+            "index_sha256": index_pin}
 
 
 if __name__ == "__main__":
@@ -120,4 +123,5 @@ if __name__ == "__main__":
     parser.add_argument("--files", type=Path, required=True, help="JSON array of Git paths")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    print(json.dumps(build(args.repo, args.rev, json.loads(args.files.read_bytes()), args.output)))
+    paths = json.load(sys.stdin) if str(args.files) == "-" else json.loads(args.files.read_bytes())
+    print(json.dumps(build(args.repo, args.rev, paths, args.output)))

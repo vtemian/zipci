@@ -111,6 +111,85 @@ impl Disk {
     }
 }
 
+/// Pack the intersection of expanded jobs, never the whole checkout by default.
+pub(crate) fn build(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use crate::{Repository, cases};
+    use anyhow::Context;
+    use std::{
+        collections::BTreeSet,
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    let mut options = BTreeMap::new();
+    while let Some(k) = args.next() {
+        if k == "--json" {
+            continue;
+        }
+        ensure!(
+            matches!(
+                k.as_str(),
+                "--repo" | "--rev" | "--pipeline" | "--group" | "--output"
+            ),
+            "unknown source-disk option {k}"
+        );
+        let v = args.next().with_context(|| format!("{k} needs a value"))?;
+        ensure!(
+            options.insert(k.clone(), v).is_none(),
+            "duplicate option {k}"
+        );
+    }
+    let output = options
+        .get("--output")
+        .context("source-disk requires --output")?;
+    let repo = Repository::open(
+        Path::new(options.get("--repo").map_or(".", String::as_str)),
+        options.get("--rev").map_or("HEAD", String::as_str),
+    )?;
+    let mut pipeline = match options.get("--pipeline") {
+        Some(file) => crate::optimize::read_pipeline(file)?,
+        None => repo.config()?,
+    };
+    cases::expand(&mut pipeline, &repo)?;
+    pipeline.validate()?;
+    if let Some(group) = options.get("--group") {
+        pipeline
+            .jobs
+            .retain(|_, j| j.batch_group.as_ref() == Some(group));
+    }
+    ensure!(pipeline.jobs.len() >= 2, "need at least two matching jobs");
+    let selected = repo.selections(&pipeline)?;
+    let mut sets = selected.values();
+    let first = sets.next().context("missing input selection")?;
+    let mut common: BTreeSet<_> = first.blobs.iter().map(|b| b.entry.path.as_str()).collect();
+    for inputs in sets {
+        common.retain(|p| {
+            inputs
+                .blobs
+                .binary_search_by(|b| b.entry.path.as_str().cmp(p))
+                .is_ok()
+        });
+    }
+    ensure!(!common.is_empty(), "no common tracked files");
+    let mut child = Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            include_str!("../scripts/source_disk.py"),
+            "--repo",
+        ])
+        .arg(&repo.path)
+        .args(["--rev", &repo.commit, "--files", "-", "--output", output])
+        .stdin(Stdio::piped())
+        .spawn()
+        .context("run source packer with Python 3")?;
+    let result = serde_json::to_writer(child.stdin.take().context("missing source pipe")?, &common);
+    let status = child.wait()?;
+    result?;
+    ensure!(status.success(), "source disk creation failed");
+    Ok(())
+}
+
 // A different JSON shape makes legacy guests reject this frame before running
 // a command. An inline-only transfer remains byte-for-byte compatible.
 #[derive(Serialize, Deserialize)]
