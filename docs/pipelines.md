@@ -68,6 +68,16 @@ command = "sh tests/writer.sh"
 
 ZipCI checks each cache entry first. With one slot and two misses, this example uses one guest. With two free slots, the jobs run in parallel. Editing only `tests/parser.sh` reruns just the parser. An unchanged replay starts no VM.
 
+For CPU-bound groups, try a snapshot with fewer vCPUs. Several single-slot
+jobs can otherwise start more runnable threads than the host can serve.
+Pass `--profiles DIR --batch-profile small` to `plan`, `run` or `benchmark`
+to select `DIR/small/profile.toml` for jobs with a `batch_group` and no
+explicit profile. Other jobs keep their existing profiles. The selection
+also applies to a lone miss and to targeted runs, so cache identity stays
+consistent as the number of misses changes. Use a snapshot with the same
+tools and enough memory, and compare the full workflow and test summaries.
+Small guests can slow down individually parallel tests.
+
 - Only cacheable, single-slot jobs with no downstream consumers can share a guest. They must have the same group, dependencies, profile, bundles and input observation mode. Each group uses one slot per active guest.
 - ZipCI adapts to remaining misses and the slot budget. It runs up to six jobs in sequence per guest, aiming to keep two waves available for parallel work. It uses local history to avoid grouping more than a minute of estimated work. Oversized input sets fall back to individual launches.
 - Each job keeps its own inputs, cache key, time limit, log, outputs and result. A failed command does not invalidate successful siblings. An incomplete guest response fails the batch. ZipCI never retries a partially executed batch on its own. See [benchmark counters](benchmarks.md) to compare physical launches with logical jobs.

@@ -115,6 +115,18 @@ fn name_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 impl Pipeline {
+    // Resolve placement before cache lookup. A job must use the same
+    // snapshot even when its peers hit the cache and it runs alone.
+    fn batch_profile(&mut self, name: &str) -> Result<()> {
+        ensure!(name_ok(name), "invalid --batch-profile name");
+        for job in self.jobs.values_mut() {
+            if job.batch_group.is_some() && job.profile.is_none() {
+                job.profile = Some(name.to_owned());
+            }
+        }
+        Ok(())
+    }
+
     fn from_file(path: &str, text: &str) -> Result<Self> {
         if path.ends_with(".yml") || path.ends_with(".yaml") {
             Self::parse(&workflow::yaml(text)?)
@@ -1397,7 +1409,7 @@ Pipeline commands accept --pipeline FILE, --target JOB, --repo DIR and --rev COM
 For local execution use --profile FILE in place of --connection NAME.
 For a worker pool use --profile FILE and --workers FILE.
 Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
---profiles DIR, --observer FILE and --batch-helper LINUX_ZIPCI.";
+--profiles DIR, --batch-profile NAME, --observer FILE and --batch-helper LINUX_ZIPCI.";
 
 const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
@@ -1558,6 +1570,7 @@ fn cli() -> Result<()> {
                     | "--bundles"
                     | "--observer"
                     | "--batch-helper"
+                    | "--batch-profile"
                     | "--report"
                     | "--base"
             ),
@@ -1584,6 +1597,13 @@ fn cli() -> Result<()> {
     let mut suites = cases::expand(&mut pipeline, &repo)?;
     if !suites.is_empty() {
         pipeline.validate()?;
+    }
+    if let Some(name) = cfg.get("--batch-profile") {
+        ensure!(
+            matches!(action.as_str(), "plan" | "run"),
+            "--batch-profile is for run and plan"
+        );
+        pipeline.batch_profile(name)?;
     }
     if let Some(target) = cfg.get("--target") {
         ensure!(

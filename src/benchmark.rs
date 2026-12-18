@@ -99,7 +99,7 @@ pub fn add_metrics(summary: &mut Value) {
 const HELP: &str = r#"zipci client benchmark (--profile FILE [--workers FILE] | --connection NAME)
                        [--allow-remote] [--example | --repo DIR --rev BASE --change REV ...]
                        [--target JOB] [--jobs N] [--pipeline FILE] [--profiles DIR]
-                       [--observer FILE] [--bundles DIR] [--batch-helper FILE]
+                       [--observer FILE] [--bundles DIR] [--batch-helper FILE] [--batch-profile NAME]
                        [--trials N] [--json]
                        [--hardware DESCRIPTION] [--toolchain FILE]
                        [--hourly-usd RATE --utilization FRACTION]
@@ -128,9 +128,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--example" | "--allow-remote" | "--json" => String::new(),
             "--rev" | "--change" | "--repo" | "--pipeline" | "--target" | "--observer"
-            | "--bundles" | "--batch-helper" | "--profile" | "--profiles" | "--workers"
-            | "--connection" | "--trials" | "--jobs" | "--toolchain" | "--hardware" | "--from"
-            | "--compare" | "--hourly-usd" | "--utilization" => {
+            | "--bundles" | "--batch-helper" | "--batch-profile" | "--profile" | "--profiles"
+            | "--workers" | "--connection" | "--trials" | "--jobs" | "--toolchain"
+            | "--hardware" | "--from" | "--compare" | "--hourly-usd" | "--utilization" => {
                 args.next().with_context(|| format!("{k} needs a value"))?
             }
             _ => bail!("unknown benchmark flag {k}"),
@@ -234,6 +234,9 @@ fn pipeline(repo: &Repository, cfg: &Options) -> Result<Pipeline> {
     };
     let suites = crate::cases::expand(&mut p, repo)?;
     p.validate()?;
+    if let Some(name) = cfg.get("--batch-profile") {
+        p.batch_profile(name)?;
+    }
     if let Some(target) = cfg.get("--target") {
         ensure!(
             p.jobs.contains_key(target) || suites.contains_key(target),

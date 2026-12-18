@@ -414,12 +414,86 @@ while [ ! -s "$ZIPCI_OUT/pid" ]; do sleep 0.01; done"#;
     Ok(())
 }
 
+fn named_profile(root: &Path, name: &str, digit: &str) -> Result<()> {
+    let dir = root.join("profiles").join(name);
+    fs::create_dir_all(&dir)?;
+    let profile = fs::read_to_string(root.join("profile"))?
+        .replace(&"a".repeat(64), &digit.repeat(64))
+        .replace("'peer'", "'../../peer'");
+    fs::write(dir.join("profile.toml"), profile)?;
+    Ok(())
+}
+
+#[test]
+fn plan_resolves_batch_defaults_before_cache_lookup() -> Result<()> {
+    let dir = fixture()?;
+    let root = dir.path();
+    named_profile(root, "small", "b")?;
+    named_profile(root, "other", "c")?;
+    let pipeline = fs::read_to_string(root.join("zipci.toml"))?.replacen(
+        "batch_group = 'checks'",
+        "profile = 'other'\nbatch_group = 'checks'",
+        1,
+    );
+    fs::write(
+        root.join("test.toml"),
+        format!("{pipeline}\n[jobs.plain]\ninputs=[]\ncommand='true'\ncache=true\n"),
+    )?;
+    let bin = cli()?;
+    let plan = |args: &[&str]| {
+        Command::new(&bin)
+            .current_dir(root)
+            .args([
+                "plan",
+                "--state",
+                "state",
+                "--pipeline",
+                "test.toml",
+                "--profile",
+                "profile",
+                "--profiles",
+                "profiles",
+            ])
+            .args(args)
+            .output()
+    };
+    let jobs = |args: &[&str]| -> Result<Value> {
+        let output = plan(args)?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice::<Value>(&output.stdout)?["jobs"].take())
+    };
+    let default = jobs(&[])?;
+    let small = jobs(&["--batch-profile", "small"])?;
+    let target = jobs(&["--batch-profile", "small", "--target", "job1"])?;
+    assert_eq!(small["job0"]["profile"], "other");
+    assert_eq!(small["job0"]["key"], default["job0"]["key"]);
+    assert_eq!(small["plain"]["key"], default["plain"]["key"]);
+    assert_eq!(small["job1"]["profile"], "small");
+    assert_ne!(small["job1"]["key"], default["job1"]["key"]);
+    assert_eq!(small["job1"]["key"], target["job1"]["key"]);
+    for bad in ["../small", "missing"] {
+        assert!(!plan(&["--batch-profile", bad])?.status.success());
+    }
+    Ok(())
+}
+
 #[test]
 fn benchmark_distinguishes_logical_jobs_from_physical_launches() -> Result<()> {
     let dir = fixture()?;
     let root = dir.path();
     fs::write(root.join("parts/5"), "changed")?;
     git(root, &["commit", "-qam", "one changed input"])?;
+    named_profile(root, "small", "b")?;
+    // Both the cold groups and the single partial miss must use small.
+    let profile = root.join("profile");
+    fs::write(
+        &profile,
+        fs::read_to_string(&profile)?.replace("'peer'", "'missing'"),
+    )?;
     let bin = cli()?;
     let output = Command::new(&bin)
         .env("TEST_CLI", &bin)
@@ -437,6 +511,10 @@ fn benchmark_distinguishes_logical_jobs_from_physical_launches() -> Result<()> {
             "1",
             "--profile",
             "profile",
+            "--profiles",
+            "profiles",
+            "--batch-profile",
+            "small",
             "--json",
             "--batch-helper",
         ])
@@ -448,6 +526,7 @@ fn benchmark_distinguishes_logical_jobs_from_physical_launches() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(report["snapshot_sha256"]["small"].is_string());
     let samples = report["samples"].as_array().unwrap();
     assert_eq!(samples.len(), 3);
     let count = samples[0]["vm_launches"].as_u64().unwrap();
