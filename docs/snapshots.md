@@ -69,6 +69,52 @@ The first smoke script checks outputs and VM launch counts across cold, warm and
 
 For Firecracker v1.18.0, use `scripts/snapshot.py --fixed-root` with `firecracker_commit` set to `v1.18.0` in the input lock. Provision the read-only disk at a permanent administrator-controlled path before boot. The snapshot embeds the absolute path and the bundle links to it. Protect the disk and ancestors like the bundle. The builder also accepts `--cpus N` and `--memory MiB`.
 
+## Share a source disk
+
+On a trusted, single-repository worker, reuse stable Git inputs across local VM
+restores. This is opt-in. The default SSH relay still streams files. The drive
+is attached to the profile for its entire life. Only use it where every job is
+trusted to read every file on the drive. Never put secrets on it.
+
+Build a base from the intersection of at least two jobs at one commit. Use
+`--group NAME` to limit selection to a batch group. Without a group the command
+uses all jobs. An empty intersection fails. This only reads Git and the pipeline,
+including case expansion and `exclude_inputs`. The output must be a new path.
+
+```sh
+zipci server source-disk --rev HEAD --output source.img --json
+```
+
+Record the returned `sha256`. Install the image at a permanent, protected path
+readable by the worker. Use an administrator-owned file with mode 0440 and a
+dedicated group. Keep the image and all ancestors out of worker write access.
+Multiple profiles may use that same image. Never replace an active image in place.
+
+Build a fresh guest with the matching agent and init script. The fixed-root
+capture command accepts `--source-disk /absolute/path/source.img` together with
+`--source-sha256 HEX`. A custom init must redirect stdin from `/dev/vdb` when
+`ZIPCI_SOURCE_DISK=1`, after mounting devtmpfs and before dropping privileges.
+Keep the device root-only. The job shell receives null stdin. Capture refuses
+an agent that does not confirm the block device. Seal the new bundle, then run
+`zipci server doctor --profile FILE --json`. For manual fingerprints append the
+source image after the rootfs as the fifth file.
+
+A file uses the drive only when Git ID, path, length and executable bit match.
+The guest checks the SHA-256 while copying to a private, writable workspace.
+New or modified files travel over vsock. Deleted files are absent. An invalid
+index or damaged payload fails the run. Cache hits need no disk read or VM.
+With `ZIPCI_BENCHMARK_METRICS=1`, compare `source_disk_bytes` with the remaining
+`input_bytes`. Disk bytes avoid vsock traffic but still require guest reads.
+
+To exercise two parallel restores, a single-job edit, a fully cached replay and
+a shared input change, run the disposable smoke test on a Linux KVM host. Use
+the static musl binary built above and a static BusyBox. It downloads the pinned
+Firecracker and kernel and removes its temporary data on exit.
+
+```sh
+python3 scripts/source-smoke.py
+```
+
 ## Snapshot installed dependencies
 
 For a toolchain you manage, prepare the installed tree once. Every restore gets the same read-only files at `/opt/zipci-deps`. A cold result cache still runs the tests. Use [shared fixtures](../examples/shared-fixtures/zipci.toml) for data generated from source during a run.
