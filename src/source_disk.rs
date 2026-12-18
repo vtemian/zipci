@@ -44,6 +44,22 @@ fn hex(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn read_index(file: &mut File) -> Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(PREFIX))?;
+    let mut size = [0; 4];
+    file.read_exact(&mut size)?;
+    let len = u32::from_be_bytes(size) as u64;
+    ensure!(len <= DATA - PREFIX - 4, "source index too large");
+    let mut bytes = vec![0; len as usize];
+    file.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn drive_pin(file: &mut File) -> Result<String> {
+    Ok(format!("{:x}", Sha256::digest(read_index(file)?)))
+}
+
 impl Disk {
     pub fn validate(&self) -> Result<()> {
         ensure!(
@@ -67,13 +83,7 @@ impl Disk {
                 && (DATA..=DATA + wire::MAX_BYTES).contains(&meta.len()),
             "invalid source drive"
         );
-        file.seek(SeekFrom::Start(PREFIX))?;
-        let mut size = [0; 4];
-        file.read_exact(&mut size)?;
-        let len = u32::from_be_bytes(size) as u64;
-        ensure!(len <= DATA - PREFIX - 4, "source index too large");
-        let mut bytes = vec![0; len as usize];
-        file.read_exact(&mut bytes)?;
+        let bytes = read_index(&mut file)?;
         ensure!(
             format!("{:x}", Sha256::digest(&bytes)) == self.index_sha256,
             "source index digest mismatch"
@@ -350,6 +360,7 @@ mod tests {
     fn verify_index_before_using_disk_ranges() -> Result<()> {
         let (_temp, disk, _) = fixture()?;
         disk.check()?;
+        assert_eq!(drive_pin(&mut File::open(&disk.path)?)?, disk.index_sha256);
         let (_temp, mut disk, _) = fixture()?;
         disk.index_sha256 = "b".repeat(64);
         assert!(disk.check().is_err());

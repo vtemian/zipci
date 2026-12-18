@@ -125,8 +125,8 @@ def main():
                 api(sock, "PUT", "/vsock", {"guest_cid": 3, "uds_path": str(Path(temp) / "vsock")})
                 api(sock, "PUT", "/actions", {"action_type": "InstanceStart"})
                 wait(proc, lambda: b"ZIPCI_READY v1" in log.read_bytes())
-                if source and b"ZIPCI_SOURCE_READY v1" not in log.read_bytes():
-                    raise RuntimeError("guest lacks a source drive, check init and agent version")
+                if source and f"ZIPCI_SOURCE_READY v1 {index_pin}".encode() not in log.read_bytes():
+                    raise RuntimeError("guest did not confirm the pinned source drive")
                 api(sock, "PATCH", "/vm", {"state": "Paused"})
                 api(sock, "PUT", "/snapshot/create", {"snapshot_type": "Full",
                     "snapshot_path": str(bundle / "state"), "mem_file_path": str(bundle / "memory")})

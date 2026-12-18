@@ -68,10 +68,8 @@ impl Profile {
             p.fixed_root,
             &p.https_host,
         ))?;
-        if let Some(disk) = &p.source_disk {
-            p.cache_identity.push_str(":source-v1:");
-            p.cache_identity.push_str(&disk.index_sha256);
-        }
+        // The snapshot fingerprint already includes the whole drive. An SSH
+        // client has only that fingerprint and the transport policy.
         Ok(p)
     }
 }
@@ -486,8 +484,9 @@ pub fn guest() -> Result<()> {
     if rc != 0 || unsafe { libc::listen(fd.as_raw_fd(), 8) } != 0 {
         return Err(std::io::Error::last_os_error().into());
     }
-    if source_drive().is_ok() {
-        eprintln!("ZIPCI_SOURCE_READY v1");
+    if let Ok(mut drive) = source_drive() {
+        let pin = crate::source_disk::drive_pin(&mut drive)?;
+        eprintln!("ZIPCI_SOURCE_READY v1 {pin}");
     }
     eprintln!("ZIPCI_READY v{}", wire::VERSION);
     loop {
@@ -578,6 +577,30 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_summary_and_local_disk_profile_share_the_sealed_identity() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let path = tmp.path().join("profile.toml");
+        let base = format!(
+            "id='{}'\nfirecracker='fc'\nsnapshot='s'\nmemory='m'\nrootfs='r'\nfixed_root=true\n",
+            "a".repeat(64)
+        );
+        fs::write(&path, &base)?;
+        let summary = Profile::load(&path)?;
+        fs::write(
+            &path,
+            format!(
+                "{base}source_disk={{path='/base',index_sha256='{}'}}\n",
+                "b".repeat(64)
+            ),
+        )?;
+        let worker = Profile::load(&path)?;
+        assert_eq!(worker.identity(), summary.identity());
+        assert!(summary.source_disk().is_none());
+        assert!(worker.source_disk().is_some());
+        Ok(())
+    }
 
     #[test]
     fn guest_runs_a_command_with_host_inputs_and_returns_output() -> Result<()> {
