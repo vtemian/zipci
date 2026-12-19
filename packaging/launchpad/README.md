@@ -8,7 +8,7 @@
 | `noble` | 24.04 | `cargo-1.91` and `rustc-1.91` |
 | `resolute` | 26.04 | Distribution Cargo and Rust |
 
-Both architectures support the client. APT installs Git, the OpenSSH client and Python 3.10 or later. On an amd64 Linux server with KVM, `zipci server setup` installs missing server tools through APT and provisions the Firecracker snapshot. Use `zipci server doctor` to verify the server. Run trusted jobs only.
+Both architectures support the client. APT installs the CA certificates, curl, Git, the OpenSSH client and Python 3.10 or later. On an amd64 Linux server with KVM, `zipci server setup` installs missing server tools through APT and provisions the Firecracker snapshot. Use `zipci server doctor` to verify the server. Run trusted jobs only.
 
 ## Prepare unsigned source
 
@@ -24,11 +24,13 @@ python3 packaging/launchpad/prepare.py --ref "$commit" --series "$series" --revi
 
 Only `cargo fetch` needs network access. The helper archives selected paths from Git and uses the packaging templates alongside the script. It reads Cargo's default sparse cache and exports a [local registry](https://doc.rust-lang.org/cargo/reference/source-replacement.html) with the locked index records and SHA-256-verified source crates needed by the Linux build. The package builds and tests with `cargo --frozen` and an isolated Cargo home. No signing keys are needed at this step.
 
+The source tree includes the three console assets that Rust embeds in the server. Linux CI checks the staged source and its tests with a fresh Cargo home and `cargo check --tests --frozen` to catch missing assets or crates.
+
 On macOS add `--stage-only` to prepare the tree and original tarball, then run `dpkg-buildpackage -S -sa -us -uc -nc` in the generated `zipci-VERSION` directory on Ubuntu. Check that the `.orig.tar.xz` SHA-256 matches across series. Increment `--revision` for packaging changes. Keep the same original tarball for a given upstream version.
 
 ## Rebuild and verify
 
-Use a clean amd64 or arm64 environment matching the selected series with Ubuntu updates and universe enabled. Install build-essential, debhelper, git, python3 and the build tools listed above. Rebuild the actual source upload offline.
+Use a clean amd64 or arm64 environment matching the selected series with Ubuntu updates and universe enabled. Install build-essential, debhelper, curl, git, python3 and the build tools listed above. Rebuild the actual source upload offline.
 
 ```sh
 cd "$out"

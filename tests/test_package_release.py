@@ -15,8 +15,9 @@ MAC = "aarch64-apple-darwin"
 LINUX = "x86_64-unknown-linux-musl"
 FILES = {
     "LICENSE", "THIRD-PARTY-NOTICES", "README.md", "Cargo.toml", "zipci.toml",
-    "docs/benchmarks.md", "docs/caching.md", "docs/first-worker.md", "docs/github.md", "docs/install.md",
-    "docs/pipelines.md", "docs/releases.md", "docs/snapshots.md", "docs/workers.md",
+    "docs/benchmarks.md", "docs/caching.md", "docs/client-api.md", "docs/console.md",
+    "docs/deployments.md", "docs/first-worker.md", "docs/github.md", "docs/github-checks.md", "docs/github-integration.md",
+    "docs/install.md", "docs/pipelines.md", "docs/releases.md", "docs/results.md", "docs/snapshots.md", "docs/workers.md",
     "skills/zipci/SKILL.md",
     "examples/shared-fixtures/zipci.toml",
     "scripts/init", "scripts/snapshot.py", "scripts/dependency_snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",
@@ -77,6 +78,12 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout
 
+    def test_allowlisted_release_inputs_exist(self):
+        for name in FILES - {"THIRD-PARTY-NOTICES"}:
+            with self.subTest(name=name):
+                path = TOOL.parents[1] / name
+                self.assertTrue(path.is_file() and not path.is_symlink())
+
     def test_exact_contents_determinism_and_checksums(self):
         specs = [f"{name}={name}" for name in self.sources]
         first, second = self.root / "first", self.root / "second"
@@ -100,6 +107,12 @@ class ReleaseTest(unittest.TestCase):
                 self.assertEqual(files[f"{prefix}/{name}"][0], (self.root / name).read_bytes())
 
     def test_debian_packages(self):
+        templates = TOOL.parents[1] / "packaging/launchpad/debian/control"
+        fields = dict(line.split(": ", 1) for line in templates.read_text().replace("\n ", " ").splitlines()
+                      if line.startswith(("Build-Depends:", "Depends:")))
+        self.assertIn("curl", fields["Build-Depends"].split(", "))
+        deps = "ca-certificates, curl, git, openssh-client, python3 (>= 3.10)"
+        self.assertTrue(fields["Depends"].endswith(deps))
         for arch, target in [("amd64", LINUX), ("arm64", "aarch64-unknown-linux-musl")]:
             out = self.root / arch
             self.invoke(out, [f"{target}={target}"])
@@ -117,7 +130,7 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(parts["debian-binary"], b"2.0\n")
             control = unpack(parts["control.tar.gz"])["control"][0].decode()
             self.assertIn(f"Architecture: {arch}\n", control)
-            self.assertIn("Depends: git, openssh-client, python3 (>= 3.10)\n", control)
+            self.assertIn(f"Depends: {deps}\n", control)
             files = unpack(parts["data.tar.gz"])
             self.assertEqual(set(files), {f"usr/share/zipci/{name}" for name in FILES}
                              | {"usr/bin/zipci", "usr/share/doc/zipci/copyright"})
