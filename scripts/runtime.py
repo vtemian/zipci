@@ -44,12 +44,30 @@ def require(ok, message):
         raise ValueError(message)
 
 
-def checksum(path, algorithm="sha256"):
+def stream_checksum(stream, algorithm="sha256"):
     h = hashlib.new(algorithm)
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        h.update(chunk)
     return h.hexdigest()
+
+
+def checksum(path, algorithm="sha256"):
+    with path.open("rb") as stream:
+        return stream_checksum(stream, algorithm)
+
+
+def guest_digest(dest=None):
+    """Pin the running CLI during lookup and verify its worker-side copy before archiving."""
+    path = Path(sys.argv[1])
+    require(path.is_absolute(), "expected absolute worker executable path")
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+    with os.fdopen(fd, "rb") as stream:
+        require(stat.S_ISREG(os.fstat(fd).st_mode), "invalid worker executable")
+        if dest is None:
+            return stream_checksum(stream)
+        with dest.open("xb") as output:
+            shutil.copyfileobj(stream, output)
+    return checksum(dest)
 
 
 def identity(value):
@@ -530,7 +548,7 @@ def text_file(path, body, mode=0o644):
     path.chmod(mode)
 
 
-def assemble(root, debs, extra, tools):
+def assemble(root, debs, extra, tools, guest_sha):
     """Extract distribution files as the worker. No maintainer scripts or chroot."""
     root.mkdir()
     for deb in debs:
@@ -580,8 +598,9 @@ def assemble(root, debs, extra, tools):
     text_file(root / "etc/group", "root:x:0:\nworker:x:2000:\npostgres:x:2001:\n")
     text_file(root / "etc/hosts", "127.0.0.1 localhost\n")
     text_file(root / "etc/nsswitch.conf", "passwd: files\ngroup: files\nhosts: files\n")
-    shutil.copyfile(extra["guest"], local / "bin/zipci")
-    (local / "bin/zipci").chmod(0o755)
+    guest = local / "bin/zipci"
+    require(guest_digest(guest) == guest_sha, "worker executable changed during staging")
+    guest.chmod(0o755)
     text_file(root / "init", INIT, 0o755)
     text_file(root / "usr/bin/sh", SHELL, 0o755)
     text_file(root / "opt/zipci/vendor.py", VENDOR)
@@ -609,14 +628,8 @@ def make_disk(root, disk, archives):
             "could not create guest console")
 
 
-def download_tools(user, cache, tools, helper):
-    guest = cache / helper.GUEST_SHA
-    if not guest.exists():
-        archive = cached(user, cache, helper.GUEST,
-                         "e9d55493e4224798940912aab8d02680556418093bdf498e4fae02c7084ca0df", redirect=True)
-        helper.extract(archive, "zipci-0.1.0-x86_64-unknown-linux-musl/zipci", guest, helper.GUEST_SHA)
-    require(checksum(guest) == helper.GUEST_SHA, "guest checksum mismatch")
-    result = {"guest": guest}
+def download_tools(user, cache, tools):
+    result = {}
     if "node" in tools:
         version = tools["node"]
         url = f"https://nodejs.org/dist/v{version}/node-v{version}-linux-x64.tar.xz"
@@ -678,20 +691,20 @@ def layer(user, cache, tools, helper):
     apt_dir.mkdir(exist_ok=True)
     helper.secure_dir(apt_dir)
     debs = apt(apt_dir, tools)
-    extra = download_tools(user, cache, tools, helper)
+    extra = download_tools(user, cache, tools)
     with tempfile.TemporaryDirectory(dir=ROOT) as folder:
         stage = Path(folder)
         root = stage / "root"
         os.chown(stage, user.pw_uid, user.pw_gid)
 
         def create():
-            assemble(root, debs, extra, tools)
+            assemble(root, debs, extra, tools, helper.GUEST_SHA)
             run(["/usr/bin/tar", "-cf", stage / "layer.tar", "-C", root, "."])
 
         as_worker(user, create)
         helper.seal(stage, user.pw_uid, directory=True)
         publish(stage / "layer.tar", image, user.pw_uid, 8 << 30)
-    info = {"key": key, "sha256": checksum(image), "versions": tools,
+    info = {"key": key, "sha256": checksum(image), "guest": helper.GUEST_SHA, "versions": tools,
             "packages": {deb.name: checksum(deb) for deb in debs}}
     with tempfile.NamedTemporaryFile(dir=cache, delete=False, mode="w") as stream:
         json.dump(info, stream, sort_keys=True)
@@ -888,6 +901,7 @@ def main():
         os.umask(0o022)
     helper = types.ModuleType("provision")
     exec(sys.argv[3], helper.__dict__)
+    helper.GUEST_SHA = guest_digest()
     raw = sys.stdin.buffer.read(LIMIT + 1)
     require(0 < len(raw) <= LIMIT, "runtime request exceeds 8 MiB")
     return prepare(json.loads(raw), helper, read_only)
