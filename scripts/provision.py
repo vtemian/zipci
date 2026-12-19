@@ -16,11 +16,8 @@ import tempfile
 ROOT = Path("/srv/zipci")
 FC = "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz"
 KERNEL = "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.14/x86_64/vmlinux-6.1.155"
-# Legacy pin used only by the separate project environment builder.
-GUEST = "https://github.com/vtemian/zipci/releases/download/v0.1.0/zipci-0.1.0-x86_64-unknown-linux-musl.tar.gz"
 FC_SHA = "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba"
 KERNEL_SHA = "e41c7048bd2475e7e788153823fcb9166a7e0b78c4c443bd6446d015fa735f53"
-GUEST_SHA = "f0cf66298156c69f19e25fd2bcead8b39ff0d790e2cfe4778b99f5448f2eb3e3"
 
 
 def require(condition, message):

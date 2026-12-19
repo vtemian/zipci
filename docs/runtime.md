@@ -51,7 +51,9 @@ A request allows 64 lockfiles within 8 MiB of JSON, up to 2,048 archives, 128 Mi
 
 ## Trust and cache boundaries
 
-Use trusted repositories and operators on a dedicated worker. Do not grant sudo or access to the worker to untrusted pull requests. The builder restricts tools, registry origins and versions. It uses signed Ubuntu Noble package indexes in an isolated APT directory and pinned release hashes for Node, uv and the guest. Ubuntu package patches follow the signed archive on the first build. The profile records the actual package filenames and digests in `bundle/inputs.json`. Independent cold builds may resolve different patches or produce different snapshot bytes.
+Use trusted repositories and operators on a dedicated worker. Do not grant sudo or access to the worker to untrusted pull requests. The builder restricts tools, registry origins and versions. It uses signed Ubuntu Noble package indexes in an isolated APT directory and pinned release hashes for Node and uv. Ubuntu package patches follow the signed archive on the first build. The profile records the actual package filenames and digests in `bundle/inputs.json`. Independent cold builds may resolve different patches or produce different snapshot bytes.
+
+The runtime includes the worker’s ZipCI executable as its guest agent. Its SHA-256 digest participates in the layer key, so a worker upgrade selects a fresh layer. Previously created profiles stay on disk and remain selectable with `--profile`. For a dynamically linked worker, the signed Ubuntu Noble guest packages must provide compatible libraries. Use the static worker build if the guest cannot load the program.
 
 `/srv/zipci/runtime-cache` stores reusable toolchain layers and verified public package archives. A changed lockfile reuses the toolchain layer and unchanged archives. `/srv/zipci/environments` holds complete profiles by normalized tools, recipe, base inputs and lockfile contents. An exact hit verifies the existing profile and skips VM creation. These worker caches are shared within the worker trust boundary. Keep private or mutually untrusted projects on separate workers with separate client cache scopes.
 
