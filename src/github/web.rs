@@ -1,4 +1,5 @@
 //! Loopback API. Repository aliases are operator-defined, never filesystem paths.
+mod deploy;
 mod session;
 use super::{Config, archive, logs, private_meta};
 use crate::hook;
@@ -29,6 +30,10 @@ struct Grant {
     read: BTreeSet<String>,
     #[serde(default)]
     write: BTreeSet<String>,
+    #[serde(default)]
+    deploy: BTreeSet<String>,
+    #[serde(default)]
+    approve: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -38,9 +43,12 @@ struct Settings {
     listen: String,
     repos: BTreeMap<String, PathBuf>,
     tokens: Vec<Grant>,
+    #[serde(default)]
+    environments: Vec<deploy::Environment>,
 }
 
 struct Server {
+    deployments: BTreeMap<String, Arc<deploy::Project>>,
     sessions: session::Sessions,
     public_url: Option<String>,
     repos: BTreeMap<String, Arc<Config>>,
@@ -80,6 +88,8 @@ impl Server {
                     .read
                     .iter()
                     .chain(&grant.write)
+                    .chain(&grant.deploy)
+                    .chain(&grant.approve)
                     .all(|a| repos.contains_key(a)),
                 "unknown repository in token permissions"
             );
@@ -116,6 +126,7 @@ impl Server {
             );
         }
         Ok(Self {
+            deployments: deploy::load(cfg.environments, &repos)?,
             repos,
             tokens,
             public_url: cfg.public_url,
@@ -276,6 +287,7 @@ async fn events(
 fn routes(app: App) -> Router {
     Router::new()
         .route("/api/repos", get(projects))
+        .route("/api/repos/{alias}/deployments", get(deploy::history))
         .route("/api/repos/{alias}/runs", get(history))
         .route("/api/repos/{alias}/runs/{id}", get(detail))
         .route("/api/repos/{alias}/runs/{id}/logs", get(output))
