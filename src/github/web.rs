@@ -212,12 +212,74 @@ async fn output(
     query(move || logs::page(&repo.state, id, &log.job, log.offset)).await
 }
 
+async fn events(
+    State(app): State<App>,
+    Extension(g): Extension<Grant>,
+    Path((alias, id)): Path<(String, u64)>,
+    Query(log): Query<Log>,
+    headers: axum::http::HeaderMap,
+) -> Http<impl axum::response::IntoResponse> {
+    use axum::response::sse::{Event, KeepAlive, Sse};
+    use futures_util::stream;
+    use std::{convert::Infallible, time::Duration};
+    let repo = app.repo(&g, &alias)?;
+    let offset = match headers.get("last-event-id") {
+        Some(id) => id
+            .to_str()
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .ok_or(Code::BAD_REQUEST)?,
+        None => log.offset,
+    };
+    let load = move |cursor| {
+        let state = repo.state.clone();
+        let name = log.job.clone();
+        query(move || logs::page(&state, id, &name, cursor))
+    };
+    let first = load(offset).await?.0;
+    let stream = stream::unfold(
+        (Some(first), offset, false),
+        move |(first, mut cursor, ended)| {
+            let load = load.clone();
+            let app = app.clone();
+            let headers = headers.clone();
+            async move {
+                if ended {
+                    return None;
+                }
+                let mut first = first;
+                loop {
+                    app.authenticate(&headers).ok()?;
+                    let page = match first.take() {
+                        Some(page) => page,
+                        None => load(cursor).await.ok()?.0,
+                    };
+                    if page.done || page.offset != cursor {
+                        cursor = page.offset;
+                        let event = Event::default()
+                            .id(cursor.to_string())
+                            .json_data(&page)
+                            .ok()?;
+                        return Some((Ok::<_, Infallible>(event), (None, cursor, page.done)));
+                    }
+                    tokio::time::sleep(Duration::from_millis(300)).await;
+                }
+            }
+        },
+    );
+    Ok((
+        [("x-accel-buffering", "no")],
+        Sse::new(stream).keep_alive(KeepAlive::default()),
+    ))
+}
+
 fn routes(app: App) -> Router {
     Router::new()
         .route("/api/repos", get(projects))
         .route("/api/repos/{alias}/runs", get(history))
         .route("/api/repos/{alias}/runs/{id}", get(detail))
         .route("/api/repos/{alias}/runs/{id}/logs", get(output))
+        .route("/api/repos/{alias}/runs/{id}/events", get(events))
         .route_layer(middleware::from_fn_with_state(app.clone(), require))
         .route("/auth/providers", get(session::providers))
         .route("/auth/token", post(session::token))

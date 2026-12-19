@@ -51,7 +51,7 @@ pub(super) fn append(state: &Path, id: u64, name: &str, mut text: &str) -> Resul
             n -= 1
         }
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(text[..n].as_bytes())?;
+        encoder.write_all(&text.as_bytes()[..n])?;
         let data = encoder.finish()?;
         bytes += data.len() as u64;
         file.write_all(&data)?;

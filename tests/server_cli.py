@@ -1,4 +1,6 @@
 """Start the real dashboard on loopback with two independent repository states."""
+import gzip
+import sqlite3
 import http.client
 import json
 from pathlib import Path
@@ -81,9 +83,48 @@ read=['studio']
             get("/api/repos/studio/runs/99", 404)
             get("/api/repos/other/runs", 404)
             get("/api/repos/other/runs/1/logs?job=unit", 404)
+            get("/api/repos/other/runs/1/events?job=unit", 404)
+            streaming(port, key, root / "studio.state")
         finally:
             proc.terminate()
             assert key not in proc.communicate(timeout=5)[1]
+
+
+def streaming(port, key, state):
+    with sqlite3.connect(state / "history.sqlite3") as db:
+        db.execute("INSERT INTO runs(id,summary) VALUES (1,?)", (json.dumps({"phase":"running"}),))
+        db.execute("INSERT INTO jobs(run,name,needs,status) VALUES (1,'unit','[]','running')")
+    logs = state / "attempts/1/logs"
+    logs.mkdir(parents=True)
+    file = logs / "unit.gz"
+    file.write_bytes(gzip.compress(b"first line"))
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    path = "/api/repos/studio/runs/1/events?job=unit"
+    headers = {"Authorization": "Bearer " + key}
+
+    def event(response):
+        while line := response.readline():
+            if line.startswith(b"data:"):
+                return json.loads(line[5:])
+        raise AssertionError("stream ended early")
+
+    conn.request("GET", path, headers=headers)
+    r = conn.getresponse()
+    assert r.getheader("Content-Type").startswith("text/event-stream")
+    first = event(r)
+    assert first["text"] == "first line" and not first["done"]
+    with file.open("ab") as f:
+        f.write(gzip.compress(b"second line"))
+    second = event(r)
+    assert second["text"] == "second line" and second["offset"] > first["offset"]
+    with sqlite3.connect(state / "history.sqlite3") as db:
+        db.execute("UPDATE jobs SET status='passed'")
+    assert event(r)["done"]
+    r.read()
+    conn.request("GET", path, headers={**headers, "Last-Event-ID": str(first["offset"])})
+    resumed = event(conn.getresponse())
+    assert resumed["text"] == "second line" and resumed["done"]
+    conn.close()
 
 
 with tempfile.TemporaryDirectory() as tmp:
