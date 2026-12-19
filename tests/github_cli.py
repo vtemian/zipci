@@ -333,8 +333,8 @@ write=["demo"]
             else:
                 seed("pr-7")
             cli("rerun", "--id", 1, "--failed", fail=True)
-            flags = [] if kvm_profile else ["--failed"]
-            assert cli("rerun", "--id", 3, *flags)["run"]["rerun_of"] == 3
+            # A normal rerun can consume a newly available cache entry.
+            assert cli("rerun", "--id", 3)["run"]["rerun_of"] == 3
             phase(4, "success")
             record = cli("history", "--id", 4)
             assert (state / "attempts/4/artifacts/sample").is_dir()
@@ -536,6 +536,15 @@ write=["demo"]
             cli("rerun", "--id", next_id)
             phase(next_id + 1, "stale", sent=False)
             send(auto, 204, "pull_request")
+            if not kvm_profile:
+                # A failed-only retry must run despite a new hit for the same key.
+                seed("pr-7")
+                live["state"] = "APPROVED"
+                cli("rerun", "--id", 3, "--failed")
+                phase(next_id + 2, "failure")
+                detail = cli("history", "--id", next_id + 2)
+                assert detail["failed_only"] and detail["jobs"][0]["status"] == "failed"
+                assert detail["jobs"][0]["reason"] == "retry_failed_job"
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
     for path in [state / "runs.json", *state.glob("run-*.log")]:

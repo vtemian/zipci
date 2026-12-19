@@ -52,7 +52,8 @@ error detection cover the loaded section. A long line may span two sections.
 
 Writers can cancel a queued or running attempt. On a completed attempt,
 **Rerun all** submits the pipeline again with the usual cache rules.
-**Retry failed** can reuse successful outputs from the prior attempt when
+**Retry failed** executes the failed commands even if another run populated their cache.
+It can reuse successful outputs from the prior attempt when
 the job inputs and saved outputs still match. Missing or changed outputs
 can cause additional jobs to run. Each rerun gets its own ID and a link
 to its parent. The worker checks the target revision and approval again.

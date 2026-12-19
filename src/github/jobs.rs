@@ -84,6 +84,21 @@ impl Recorder {
         self.retry.is_some()
     }
 
+    // A hit published after the failure must not turn a requested retry
+    // green without executing the failed command. Interrupted jobs can
+    // remain "running" in storage and are shown as failed in history.
+    pub(crate) fn must_execute(&self, name: &str) -> Result<bool> {
+        let Some((parent, _)) = &self.retry else {
+            return Ok(false);
+        };
+        Ok(self.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE run=?1 AND name=?2
+             AND status IN ('failed','running'))",
+            (parent, name),
+            |r| r.get(0),
+        )?)
+    }
+
     // Only the explicit retry of this attempt may use its successful
     // siblings. This is separate from publishing an ordinary cache entry.
     pub(crate) fn prepare(&self, name: &str, key: &str) -> Result<Option<Product>> {
@@ -246,11 +261,15 @@ mod tests {
             id: 2,
             retry: Some((1, temp.path().into())),
         };
+        assert!(!rec.must_execute("unit")?);
         assert!(rec.prepare("unit", "recipe")?.is_some());
         rec.id = 3;
         assert!(rec.prepare("unit", "changed")?.is_none());
         rec.id = 4;
+        rec.db.execute("UPDATE jobs SET status='running'", [])?;
+        assert!(rec.must_execute("unit")?);
         rec.db.execute("UPDATE jobs SET status='failed'", [])?;
+        assert!(rec.must_execute("unit")?);
         assert!(rec.prepare("unit", "recipe")?.is_none());
         rec.id = 5;
         rec.db.execute("UPDATE jobs SET status='passed'", [])?;

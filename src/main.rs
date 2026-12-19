@@ -1172,9 +1172,16 @@ impl Run<'_> {
                             }
                         }
                     }
+                    let retry_failure = match &recorder {
+                        Some(rec) => rec.must_execute(next)?,
+                        None => false,
+                    };
                     let mut lock = None;
                     if job.cache {
                         let lookup = || {
+                            if retry_failure {
+                                return Ok(None);
+                            }
                             item.lookup(self.state, self.options.shared, &inputs.blobs, false)
                                 .with_context(|| format!("job {next}"))
                         };
@@ -1219,7 +1226,9 @@ impl Run<'_> {
                         }
                     }
                     waiting.remove(&choice);
-                    let explanation = if job.cache {
+                    let explanation = if retry_failure {
+                        explain::Finding::simple("retry_failed_job")
+                    } else if job.cache {
                         explanations.miss(
                             next,
                             job,
