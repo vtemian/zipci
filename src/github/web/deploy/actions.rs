@@ -1,6 +1,6 @@
 use super::{
-    App, Config, Extension, Grant, Http, Json, Path, Project, State, archive, principal, state,
-    view,
+    App, Config, Environment, Extension, Grant, Http, Json, Path, Project, State, archive,
+    principal, state, view,
 };
 use crate::github::web::Code;
 use rusqlite::{Connection, TransactionBehavior, params};
@@ -21,6 +21,7 @@ pub(in crate::github::web) struct Empty {}
 enum Action {
     Request(Request),
     Review(i64, bool),
+    Rollback(i64),
 }
 
 fn internal<E>(_: E) -> Code {
@@ -66,20 +67,73 @@ fn request_run(
     {
         return Err(Code::CONFLICT);
     }
+    let target = Revision {
+        run_id: request.run_id,
+        sha: sha.into(),
+        reference: format!("refs/heads/{}", repo.branch),
+    };
+    queue(db, env, user, target, previous, None)
+}
+
+struct Revision {
+    run_id: i64,
+    sha: String,
+    reference: String,
+}
+
+fn rollback(db: &Connection, project: &Project, user: &Grant, id: i64) -> Http<i64> {
+    let source = view(db, project, user, id).map_err(|_| Code::NOT_FOUND)?;
+    let name = source["environment"].as_str().ok_or(Code::NOT_FOUND)?;
+    let env = project.environments.get(name).ok_or(Code::NOT_FOUND)?;
+    if !env.access(user).0 {
+        return Err(Code::FORBIDDEN);
+    }
+    if source["can_rollback"] != true {
+        return Err(Code::CONFLICT);
+    }
+    let previous = source["previous_id"].as_i64().ok_or(Code::CONFLICT)?;
+    // Pull all three fields from the previous success in this environment.
+    // The branch can move and the original run can age out of the ledger.
+    let target = db
+        .query_row(
+            "SELECT run_id,sha,ref FROM deployments
+         WHERE id=?1 AND environment=?2 AND status='success'",
+            params![previous, name],
+            |r| {
+                Ok(Revision {
+                    run_id: r.get(0)?,
+                    sha: r.get(1)?,
+                    reference: r.get(2)?,
+                })
+            },
+        )
+        .map_err(internal)?;
+    queue(db, env, user, target, Some(id), Some(id))
+}
+
+fn queue(
+    db: &Connection,
+    env: &Environment,
+    user: &Grant,
+    target: Revision,
+    previous: Option<i64>,
+    rollback_of: Option<i64>,
+) -> Http<i64> {
     let now = archive::now().map_err(internal)?;
     db.execute(
         "INSERT INTO deployments(environment, run_id, sha, ref, status, requester, created,
-         previous_id, started) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+         previous_id, started, rollback_of) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
         params![
             env.name,
-            request.run_id,
-            sha,
-            format!("refs/heads/{}", repo.branch),
+            target.run_id,
+            target.sha,
+            target.reference,
             if env.approval { "pending" } else { "running" },
             principal(user),
             now,
             previous,
             (!env.approval).then_some(now),
+            rollback_of,
         ],
     )
     .map_err(internal)?;
@@ -124,6 +178,7 @@ async fn update(app: App, user: Grant, alias: String, action: Action) -> Http<Js
             .map_err(internal)?;
         let id = match action {
             Action::Request(body) => request_run(&tx, &repo, &project, &user, body)?,
+            Action::Rollback(id) => rollback(&tx, &project, &user, id)?,
             Action::Review(id, approve) => review(&tx, &project, &user, id, approve)?,
         };
         let row = view(&tx, &project, &user, id).map_err(internal)?;
@@ -153,6 +208,7 @@ pub(in crate::github::web) async fn action(
     Json(_): Json<Empty>,
 ) -> Http<Json<Value>> {
     let action = match name.as_str() {
+        "rollback" => Action::Rollback(id),
         "reject" => Action::Review(id, false),
         "approve" => Action::Review(id, true),
         _ => return Err(Code::NOT_FOUND),

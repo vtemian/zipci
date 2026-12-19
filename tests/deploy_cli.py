@@ -6,6 +6,7 @@ import time
 from pathlib import Path
 import secrets
 import select
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -148,6 +149,32 @@ timeout_secs=1
             time.sleep(1.2)
             assert not (root / "leak").exists()
             assert api()["environments"][1]["current"] is None
+            (root / "timeout").unlink()
+
+            # Publish a newer revision and roll it back to the prior success.
+            api(suffix="/2/rollback", body={}, status=409)
+            assert api(body=dict(create, run_id=4))["id"] == 5
+            api("reviewer", "/5/approve", {})
+            latest = wait_for(5, "success")
+            assert latest["can_rollback"] and latest["previous_id"] == 2
+            assert not api("reviewer")["deployments"][0]["can_rollback"]
+            api("reviewer", "/5/rollback", {}, 403)
+            api("owner", "/5/rollback", {"run_id": 3}, 422)
+            with sqlite3.connect(state / "history.sqlite3") as db:
+                db.execute("DELETE FROM runs WHERE id=1")
+            rollback = api(suffix="/5/rollback", body={})
+            assert rollback["rollback_of"] == 5 and rollback["run_id"] == 1
+            assert rollback["status"] == "pending" and rollback["sha"] == "1"*40
+            api(suffix="/5/rollback", body={}, status=409)
+            api("owner", "/6/approve", {}, 403)
+            assert api("reviewer", "/6/approve", {})["status"] == "running"
+            wait_for(6, "success")
+            assert (root / "ran").read_text().splitlines()[-6:] == [
+                "--run-id", "1", "--sha", "1"*40, "--ref", "refs/heads/main",
+            ]
+            api(suffix="/5/rollback", body={}, status=409)
+            assert api()["environments"][0]["current"] == 6
+            assert api(suffix="?before=5")["deployments"][0]["id"] == 4
         finally:
             proc.terminate()
             assert "private-output" not in proc.communicate(timeout=5)[1]
