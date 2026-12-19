@@ -76,4 +76,21 @@ Keep the secret in a private regular file (mode 0600 or 0400). Use an absolute, 
 
 The handler receives the commit SHA as its sole argument. It must fetch and recheck the trusted branch tip before invoking ZipCI. HTTP 202 acknowledges queueing. The receiver runs one handler at a time and retains only the latest pending push. An active handler continues to completion. The queue and recent delivery history are in memory. Arrange reconciliation after restarts and handle failed checks externally.
 
+## Poll a branch from a timer
+
+For local polling on Linux or macOS with Python 3.8+, run the complete build command through [poll.py](../scripts/poll.py). Give each branch its own status path in a private, persistent directory. Resolve the trusted branch tip before polling, and hash all runner inputs that should trigger a rebuild, including profiles and build scripts.
+
+```sh
+python3 -I scripts/poll.py "$status" "$revision" "$config_digest" -- \
+  zipci run --repo "$repo" --rev "$revision" --profile "$profile"
+```
+
+The helper remembers the latest revision, configuration digest and result. An unchanged pass returns zero. An unchanged failure or interrupted build returns nonzero without launching another build, even if no report was produced. A change to either input allows a new attempt. Concurrent invocations exit nonzero while a build holds the lock.
+
+After resolving a transient problem, request one retry as the timer user. The next poll consumes the request only for the matching failed inputs. A change of inputs discards the request.
+
+```sh
+python3 -I scripts/poll.py "$status" "$revision" "$config_digest" --request-retry
+```
+
 [Back to ZipCI](../README.md)
