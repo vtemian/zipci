@@ -592,7 +592,6 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     let mut timings = benchmark.then(crate::benchmark::GuestTimings::default);
     crate::source_disk::receive(s, tmp.path(), source_drive, timings.as_mut())?;
     let log_path = tmp.path().join("job.log");
-    let log = File::create(&log_path)?;
     let mut command = Command::new("/bin/sh");
     command
         .arg("-ec")
@@ -604,14 +603,17 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         .env("ZIPCI_DEPS", deps)
         .env("ZIPCI_OUT", &out)
         .current_dir(src)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+        .stdin(Stdio::null());
+    if credentials.is_none() {
+        let log = File::create(&log_path)?;
+        command.stdout(log.try_clone()?).stderr(log);
+    }
     // Keep the helper's diagnostics separate. An older batch helper ignores
     // this private directory and returns its usual per-member result logs.
     let mut readers = vec![];
     match live {
         None => (),
+        Some(1) if credentials.is_some() => (),
         Some(1) => readers.push(File::open(&log_path)?),
         Some(n @ 2..=8) => {
             let dir = tmp.path().join("batch-logs");
@@ -626,16 +628,13 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         }
         _ => bail!("invalid guest log count"),
     }
-    if let Some(keys) = &credentials {
-        keys.inject(&mut command);
-        command.stdout(Stdio::null()).stderr(Stdio::null());
-    }
     let start = Instant::now();
-    let mut child = command.spawn()?;
-    let status = if readers.is_empty() {
-        child.wait()?
+    let status = if let Some(keys) = &credentials {
+        live::protected(command, keys, s)?
+    } else if readers.is_empty() {
+        command.status()?
     } else {
-        live::follow(&mut child, &readers, s)?
+        live::follow(&mut command.spawn()?, &readers, s)?
     };
     if let Some(t) = timings.as_mut() {
         t.command = start.elapsed();

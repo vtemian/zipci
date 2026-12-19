@@ -130,10 +130,80 @@ impl Values {
     }
 }
 
+// Keep the longest potential split match in memory. Search all overlapping
+// occurrences so a shorter value cannot expose the suffix of a longer one.
+pub struct Redactor<'a> {
+    matcher: &'a AhoCorasick,
+    pending: Vec<u8>,
+    covered: usize,
+}
+
+impl<'a> Redactor<'a> {
+    pub fn new(keys: &'a Values) -> Self {
+        Self {
+            matcher: &keys.matcher,
+            pending: vec![],
+            covered: 0,
+        }
+    }
+
+    pub fn push(&mut self, input: &[u8], end: bool) -> Vec<u8> {
+        self.pending.extend_from_slice(input);
+        let n = if end {
+            self.pending.len()
+        } else {
+            self.pending
+                .len()
+                .saturating_sub(self.matcher.max_pattern_len() - 1)
+        };
+        let mut spans = vec![0; n];
+        for found in self.matcher.find_overlapping_iter(&self.pending) {
+            if let Some(span) = spans.get_mut(found.start()) {
+                *span = found.end().max(*span);
+            }
+        }
+        let mut out = Vec::with_capacity(n);
+        for (i, end) in spans.into_iter().enumerate() {
+            if i >= self.covered {
+                if end > i {
+                    out.extend_from_slice(b"***");
+                } else {
+                    out.push(self.pending[i]);
+                }
+            }
+            self.covered = self.covered.max(end);
+        }
+        self.covered = self.covered.saturating_sub(n);
+        self.pending.drain(..n);
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn hide_overlapping_values_at_every_split_including_one_byte_frames() -> Result<()> {
+        let v = Values::new(vec![
+            ("A".into(), "fixture".into()),
+            ("B".into(), "fixt".into()),
+            ("C".into(), "tures".into()),
+        ])?;
+        let text = b"before fixtures after fixture";
+        for width in 1..=text.len() {
+            let mut r = Redactor::new(&v);
+            let mut out = Vec::new();
+            for chunk in text.chunks(width) {
+                out.extend(r.push(chunk, false));
+                assert!(r.pending.len() < 7);
+            }
+            out.extend(r.push(&[], true));
+            assert_eq!(out, b"before *** after ***");
+        }
+        Ok(())
+    }
 
     #[test]
     fn bounded_secret_frames_reject_malformed_data() -> Result<()> {

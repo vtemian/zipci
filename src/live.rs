@@ -152,6 +152,74 @@ fn send(out: &mut impl Write, member: usize, chunk: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Secret jobs never write command output to a guest log file. Continue
+// draining after the cap so a noisy child cannot deadlock on a full pipe.
+#[cfg(any(target_os = "linux", test))]
+pub fn protected(
+    mut command: std::process::Command,
+    keys: &crate::secrets::Values,
+    stream: &mut impl Write,
+) -> Result<std::process::ExitStatus> {
+    use std::{
+        os::{fd::OwnedFd, unix::net::UnixStream},
+        process::Stdio,
+    };
+    let (mut input, output) = UnixStream::pair()?;
+    input.set_read_timeout(Some(std::time::Duration::from_millis(20)))?;
+    let fd = OwnedFd::from(output);
+    keys.inject(&mut command);
+    let mut child = command
+        .stdout(Stdio::from(fd.try_clone()?))
+        .stderr(Stdio::from(fd))
+        .spawn()?;
+    drop(command);
+    let mut filter = crate::secrets::Redactor::new(keys);
+    let mut remaining = wire::LOG_LIMIT as usize;
+    let mut budget = remaining;
+    let mut emit = |bytes: Vec<u8>| -> Result<()> {
+        let n = budget.min(bytes.len());
+        for chunk in bytes[..n].chunks(CHUNK) {
+            send(stream, 0, chunk)?;
+        }
+        budget -= n;
+        Ok(())
+    };
+    let mut buf = [0; CHUNK];
+    loop {
+        let exited = child.try_wait()?.is_some();
+        let n = match input.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                if exited {
+                    break;
+                }
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if remaining > 0 {
+            let n = n.min(remaining);
+            emit(filter.push(&buf[..n], false))?;
+            remaining -= n;
+        } else if exited {
+            break;
+        }
+    }
+    // A value may extend past the truncation boundary. Withhold the
+    // unresolved suffix in that case, even if it is only a single byte.
+    if remaining != 0 {
+        emit(filter.push(&[], true))?;
+    }
+    Ok(child.wait()?)
+}
+
 // Keep the command's ordinary file descriptors and read at independent
 // offsets. A detached descendant holding stdout cannot keep the job open.
 #[cfg(any(target_os = "linux", test))]
@@ -215,6 +283,31 @@ mod tests {
         assert_eq!(result, 42);
         assert_eq!(forwarded, frames);
         assert_eq!(reader, b"files");
+        Ok(())
+    }
+
+    #[test]
+    fn mask_before_transmission_and_drain_beyond_limit() -> Result<()> {
+        let values = crate::secrets::Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        let mut command = std::process::Command::new("/bin/sh");
+        command
+            .arg("-ec")
+            .arg(r#"printf start; printf %s "$TOKEN" >&2; head -c 500000 /dev/zero"#);
+        let mut raw = vec![];
+        assert!(protected(command, &values, &mut raw)?.success());
+        let mut reader = &raw[..];
+        let mut text = vec![];
+        while !reader.is_empty() {
+            let mut prefix = [0; 4];
+            reader.read_exact(&mut prefix)?;
+            let n = (u32::from_be_bytes(prefix) ^ LOG) as usize;
+            assert!((1..=CHUNK).contains(&n));
+            text.extend_from_slice(&reader[..n]);
+            reader = &reader[n..];
+        }
+        assert!(!text.windows(7).any(|s| s == b"fixture"));
+        assert!(text.starts_with(b"start***"));
+        assert!(text.len() <= wire::LOG_LIMIT as usize);
         Ok(())
     }
 
