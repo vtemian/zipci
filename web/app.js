@@ -315,7 +315,10 @@ function jobsPanel(repo, id, host) {
   const sidebar = el("section", {class: "jobs", "aria-label": "Jobs"},
     el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), search, jobs);
   const heading = el("div");
-  const pane = el("section", {class: "pane", "aria-label": "Job details"}, heading);
+  const log = el("div", {class: "log"});
+  const pane = el("section", {class: "pane", "aria-label": "Job details"}, heading, log);
+  let stream;
+  session.signal.addEventListener("abort", () => stream?.close());
   host.append(el("div", {class: "card workspace"}, sidebar, pane));
   let selected = query.get("job");
   let all = [];
@@ -337,6 +340,18 @@ function jobsPanel(repo, id, host) {
       job.worker ? el("span", {class: "muted"}, job.worker) : null,
       job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : null);
     heading.replaceChildren(info);
+    if (["blocked", "cached", "pending"].includes(job.status)) {
+      stream?.close();
+      stream = null;
+      const hints = {blocked: "This job did not start.", cached: "No new log was generated.", pending: "Waiting for a worker."};
+      log.replaceChildren(el("p", {class: "empty"}, hints[job.status]));
+    } else {
+      if (stream?.name !== job.name) {
+        stream?.close();
+        stream = jobLog(log, endpoint(repo) + "/" + id, job.name);
+      }
+      stream.update(job.status);
+    }
     if (job.reason) heading.append(el("p", {class: "reason"}, job.reason));
     if (job.status === "cached") {
       heading.append(el("p", {class: "reason"}, "Reused a cached result",
@@ -374,3 +389,165 @@ function jobsPanel(repo, id, host) {
 }
 
 start().catch(report);
+
+function jobLog(host, path, name) {
+  const request = new AbortController();
+  const search = el("input", {type: "search", placeholder: "Search log", "aria-label": "Search log"});
+  const viewport = el("div", {class: "output", role: "region", "aria-label": "Log output", tabindex: "0"});
+  const state = el("span", {role: "status", class: "muted"}, "Loading log…");
+  const count = el("span", {class: "muted"});
+  const earlier = button("Earlier", () => page(-1));
+  const later = button("Later", () => page(1));
+  const jump = button("Jump to error", () => {
+    search.value = "";
+    render(errorLine);
+  });
+  const follow = button("Follow", () => {
+    following = !following;
+    render();
+  });
+  const retry = button("Reconnect", () => {
+    failures = 0;
+    connect();
+  });
+  const size = 200;
+  let lines = [], offset = 0, first = 0, errorLine = -1;
+  let source, timer, failures = 0, done = false, following = true, failed = false;
+  jump.hidden = retry.hidden = true;
+  host.replaceChildren(
+    el("div", {class: "row log-tools"}, search, jump, follow),
+    viewport,
+    el("div", {class: "row spread log-foot"}, state, retry, count, el("div", {class: "row"}, earlier, later)));
+
+  function page(step) {
+    following = false;
+    first = Math.max(0, first + step * size);
+    render();
+    viewport.scrollTop = 0;
+  }
+  function render(focus = -1) {
+    const term = search.value.toLowerCase();
+    const matches = [];
+    const lineCount = lines.length - (lines.at(-1) === "" ? 1 : 0);
+    if (term) {
+      for (let i = 0; i < lineCount; i++) if (lines[i].toLowerCase().includes(term)) matches.push(i);
+    }
+    const total = term ? matches.length : lineCount;
+    if (following) first = Math.max(0, total - size);
+    if (focus !== -1) {
+      following = false;
+      first = Math.max(0, focus - 8);
+    }
+    const visible = term ? matches.slice(first, first + size) :
+      Array.from({length: Math.min(size, total - first)}, (_, i) => first + i);
+    const scroll = viewport.scrollTop;
+    viewport.replaceChildren(...visible.map(i => {
+      const row = el("div", {class: i === errorLine && failed ? "line error" : "line"},
+        el("span", {class: "number", "aria-hidden": "true"}, String(i + 1)));
+      const text = lines[i];
+      if (!term) row.append(el("span", {}, text));
+      else {
+        const pos = text.toLowerCase().indexOf(term);
+        row.append(el("span", {}, text.slice(0, pos), el("mark", {}, text.slice(pos, pos + term.length)),
+          text.slice(pos + term.length)));
+      }
+      return row;
+    }));
+    if (!total) viewport.append(el("p", {class: "empty"}, term ? "No matching lines." :
+      done ? "No output was recorded." : "Waiting for output…"));
+    count.textContent = total ? `${first + 1}–${first + visible.length} of ${total} ${term ? "matches" : "lines"}` : "";
+    earlier.disabled = first === 0;
+    later.disabled = first + size >= total;
+    follow.hidden = done;
+    follow.setAttribute("aria-pressed", String(following));
+    jump.hidden = !failed || errorLine === -1;
+    viewport.scrollTop = following ? viewport.scrollHeight : focus !== -1 ? 0 : scroll;
+  }
+  search.oninput = () => {
+    following = false;
+    first = 0;
+    render();
+    viewport.scrollTop = 0;
+  };
+  viewport.onscroll = () => {
+    if (following && viewport.scrollTop + viewport.clientHeight < viewport.scrollHeight - 4) {
+      following = false;
+      follow.setAttribute("aria-pressed", "false");
+    }
+  };
+
+  function showFailure() {
+    errorLine = lines.findIndex(line => /^\s*(error\b|fail(?:ed|ure)?\b|fatal\b|panic\b|traceback\b|not ok\b)|\bpanicked at\b/i.test(line));
+    render(following && failed ? errorLine : -1);
+  }
+  function receive(data) {
+    if (request.signal.aborted) return;
+    if (data.offset < offset) throw Error("Log cursor moved backwards");
+    if (data.offset > offset) failures = 0;
+    offset = data.offset;
+    if (data.text) {
+      const next = ((lines.pop() || "") + data.text).split(/\r?\n/);
+      for (const line of next) lines.push(line.replace(/\x1b\[[0-9;]*m/g, ""));
+    }
+    done = data.done;
+    if (done) {
+      source?.close();
+      clearTimeout(timer);
+      state.textContent = "Log complete";
+      showFailure();
+    } else {
+      state.textContent = "Live";
+      // Render at most ten times per second while a burst of output arrives.
+      if (!timer) timer = setTimeout(() => {
+        timer = null;
+        render();
+      }, 100);
+    }
+  }
+  function disconnected() {
+    source?.close();
+    if (request.signal.aborted || done) return;
+    clearTimeout(timer);
+    timer = null;
+    render();
+    state.textContent = "Log disconnected";
+    if (++failures <= 3) {
+      state.textContent += " · Reconnecting…";
+      timer = setTimeout(connect, 1000 * failures);
+    } else retry.hidden = false;
+  }
+  async function connect() {
+    retry.hidden = true;
+    timer = null;
+    const url = kind => `${path}/${kind}?job=${encodeURIComponent(name)}&offset=${offset}`;
+    try {
+      receive(await api(url("logs"), null, request.signal));
+      if (request.signal.aborted || done) return;
+      source = new EventSource(url("events"));
+      source.onmessage = event => {
+        try {
+          receive(JSON.parse(event.data));
+        } catch {
+          disconnected();
+        }
+      };
+      source.onerror = disconnected;
+    } catch {
+      disconnected();
+    }
+  }
+  connect();
+  return {
+    name,
+    update(status) {
+      const previous = failed;
+      failed = ["failed", "failure", "error"].includes(status);
+      if (failed !== previous && done) showFailure();
+    },
+    close() {
+      request.abort();
+      source?.close();
+      clearTimeout(timer);
+    }
+  };
+}

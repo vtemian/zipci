@@ -130,3 +130,27 @@ h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
   .job-list { grid-template-columns: repeat(auto-fit, minmax(min(150px,100%),1fr)); max-height: 200px }
   .pane { padding: 15px }
 }
+
+.log { margin-top: 16px }
+.log-tools input { flex: 1 1 140px }
+.log button { min-height: 34px; padding: 6px 10px; font-size: 13px }
+.log button:disabled { cursor: default }
+.log button[aria-pressed=true] { border-color: var(--action); color: var(--action) }
+.output {
+  background: #101b28; color: #dde8f3; font: 13px/1.65 var(--mono); tab-size: 4;
+  overflow-y: auto; max-height: 58vh; min-height: 200px; padding: 12px 0; margin: 12px 0;
+  border-radius: 8px; overflow-anchor: none; scrollbar-color: #58667a #101b28;
+}
+.output .empty { color: #b6c8d6 }
+.line { display: grid; grid-template-columns: 61px 1fr; white-space: pre-wrap; padding-right: 12px }
+.line span { min-width: 0 }
+.number { color: #96a9bc; text-align: right; padding-right: 14px; user-select: none }
+.line:hover { background-color: #1c2a3a }
+.line.error { color: #ffbac2; background: #422437; box-shadow: inset 3px 0 #ff96a7 }
+.log-foot { font-size: 12px; font-variant-numeric: tabular-nums }
+.log-foot .row { gap: 5px }
+@media (max-width: 540px) {
+  .line { grid-template-columns: 44px 1fr }
+  .number { padding-right: 9px }
+  .output { font-size: 12px }
+}

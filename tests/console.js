@@ -4,6 +4,13 @@
   const $ = sel => document.querySelector(sel);
   const check = (val, msg) => { if (!val) throw Error(msg); };
   const tick = () => new Promise(resolve => setTimeout(resolve, 10));
+  async function until(predicate) {
+    for (let i = 0; i < 100; i++) {
+      if (predicate()) return;
+      await tick();
+    }
+    throw Error("Page not ready. " + document.body.textContent.slice(0, 320));
+  }
   const ok = data => Response.json(data);
   const denied = () => new Response(null, {status: 401});
   let signed = scenario !== "auth";
@@ -12,7 +19,15 @@
     {name: "unit", status: "failed", elapsed_ms: 1150, needs: ["build"], worker: "worker-1", reason: "Tests failed"},
     {name: "release", status: "blocked", needs: ["unit"], reason: "Dependency failed"}
   ];
-  let issue = "", operation;
+  let issue = "", operation, stream;
+  window.EventSource = class {
+    constructor(url) {
+      this.url = url;
+      stream = this;
+    }
+    close() { this.closed = true; }
+    send(text, offset, done) { this.onmessage({data: JSON.stringify({text, offset, done})}); }
+  };
   window.confirm = () => true;
   const sample = {id: 101, phase: "failure", created: 1710000000, started: 1710000001, finished: 1710000071,
     title: "Validate <img src=x> markup", target: {sha: "01020304abcd", review: {number: 12}}, attempt: 2};
@@ -33,6 +48,15 @@
       ({...sample, id: 101 - i, phase: i ? "success" : "failure"}))});
     if (path === "/api/repos/app/runs?before=52") return ok({runs: [
       {...sample, id: 51, target: {sha: "98765432abcd"}, title: "Earlier run", phase: "running", finished: null}]});
+    if (path.includes("/logs?")) {
+      if (scenario === "live") return ok({text: "π started\npar", offset: 122, done: false});
+      if (scenario === "logs") {
+        const lines = Array.from({length: 300}, (_, i) => "Line " + i);
+        lines[38] = "ERROR <img src=x>";
+        return ok({text: lines.join("\n"), offset: 4096, done: true});
+      }
+      return ok({text: "", offset: 0, done: true});
+    }
     if (path === "/api/repos/app/runs/101") {
       const phase = scenario === "cancel" ? (operation ? "cancelled" : "running") : "failure";
       return ok({...sample, phase, jobs});
@@ -44,19 +68,19 @@
     throw Error("Unexpected request " + path);
   };
   async function test() {
-    await tick();
+    await until(() => $("#token") || $(".run-link") || $(".pane h2"));
     if (scenario === "auth") {
       check($(".signin a").getAttribute("href") === "/auth/github?next=%2F%3Ftest%3Dauth", "return URL");
       $("#token").value = "bad";
       $("form").requestSubmit();
-      await tick();
+      await until(() => $("#notice").textContent);
       check(!$("#token").value && $("#notice").textContent, "rejected token");
       $("#token").value = "example";
       $("form").requestSubmit();
-      await tick();
+      await until(() => $("nav button"));
       check(signed && $("main").textContent.includes("No repositories"), "empty account");
       $("nav button").click();
-      await tick();
+      await until(() => $("#token"));
       check(!signed && $("#token"), "logout");
     } else if (scenario === "history") {
       check($("nav select").value === "app" && document.querySelectorAll(".run").length === 50, "load first page");
@@ -67,7 +91,7 @@
       $(".filters select").dispatchEvent(new Event("change"));
       check(document.querySelectorAll(".run").length === 1, "failed filter");
       $(".center button").click();
-      await tick();
+      await until(() => $(".center button").hidden);
       $(".filters select").value = "";
       $(".filters input").value = "main";
       $(".filters input").dispatchEvent(new Event("input"));
@@ -89,10 +113,30 @@
       check(operation?.failed === false, "full rerun");
     } else if (scenario === "cancel") {
       $(".cancel").click();
-      await tick();
+      await until(() => !$(".cancel"));
       check(operation?.path.endsWith("/cancel") && !$("button.cancel"), "cancel");
     } else if (scenario === "reader") {
       check($(".pane h2").textContent === "Runner diagnostics" && !$(".actions button"), "reader");
+    } else if (scenario === "logs") {
+      await until(() => $(".line.error"));
+      check($(".line.error").textContent.includes("ERROR") && !$(".line img"), "failure context escaped");
+      check(document.querySelectorAll(".line").length === 200, "bounded rows");
+      $(".log-foot button:last-child").click();
+      check($(".output").textContent.includes("Line 299"), "paginate");
+      $(".log-tools input").value = "error";
+      $(".log-tools input").dispatchEvent(new Event("input"));
+      check($(".output mark").textContent === "ERROR" && document.querySelectorAll(".line").length === 1, "log search");
+    } else if (scenario === "live") {
+      await until(() => stream);
+      check(stream.url.endsWith("/events?job=unit&offset=122"), "server cursor");
+      stream.send("tial\n", 150, false);
+      stream.send("end", 180, true);
+      check(stream.closed && $(".output").textContent.includes("partial"), "complete");
+      document.querySelectorAll(".job")[3].click();
+      await until(() => stream.url.includes("job=%40runner"));
+      check(stream.url.includes("job=%40runner"), "diagnostics");
+      document.querySelectorAll(".job")[0].click();
+      check(stream.closed && !$(".output"), "close stream when switching jobs");
     } else throw Error("unknown scenario");
     check(!issue, issue);
     check(document.body.scrollWidth <= innerWidth, "horizontal overflow");
