@@ -1,5 +1,6 @@
 //! GitHub is a trigger and status sink. A delivery never supplies a remote,
 //! host command, worker, credential, pipeline path or cache namespace.
+mod archive;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -22,15 +23,15 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const HELP: &str =
-    "zipci server github <serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+    "zipci server github <serve|list|history|logs|cancel|rerun> --config FILE [--id ID] [--json]
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
 the configured branch. PRs require same-repo code and explicit approval of the SHA.
-Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again.";
+History accepts --before ID or --id ID. Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again.";
 const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -117,6 +118,8 @@ impl Config {
             private_meta(&cfg.state)?.is_dir(),
             "expected a private state directory"
         );
+        // Repairs a crash between replacing the dispatch ledger and indexing it.
+        cfg.update(|q| archive::record(&cfg.state, q))?;
         Ok(cfg)
     }
     fn pr_matches(&self, pr: &Value, n: u64, sha: &str) -> bool {
@@ -229,6 +232,12 @@ struct Run {
     target: Target,
     phase: Phase,
     created: u64,
+    #[serde(default)]
+    started: Option<u64>,
+    #[serde(default)]
+    finished: Option<u64>,
+    #[serde(default)]
+    attempt: u64,
     rerun_of: Option<u64>,
     delivery: Option<String>,
     tag: Option<String>,
@@ -240,6 +249,7 @@ struct Run {
 impl Run {
     fn summary(&self) -> Value {
         json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,
+            "started":self.started,"finished":self.finished,"attempt":self.attempt.max(1),
             "rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
     }
 }
@@ -294,7 +304,12 @@ impl Ledger {
             tag,
             rerun_of,
             phase: Phase::Queued,
-            created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            created: archive::now()?,
+            started: None,
+            finished: None,
+            attempt: archive::attempt(
+                rerun_of.and_then(|id| self.runs.iter().find(|r| r.id == id)),
+            ),
             status_sent: false,
             status_pending: false,
         });
@@ -341,8 +356,19 @@ impl Config {
             "use separate state for each repository and branch"
         );
         let before = serde_json::to_vec(&ledger)?;
+        let active: BTreeSet<_> = ledger
+            .runs
+            .iter()
+            .filter(|r| r.phase.active())
+            .map(|r| r.id)
+            .collect();
         let result = change(&mut ledger)?;
         let mut retired = vec![];
+        for r in &mut ledger.runs {
+            if !r.phase.active() && active.contains(&r.id) {
+                r.finished = Some(archive::now()?);
+            }
+        }
         while ledger.runs.len() > HISTORY {
             let i = ledger
                 .runs
@@ -358,6 +384,7 @@ impl Config {
             tmp.as_file().sync_all()?;
             tmp.persist(file)?;
             File::open(&self.state)?.sync_all()?;
+            archive::record(&self.state, &ledger)?;
             for id in retired {
                 let _ = fs::remove_file(self.log(id));
             }
@@ -743,6 +770,7 @@ impl Config {
             let item = self.update(|q| {
                 if let Some(r) = q.runs.iter_mut().find(|r| r.phase == Phase::Queued) {
                     r.phase = Phase::Running;
+                    r.started = Some(archive::now()?);
                     return Ok(Some(r.clone()));
                 }
                 // Prefer queued work. Retry only statuses, never the job.
@@ -861,12 +889,20 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let action = args.next().unwrap_or_default();
     let mut config = None;
     let mut id = None;
+    let mut before = None;
     let mut structured = false;
     let mut help = matches!(action.as_str(), "" | "-h" | "--help");
     while let Some(a) = args.next() {
         match a.as_str() {
             "--config" if config.is_none() => {
                 config = Some(args.next().context("--config requires FILE")?)
+            }
+            "--before" if before.is_none() && action == "history" => {
+                before = Some(
+                    args.next()
+                        .context("--before requires ID")?
+                        .parse::<u64>()?,
+                )
             }
             "--id" if id.is_none() => {
                 id = Some(args.next().context("--id requires ID")?.parse::<u64>()?)
@@ -885,15 +921,24 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Ok(());
     }
     ensure!(
-        matches!(
-            action.as_str(),
-            "serve" | "logs" | "list" | "cancel" | "rerun"
-        ) && id.is_some() == matches!(action.as_str(), "logs" | "cancel" | "rerun"),
+        (action == "history" && !(id.is_some() && before.is_some()))
+            || matches!(
+                action.as_str(),
+                "serve" | "logs" | "list" | "cancel" | "rerun"
+            ) && id.is_some() == matches!(action.as_str(), "logs" | "cancel" | "rerun"),
         "{HELP}"
     );
     let cfg = Config::load(Path::new(&config.context(HELP)?))?;
     if action == "serve" {
         return cfg.serve();
+    }
+    if action == "history" {
+        if let Some(id) = id {
+            println!("{}", archive::detail(&cfg.state, id)?);
+        } else {
+            println!("{}", json!({"runs":archive::page(&cfg.state,before)?}));
+        }
+        return Ok(());
     }
     if action == "list" {
         let runs = cfg.update(|q| Ok(q.runs.clone()))?;

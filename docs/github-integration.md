@@ -45,6 +45,7 @@ Each accepted delivery enters a local queue. ZipCI fetches only the configured b
 
 ```sh
 zipci server github list   --config /etc/zipci/github.toml --json
+zipci server github history --config /etc/zipci/github.toml --json
 zipci server github logs   --config /etc/zipci/github.toml --id 1
 zipci server github cancel --config /etc/zipci/github.toml --id 1
 zipci server github rerun  --config /etc/zipci/github.toml --id 1
@@ -55,6 +56,8 @@ These commands are local to the worker. Use `--json` for agents. Reruns get new 
 GitHub receives `zipci/push` or `zipci/pull-request` commit statuses. A nonzero runner exit reports `failure`, including failures to start a VM. Listener errors, timeouts and active cancellations report `error`. Stale runs detected before posting and queued cancellations publish nothing. Logs remain local and may contain sensitive or untrusted job output.
 
 Inspect `phase`, `status_pending` and `status_sent` with `list --json`. The listener saves a terminal result and its pending delivery together. It tries each status up to three times. Failed terminal updates retry while idle after a minute or on restart, for the latest retained result per commit and context. A crash before local confirmation can repeat a status. Recovery never reruns a job to deliver its result.
+
+The private SQLite file `history.sqlite3` retains run metadata after the dispatch ledger retires a delivery. Use `history --id ID` to see an attempt, including its parent, start and finish times in Unix seconds. History lists 50 attempts per page, newest first. Pass `--before ID` with the oldest ID on a page for the next page. Back up this database with the ledger and restore them together.
 
 One listener processes one run at a time with parallel jobs. The queue admits up to 64 active runs and retains 256 records, each with up to 2 MiB of log output. Replay protection survives restart for retained deliveries. Interrupted runs are marked as errors. Pushes and each PR number have separate caches. Monitor cache and Git mirror disk usage separately. There is no public logs endpoint, deployment automation or remote rerun button.
 

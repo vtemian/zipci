@@ -258,6 +258,11 @@ approvers=[42]
                 seed("pr-7")
             assert cli("rerun", "--id", 3)["run"]["rerun_of"] == 3
             phase(4, "success")
+            record = cli("history", "--id", 4)
+            assert record["attempt"] == 2 and record["rerun_of"] == 3
+            assert record["created"] <= record["started"] <= record["finished"]
+            assert "delivery" not in record and "tag" not in record
+            assert [r["id"] for r in cli("history", "--before", 4)["runs"]] == [3, 2, 1]
             assert "cache hit" in cli("logs", "--id", 4)["log"]
             live["state"] = "DISMISSED"
             cli("rerun", "--id", 4)
