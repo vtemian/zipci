@@ -13,6 +13,7 @@ mod github;
 mod history;
 mod hook;
 mod input_cache;
+mod live;
 mod merkle;
 mod migration;
 mod observe;
@@ -956,13 +957,15 @@ impl Run<'_> {
         let timeout = Duration::from_secs(job.timeout_secs);
         let disk = worker.is_none().then(|| executor.source_disk()).flatten();
         let mut send = |s: &mut dyn Write| transfer(self.repo, selected, deps, &extras, disk, s);
+        let names = [n];
+        let mut logs = live::Output::local(&names);
         let reply = if let Some(w) = worker {
             eprintln!("{n}: worker {}", w.name);
             w.bind(job.profile.as_deref(), executor.identity())
-                .execute(&command, timeout, &output, &mut send)
+                .execute(&command, timeout, &output, &mut send, &mut logs)
                 .with_context(|| format!("worker {}", w.name))?
         } else {
-            executor.execute(&command, timeout, &output, &mut |s| send(s))?
+            executor.execute(&command, timeout, &output, &mut |s| send(s), &mut logs)?
         };
         self.finish(
             n,
@@ -991,15 +994,7 @@ impl Run<'_> {
             duration,
         } = delivery;
         let cache_dir = item.path(self.state);
-        let log: String = reply
-            .log
-            .chars()
-            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-            .collect();
-        if !log.is_empty() {
-            github::logs::emit(n, &log)?;
-            eprintln!("[{n}]\n{}", log.trim_end());
-        }
+        live::fallback(n, &reply.log)?;
         ensure!(reply.code == 0, "guest exited with {}", reply.code);
         // Only final outputs, not the VM disk or temporary state, enter cache.
         let observation = if job.auto_inputs {
@@ -1856,6 +1851,7 @@ mod tests {
             _: Duration,
             out: &Path,
             send: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
+            _: &mut live::Output,
         ) -> Result<wire::Reply> {
             self.0.fetch_add(1, Ordering::SeqCst);
             let dir = tempfile::tempdir()?;
@@ -2336,6 +2332,7 @@ auto_inputs=true",
             _: Duration,
             out: &Path,
             _: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
+            _: &mut live::Output,
         ) -> Result<wire::Reply> {
             self.0.send(command.into())?;
             if command == trace::command("read-a") {

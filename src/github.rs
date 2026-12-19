@@ -706,7 +706,8 @@ impl Config {
             .as_ref()
             .map_or_else(|| "push".into(), |pr| format!("pr-{}", pr.number));
         let mut cmd = command(env::current_exe()?);
-        cmd.env("ZIPCI_RUN_STATE", &self.state)
+        cmd.env("ZIPCI_LIVE", "1")
+            .env("ZIPCI_RUN_STATE", &self.state)
             .env("ZIPCI_RUN_ID", run.id.to_string())
             .arg("run")
             .arg("--repo")

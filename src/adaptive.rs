@@ -320,11 +320,13 @@ impl Run<'_> {
         let mut send = |s: &mut dyn std::io::Write| {
             crate::transfer(self.repo, selected, &first.item.deps, &extra, disk, s)
         };
+        let names: Vec<_> = tasks.iter().map(|t| t.name.as_str()).collect();
+        let mut logs = crate::live::Output::local(&names);
         let reply = match worker {
             Some(w) => w
                 .bind(first.job.profile.as_deref(), executor.identity())
-                .execute(cmd, timeout, out, &mut send)?,
-            None => executor.execute(cmd, timeout, out, &mut |s| send(s))?,
+                .execute(cmd, timeout, out, &mut send, &mut logs)?,
+            None => executor.execute(cmd, timeout, out, &mut |s| send(s), &mut logs)?,
         };
         ensure!(
             reply.code == 0,

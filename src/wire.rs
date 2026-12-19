@@ -202,8 +202,11 @@ pub fn copy_tree_cache(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 pub fn limit_log(path: PathBuf) -> Result<String> {
+    read_log(File::open(path)?)
+}
+pub fn read_log(file: File) -> Result<String> {
     let mut buf = vec![];
-    File::open(path)?.take(LOG_LIMIT).read_to_end(&mut buf)?;
+    file.take(LOG_LIMIT).read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 

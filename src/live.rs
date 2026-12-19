@@ -1,0 +1,225 @@
+//! Optional log frames precede the usual JSON reply. Its length is at most
+//! 8 MiB, so the high bit unambiguously distinguishes a binary log frame.
+use crate::wire;
+use anyhow::{Result, ensure};
+use serde::de::DeserializeOwned;
+use std::{
+    io::{self, IsTerminal, Read, Write},
+    str,
+};
+
+const LOG: u32 = 1 << 31;
+const CHUNK: usize = 8192;
+pub const BATCH_LOGS: &str = "ZIPCI_BATCH_LOGS";
+
+pub(crate) fn emit(job: &str, chunk: &[u8]) -> Result<()> {
+    let text = String::from_utf8_lossy(chunk);
+    crate::github::logs::emit(job, &text)?;
+    let _ = writeln!(
+        io::stderr().lock(),
+        "[{job}]\n{}",
+        text.strip_suffix('\n').unwrap_or(&text)
+    );
+    Ok(())
+}
+
+// Commands can split a UTF-8 scalar anywhere, including at the size cap.
+// Hold at most three incomplete bytes. Invalid sequences become U+FFFD.
+fn clean(tail: &mut Vec<u8>, bytes: &[u8], end: bool) -> String {
+    tail.extend_from_slice(bytes);
+    let mut text = String::new();
+    let mut rest = tail.as_slice();
+    while let Err(e) = str::from_utf8(rest) {
+        let (valid, invalid) = rest.split_at(e.valid_up_to());
+        text.push_str(str::from_utf8(valid).unwrap());
+        rest = invalid;
+        let Some(n) = e.error_len() else { break };
+        text.push('\u{fffd}');
+        rest = &invalid[n..];
+    }
+    let keep = if end || str::from_utf8(rest).is_ok() {
+        text.push_str(&String::from_utf8_lossy(rest));
+        0
+    } else {
+        rest.len()
+    };
+    tail.drain(..tail.len() - keep);
+    text.retain(|c| !c.is_control() || matches!(c, '\n' | '\t'));
+    text
+}
+
+pub fn fallback(job: &str, log: &str) -> Result<()> {
+    let text = clean(&mut Vec::new(), log.as_bytes(), true);
+    if !text.is_empty() {
+        emit(job, text.as_bytes())?;
+    }
+    Ok(())
+}
+
+pub enum Output<'a> {
+    Off,
+    Local(&'a [&'a str]),
+    Relay(usize, &'a mut dyn Write),
+}
+
+impl<'a> Output<'a> {
+    pub fn local(jobs: &'a [&'a str]) -> Self {
+        if std::env::var_os("ZIPCI_LIVE").map_or_else(|| io::stderr().is_terminal(), |s| s == "1") {
+            Self::Local(jobs)
+        } else {
+            Self::Off
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        match self {
+            Self::Off => 0,
+            Self::Local(jobs) => jobs.len(),
+            Self::Relay(count, _) => *count,
+        }
+    }
+
+    pub fn receive<T: DeserializeOwned>(&mut self, input: &mut impl Read) -> Result<T> {
+        let mut used = vec![0; self.count()];
+        let mut tails = vec![Vec::new(); self.count()];
+        let mut buf = [0; CHUNK];
+        loop {
+            let mut prefix = [0; 4];
+            input.read_exact(&mut prefix)?;
+            let header = u32::from_be_bytes(prefix);
+            if header & LOG == 0 {
+                if let Self::Local(jobs) = self {
+                    for (job, tail) in jobs.iter().zip(tails) {
+                        if !tail.is_empty() {
+                            emit(job, "�".as_bytes())?;
+                        }
+                    }
+                }
+                return wire::recv(&mut prefix.as_slice().chain(input));
+            }
+            let member = ((header & !LOG) >> 24) as usize;
+            let len = (header & 0x00ff_ffff) as usize;
+            ensure!(
+                member < self.count() && (1..=CHUNK).contains(&len),
+                "invalid log frame"
+            );
+            used[member] += len;
+            ensure!(
+                used[member] <= wire::LOG_LIMIT as usize,
+                "log exceeds limit"
+            );
+            let chunk = &mut buf[..len];
+            input.read_exact(chunk)?;
+            match self {
+                Self::Relay(_, output) => send(output, member, chunk)?,
+                Self::Local(jobs) => {
+                    let text = clean(&mut tails[member], chunk, false);
+                    if !text.is_empty() {
+                        emit(jobs[member], text.as_bytes())?;
+                    }
+                }
+                Self::Off => unreachable!("member check excludes disabled logs"),
+            }
+        }
+    }
+}
+
+fn send(out: &mut impl Write, member: usize, chunk: &[u8]) -> Result<()> {
+    out.write_all(&(LOG | (member as u32) << 24 | chunk.len() as u32).to_be_bytes())?;
+    out.write_all(chunk)?;
+    out.flush()?;
+    Ok(())
+}
+
+// Keep the command's ordinary file descriptors and read at independent
+// offsets. A detached descendant holding stdout cannot keep the job open.
+#[cfg(any(target_os = "linux", test))]
+pub fn follow(
+    child: &mut std::process::Child,
+    files: &[std::fs::File],
+    stream: &mut impl Write,
+) -> Result<std::process::ExitStatus> {
+    use std::os::unix::fs::FileExt;
+    let mut buf = [0; CHUNK];
+    let mut offsets = vec![0; files.len()];
+    loop {
+        let status = child.try_wait()?;
+        for (i, (file, offset)) in files.iter().zip(&mut offsets).enumerate() {
+            while *offset < wire::LOG_LIMIT {
+                let len = CHUNK.min((wire::LOG_LIMIT - *offset) as usize);
+                let n = file.read_at(&mut buf[..len], *offset)?;
+                if n == 0 {
+                    break;
+                }
+                send(stream, i, &buf[..n])?;
+                *offset += n as u64;
+            }
+        }
+        if let Some(status) = status {
+            return Ok(status);
+        }
+        if offsets.iter().all(|n| *n == wire::LOG_LIMIT) {
+            return Ok(child.wait()?);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn boundaries_and_invalid_input() {
+        let mut tail = vec![];
+        assert_eq!(clean(&mut tail, b"\x1bX\x00\xe2", false), "X");
+        assert_eq!(clean(&mut tail, b"\x82", false), "");
+        assert_eq!(clean(&mut tail, b"\xac\xffok\r\n\xe2", false), "€�ok\n");
+        assert_eq!(clean(&mut tail, b"", true), "�");
+        assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn relay_preserves_raw_chunks_and_stops_before_output_files() -> Result<()> {
+        let mut frames = vec![];
+        send(&mut frames, 0, b"\xe2")?;
+        send(&mut frames, 1, b"hello")?;
+        send(&mut frames, 0, b"\x82\xac")?;
+        let mut bytes = frames.clone();
+        wire::send(&mut bytes, &42)?;
+        bytes.extend_from_slice(b"files");
+        let mut reader = &bytes[..];
+        let mut forwarded = vec![];
+        let result: i32 = Output::Relay(2, &mut forwarded).receive(&mut reader)?;
+        assert_eq!(result, 42);
+        assert_eq!(forwarded, frames);
+        assert_eq!(reader, b"files");
+        Ok(())
+    }
+
+    #[test]
+    fn reject_unsolicited_oversized_and_truncated_frames() -> Result<()> {
+        let mut bytes = vec![];
+        send(&mut bytes, 0, b"foo")?;
+        assert!(Output::Off.receive::<wire::Reply>(&mut &bytes[..]).is_err());
+        let mut out = Output::Local(&["one"]);
+        for header in [LOG, LOG | 1 << 24 | 1, LOG | (CHUNK as u32 + 1)] {
+            let error = out
+                .receive::<wire::Reply>(&mut &header.to_be_bytes()[..])
+                .unwrap_err();
+            assert!(error.to_string().contains("invalid log frame"));
+        }
+        assert!(out.receive::<wire::Reply>(&mut &bytes[..5]).is_err());
+        let mut bytes = vec![];
+        for _ in 0..=wire::LOG_LIMIT as usize / CHUNK {
+            send(&mut bytes, 0, &[0; CHUNK])?;
+        }
+        assert!(
+            out.receive::<wire::Reply>(&mut &bytes[..])
+                .unwrap_err()
+                .to_string()
+                .contains("exceeds limit")
+        );
+        Ok(())
+    }
+}
