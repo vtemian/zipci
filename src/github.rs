@@ -59,6 +59,7 @@ struct Config {
     profile: Option<PathBuf>,
     pipeline: Option<PathBuf>,
     jobs: Option<usize>,
+    retention_attempts: Option<u16>,
     #[serde(default)]
     approvers: Vec<u64>,
 }
@@ -876,7 +877,11 @@ impl Config {
             Ok(())
         })?;
         let mut delayed = BTreeMap::new();
+        let mut maintenance = Instant::now() + Duration::from_secs(5);
         while !STOP.load(Ordering::Relaxed) {
+            if Instant::now() >= maintenance {
+                maintenance = retention::tick(self);
+            }
             let now = Instant::now();
             delayed.retain(|_, until| now < *until);
             let item = self.update(|q| {
@@ -918,6 +923,7 @@ impl Config {
                     q.discard_superseded();
                     Ok(())
                 })?;
+                maintenance = Instant::now();
             }
             if !r.status_pending {
                 continue;
