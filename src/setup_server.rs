@@ -27,8 +27,9 @@ zipci setup-server --output NEW_DIR
   [--guest FILE --guest-sha256 HEX] [--fixed-root] [--ubuntu-bash] [--dry-run] [--json]
 
 Use trusted SHA-256 pins, an uncompressed guest vmlinux and static BusyBox.
-The guest defaults to this executable. Supply a static Linux ZipCI with --guest
-if this CLI is dynamically linked. Use a short, new output path on an executable
+The guest defaults to this executable. With --ubuntu-bash the protected GNU
+package at /usr/bin/zipci can also serve as its own guest. An explicit --guest
+must always be static. Use a short, new output path on an executable
 filesystem. The bundle will be staged in NEW_DIR/bundle for administrator review.
 --fixed-root uses Firecracker v1.18.0 and requires a permanent absolute
 --output path. Seal the disk, bundle and parent directories before use.
@@ -83,13 +84,19 @@ impl Input {
     }
 }
 
-// Ubuntu x86_64 uses this small, fixed runtime for Bash. Never run ldd,
+// Ubuntu x86_64 uses a small, fixed runtime for Bash and ZipCI. Never run ldd,
 // follow arbitrary paths from ELF headers, or copy host configuration.
 const UBUNTU_BASH: [&str; 4] = [
     "/bin/bash",
     "/lib64/ld-linux-x86-64.so.2",
     "/lib/x86_64-linux-gnu/libc.so.6",
     "/lib/x86_64-linux-gnu/libtinfo.so.6",
+];
+
+const PACKAGE: &str = "/usr/bin/zipci";
+const UBUNTU_GUEST: [&str; 2] = [
+    "/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "/lib/x86_64-linux-gnu/libm.so.6",
 ];
 
 fn allowed_target(name: &str, path: &Path) -> bool {
@@ -101,7 +108,10 @@ fn allowed_target(name: &str, path: &Path) -> bool {
         .unwrap_or_else(|| real.trim_start_matches('/'));
     let expected = name.trim_start_matches('/');
     match expected {
-        "bin/bash" | "lib/x86_64-linux-gnu/libc.so.6" => real == expected,
+        "bin/bash"
+        | "lib/x86_64-linux-gnu/libc.so.6"
+        | "lib/x86_64-linux-gnu/libgcc_s.so.1"
+        | "lib/x86_64-linux-gnu/libm.so.6" => real == expected,
         "lib64/ld-linux-x86-64.so.2" => {
             real == expected || real == "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2"
         }
@@ -117,13 +127,35 @@ fn allowed_target(name: &str, path: &Path) -> bool {
 
 type Runtime = BTreeMap<&'static str, Input>;
 
-fn ubuntu_bash() -> Result<Runtime> {
+fn protected_input(path: PathBuf, max: u64) -> Result<Input> {
+    for entry in path.ancestors() {
+        let m = entry.symlink_metadata()?;
+        ensure!(
+            m.uid() == 0 && m.mode() & 0o022 == 0,
+            "unprotected Ubuntu runtime input or ancestor at {}",
+            entry.display()
+        );
+        if entry == path {
+            ensure!(
+                m.is_file() && m.mode() & 0o6000 == 0 && (64..=max).contains(&m.len()),
+                "invalid Ubuntu runtime input {}",
+                path.display()
+            );
+        } else {
+            ensure!(m.is_dir(), "unexpected runtime directory");
+        }
+    }
+    let sha = trace::fingerprint(&path)?;
+    Ok(Input { path, sha })
+}
+
+fn ubuntu_runtime(names: &[&'static str]) -> Result<Runtime> {
     ensure!(
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
         "--ubuntu-bash requires x86_64 Ubuntu"
     );
     let mut files = Runtime::new();
-    for name in UBUNTU_BASH {
+    for &name in names {
         let path = Path::new(name)
             .canonicalize()
             .with_context(|| format!("missing Ubuntu runtime input {name}"))?;
@@ -131,28 +163,57 @@ fn ubuntu_bash() -> Result<Runtime> {
             allowed_target(name, &path),
             "unexpected system target for {name}"
         );
-        for entry in path.ancestors() {
-            let m = entry.symlink_metadata()?;
-            ensure!(
-                m.uid() == 0 && m.mode() & 0o022 == 0,
-                "unprotected Ubuntu runtime input or ancestor at {}",
-                entry.display()
-            );
-            if entry == path {
-                ensure!(
-                    m.is_file()
-                        && m.mode() & 0o6000 == 0
-                        && (64..=8 * 1024 * 1024).contains(&m.len()),
-                    "invalid Ubuntu runtime input {name}"
-                );
-            } else {
-                ensure!(m.is_dir(), "unexpected runtime directory");
-            }
-        }
-        let sha = trace::fingerprint(&path)?;
-        files.insert(name, Input { path, sha });
+        files.insert(name, protected_input(path, 8 << 20)?);
     }
     Ok(files)
+}
+
+struct Guest {
+    binary: Input,
+    ubuntu_package: bool,
+}
+
+impl Guest {
+    fn select(supplied: Option<Input>, runtime: &mut Runtime) -> Result<Self> {
+        if let Some(binary) = supplied {
+            return Ok(Self {
+                binary,
+                ubuntu_package: false,
+            });
+        }
+        let path = env::current_exe()?;
+        // Never use a caller-provided path for a dynamic guest. Copy only the
+        // installed program and fixed libraries, all verified after staging.
+        if cfg!(target_env = "gnu")
+            && path == Path::new(PACKAGE)
+            && runtime.contains_key("/bin/bash")
+            && !static_elf(&path)?
+        {
+            let binary = protected_input(path, 32 << 20)?;
+            runtime.extend(ubuntu_runtime(&UBUNTU_GUEST)?);
+            return Ok(Self {
+                binary,
+                ubuntu_package: true,
+            });
+        }
+        Ok(Self {
+            binary: Input {
+                sha: trace::fingerprint(&path)?,
+                path,
+            },
+            ubuntu_package: false,
+        })
+    }
+
+    fn install(&self, dest: &Path) -> Result<()> {
+        if self.ubuntu_package {
+            self.binary.install(dest)
+        } else {
+            self.binary.install_static(dest).context(
+                "use --guest with a static Linux ZipCI or the Ubuntu package with --ubuntu-bash",
+            )
+        }
+    }
 }
 
 fn install_runtime(root: &Path, runtime: &Runtime) -> Result<()> {
@@ -208,8 +269,7 @@ fn install_runtime(root: &Path, runtime: &Runtime) -> Result<()> {
     Ok(())
 }
 
-// Keep the guest agent and BusyBox static. Check ELF64 headers without running
-// either guest executable on the host or depending on binutils.
+// Inspect ELF64 headers without running guest executables on the host.
 pub(crate) fn static_elf(path: &Path) -> Result<bool> {
     let file = File::open(path)?;
     let mut hdr = [0; 64];
@@ -263,7 +323,7 @@ fn build(
     fc: &Input,
     kernel: &Input,
     busybox: &Input,
-    guest: &Input,
+    guest: &Guest,
     runtime: &Runtime,
 ) -> Result<String> {
     let stage = tempfile::tempdir_in(dir)?;
@@ -275,9 +335,7 @@ fn build(
     fs::write(root.join("init"), INIT)?;
     fs::set_permissions(root.join("init"), fs::Permissions::from_mode(0o755))?;
     busybox.install_static(&bin.join("busybox"))?;
-    guest
-        .install_static(&bin.join("zipci"))
-        .context("use --guest with a static Linux ZipCI")?;
+    guest.install(&bin.join("zipci"))?;
     for name in ["sh", "cat", "sort"] {
         symlink("busybox", bin.join(name))?;
     }
@@ -313,7 +371,7 @@ fn build(
     let lock = stage.path().join("inputs.json");
     let mut inputs = json!({
         "firecracker_commit": revision(fixed), "binary": fc.sha, "kernel": kernel.sha,
-        "rootfs": trace::fingerprint(&disk)?, "busybox": busybox.sha, "guest": guest.sha
+        "rootfs": trace::fingerprint(&disk)?, "busybox": busybox.sha, "guest": guest.binary.sha
     });
     if !runtime.is_empty() {
         inputs["ubuntu_bash"] = json!(
@@ -409,8 +467,8 @@ fn setup(words: &[String]) -> Result<Value> {
     } else {
         None
     };
-    let runtime = if opts.contains_key("--ubuntu-bash") {
-        ubuntu_bash()?
+    let mut runtime = if opts.contains_key("--ubuntu-bash") {
+        ubuntu_runtime(&UBUNTU_BASH)?
     } else {
         Runtime::new()
     };
@@ -439,16 +497,7 @@ fn setup(words: &[String]) -> Result<Value> {
         "-c",
         "import sys; sys.exit(0 if sys.version_info >= (3,10) else 'need Python 3.10+')",
     ]))?;
-    let guest = match supplied_guest {
-        Some(input) => input,
-        None => {
-            let path = env::current_exe()?;
-            Input {
-                sha: trace::fingerprint(&path)?,
-                path,
-            }
-        }
-    };
+    let guest = Guest::select(supplied_guest, &mut runtime)?;
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let id = build(&dir, fixed, &fc, &kernel, &busybox, &guest, &runtime).inspect_err(|_| {
         if fixed {
@@ -505,11 +554,13 @@ mod tests {
 
     #[test]
     fn runtime_targets_are_strictly_limited() {
-        for (requested, actual) in UBUNTU_BASH.into_iter().zip([
+        for (requested, actual) in UBUNTU_BASH.into_iter().chain(UBUNTU_GUEST).zip([
             "/usr/bin/bash",
             "/usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
             "/usr/lib/x86_64-linux-gnu/libc.so.6",
             "/usr/lib/x86_64-linux-gnu/libtinfo.so.6.6",
+            "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+            "/usr/lib/x86_64-linux-gnu/libm.so.6",
         ]) {
             assert!(allowed_target(requested, Path::new(actual)));
             for bad in [
@@ -524,6 +575,50 @@ mod tests {
     }
 
     #[test]
+    fn ubuntu_package_libraries_are_available_on_supported_workers() -> Result<()> {
+        if cfg!(all(
+            target_os = "linux",
+            target_arch = "x86_64",
+            target_env = "gnu"
+        )) && fs::read_to_string("/etc/os-release")
+            .is_ok_and(|s| s.lines().any(|l| l == "ID=ubuntu"))
+        {
+            assert_eq!(ubuntu_runtime(&UBUNTU_GUEST)?.len(), UBUNTU_GUEST.len());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_guests_still_require_static_elf_even_with_ubuntu_runtime() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("input");
+        let mut bytes = [0; 120];
+        bytes[..6].copy_from_slice(b"\x7fELF\x02\x01");
+        bytes[18] = 62;
+        bytes[32] = 64;
+        bytes[54] = 56;
+        bytes[56] = 1;
+        for (header, expected) in [(1, true), (3, false)] {
+            bytes[64] = header;
+            fs::write(&path, bytes)?;
+            let input = || -> Result<Input> {
+                Ok(Input {
+                    path: path.clone(),
+                    sha: trace::fingerprint(&path)?,
+                })
+            };
+            let mut runtime = Runtime::from([("/bin/bash", input()?)]);
+            let guest = Guest::select(Some(input()?), &mut runtime)?;
+            assert!(!guest.ubuntu_package);
+            assert_eq!(runtime.len(), 1);
+            let dest = dir.path().join(format!("guest-{header}"));
+            assert_eq!(guest.install(&dest).is_ok(), expected);
+        }
+        assert!(protected_input(path, 32 << 20).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn stages_only_pinned_inputs_and_relative_applet_links() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path().join("root");
@@ -531,6 +626,7 @@ mod tests {
         fs::write(&source, b"not executed")?;
         let files = UBUNTU_BASH
             .into_iter()
+            .chain(UBUNTU_GUEST)
             .map(|name| {
                 Ok((
                     name,
@@ -542,7 +638,7 @@ mod tests {
             })
             .collect::<Result<Runtime>>()?;
         install_runtime(&root, &files)?;
-        for name in UBUNTU_BASH {
+        for name in UBUNTU_BASH.into_iter().chain(UBUNTU_GUEST) {
             let path = root.join(name.trim_start_matches('/'));
             assert_eq!(trace::fingerprint(&path)?, files[name].sha);
         }
