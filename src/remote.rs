@@ -23,6 +23,7 @@ const CACHED_PROTOCOL: u32 = 2;
 const LIVE: u32 = 4;
 const FAILED_OUTPUTS: u32 = 8;
 const PROTECTED: u32 = 16;
+const EXTENDED: u32 = 32;
 const MISMATCH: &str = "worker protocol mismatch";
 
 fn protocol(cache: Option<&str>) -> u32 {
@@ -126,9 +127,10 @@ fn serve(
     let version = hello.version;
     let failed_outputs = version & FAILED_OUTPUTS != 0;
     let protected = version & PROTECTED != 0;
+    let extended = version & EXTENDED != 0;
     ensure!(
-        version & !(LIVE | FAILED_OUTPUTS | PROTECTED) == protocol(cache)
-            && (!(failed_outputs || protected) || version & LIVE != 0),
+        version & !(LIVE | FAILED_OUTPUTS | PROTECTED | EXTENDED) == protocol(cache)
+            && (!(failed_outputs || protected || extended) || version & LIVE != 0),
         MISMATCH
     );
     let vm = select(profile, profiles, hello.named.as_deref())?;
@@ -176,7 +178,7 @@ fn serve(
             Some(batch) => batch.relay(guest),
             None => relay(input, guest),
         },
-        &mut live::Output::relay(members, failed_outputs, output, keys.as_ref()),
+        &mut live::Output::relay(members, failed_outputs, output, keys.as_ref(), extended),
     )?;
     let has_files = reply.code == 0 || reply.failed_outputs;
     wire::send(output, &Response::Reply(reply))?;
@@ -308,6 +310,7 @@ impl Remote<'_> {
         let requested = protocol(self.input_cache)
             | if members > 0 { LIVE } else { 0 }
             | if keys.is_some() { PROTECTED } else { 0 }
+            | if logs.extended() { EXTENDED } else { 0 }
             | if logs.failed_outputs() {
                 FAILED_OUTPUTS
             } else {
@@ -624,7 +627,7 @@ else:
                     submissions += 1;
                     wire::send(out, &Vec::<Entry>::new())
                 },
-                &mut live::Output::relay(1, mode == "diagnostics", &mut chunks, None),
+                &mut live::Output::relay(1, mode == "diagnostics", &mut chunks, None, false),
             );
             assert_eq!(submissions, 1);
             assert_eq!(fs::read_to_string(dir.path().join("versions"))?, versions);
@@ -660,7 +663,7 @@ else:
     fn protected_handshake_never_downgrades_or_discloses_before_identity() -> Result<()> {
         let keys = crate::secrets::Values::new(vec![("TOKEN".into(), "fixture".into())])?;
         let root = tempfile::tempdir()?;
-        let version = PROTOCOL | LIVE | PROTECTED;
+        let version = PROTOCOL | LIVE | PROTECTED | EXTENDED;
         for response in [
             Response::Error(MISMATCH.into()),
             Response::Ready {
@@ -707,7 +710,7 @@ else:
         wire::send(
             &mut received,
             &Response::Ready {
-                version: CACHED_PROTOCOL | LIVE | PROTECTED,
+                version: CACHED_PROTOCOL | LIVE | PROTECTED | EXTENDED,
                 identity: "expected".into(),
             },
         )?;

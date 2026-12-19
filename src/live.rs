@@ -13,6 +13,30 @@ use std::{
 
 const LOG: u32 = 1 << 31;
 const CHUNK: usize = 8192;
+// A reserved frame outside every valid member/length combination. Require
+// the guest to acknowledge the larger budget before accepting more bytes.
+const EXTENDED: u32 = u32::MAX;
+const LEGACY_NOTICE: &str = "\n[Legacy log reached 256 KiB and may be truncated]\n";
+pub const BATCH_EXTENDED: &str = "ZIPCI_BATCH_EXTENDED_LOGS";
+
+pub fn limit(extended: bool) -> u64 {
+    if extended {
+        16 * 1024 * 1024
+    } else {
+        wire::LOG_LIMIT
+    }
+}
+
+pub fn announce(output: &mut impl Write) -> Result<()> {
+    output.write_all(&EXTENDED.to_be_bytes())?;
+    output.flush()?;
+    Ok(())
+}
+
+fn enabled() -> bool {
+    std::env::var_os("ZIPCI_LIVE").map_or_else(|| io::stderr().is_terminal(), |s| s == "1")
+}
+
 pub const BATCH_LOGS: &str = "ZIPCI_BATCH_LOGS";
 pub const FAILED_OUTPUTS: &str = "ZIPCI_FAILED_OUTPUTS";
 
@@ -53,7 +77,10 @@ fn clean(tail: &mut Vec<u8>, bytes: &[u8], end: bool) -> String {
 }
 
 pub fn fallback(job: &str, log: &str) -> Result<()> {
-    let text = clean(&mut Vec::new(), log.as_bytes(), true);
+    let mut text = clean(&mut Vec::new(), log.as_bytes(), true);
+    if enabled() && log.len() >= wire::LOG_LIMIT as usize {
+        text.push_str(LEGACY_NOTICE);
+    }
     if !text.is_empty() {
         emit(job, text.as_bytes())?;
     }
@@ -68,12 +95,13 @@ pub enum Output<'a> {
         failed_outputs: bool,
         output: &'a mut dyn Write,
         keys: Option<&'a Values>,
+        extended: bool,
     },
 }
 
 impl<'a> Output<'a> {
     pub fn local(jobs: &'a [&'a str]) -> Self {
-        if std::env::var_os("ZIPCI_LIVE").map_or_else(|| io::stderr().is_terminal(), |s| s == "1") {
+        if enabled() {
             Self::Local(jobs, None)
         } else {
             Self::Off
@@ -85,12 +113,22 @@ impl<'a> Output<'a> {
         failed_outputs: bool,
         output: &'a mut dyn Write,
         keys: Option<&'a Values>,
+        extended: bool,
     ) -> Self {
         Self::Relay {
             members,
             failed_outputs,
             output,
             keys,
+            extended,
+        }
+    }
+
+    pub fn extended(&self) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Local(..) => true,
+            Self::Relay { extended, .. } => *extended,
         }
     }
 
@@ -136,6 +174,7 @@ impl<'a> Output<'a> {
             mask.is_none() || self.count() == 1,
             "protected jobs cannot share a guest"
         );
+        let mut extended = false;
         let mut safe_tail = vec![];
         let mut used = vec![0; self.count()];
         let mut tails = vec![Vec::new(); self.count()];
@@ -144,12 +183,29 @@ impl<'a> Output<'a> {
             let mut prefix = [0; 4];
             input.read_exact(&mut prefix)?;
             let header = u32::from_be_bytes(prefix);
+            if header == EXTENDED {
+                ensure!(
+                    self.extended()
+                        && !extended
+                        && !used.is_empty()
+                        && used.iter().all(|n| *n == 0),
+                    "unexpected log capability"
+                );
+                extended = true;
+                if let Self::Relay { output, .. } = self {
+                    announce(output)?;
+                }
+                continue;
+            }
             if header & LOG == 0 {
                 if let Self::Local(jobs, _) = self {
-                    for (job, mut tail) in jobs.iter().zip(tails) {
+                    for ((job, mut tail), bytes) in jobs.iter().zip(tails).zip(used) {
                         let mut text = clean(&mut tail, &[], true);
                         if let Some(filter) = &mut mask {
                             text = clean(&mut safe_tail, &filter.push(text.as_bytes(), true), true);
+                        }
+                        if !extended && bytes == wire::LOG_LIMIT as usize {
+                            text.push_str(LEGACY_NOTICE);
                         }
                         if !text.is_empty() {
                             emit(job, text.as_bytes())?;
@@ -166,7 +222,7 @@ impl<'a> Output<'a> {
             );
             used[member] += len;
             ensure!(
-                used[member] <= wire::LOG_LIMIT as usize,
+                used[member] <= limit(extended) as usize,
                 "log exceeds limit"
             );
             let chunk = &mut buf[..len];
@@ -195,6 +251,34 @@ fn send(out: &mut impl Write, member: usize, chunk: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Reserve part of the live budget for the last lines. Once the job exits
+// we can distinguish an exact fit from an overflow without dropping data.
+const TAIL: usize = 64 * 1024;
+const NOTICE: &[u8] = b"\n[ZipCI truncated this job log. The final output follows.]\n";
+
+fn reserve(budget: u64) -> usize {
+    if budget > wire::LOG_LIMIT { TAIL } else { 0 }
+}
+
+// Only the unstreamed suffix is rewritten. Batch helpers can consequently
+// release excess space between members without racing the guest reader.
+pub fn compact(file: &std::fs::File, budget: u64) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let size = file.metadata()?.len();
+    if size > budget {
+        let n = reserve(budget);
+        if n > 0 {
+            let mut end = vec![0; n];
+            end[..NOTICE.len()].copy_from_slice(NOTICE);
+            let tail = &mut end[NOTICE.len()..];
+            file.read_exact_at(tail, size - tail.len() as u64)?;
+            file.write_all_at(&end, budget - n as u64)?;
+        }
+        file.set_len(budget)?;
+    }
+    Ok(())
+}
+
 // Secret jobs never write command output to a guest log file. Continue
 // draining after the cap so a noisy child cannot deadlock on a full pipe.
 #[cfg(any(target_os = "linux", test))]
@@ -202,6 +286,7 @@ pub fn protected(
     mut command: std::process::Command,
     keys: &crate::secrets::Values,
     stream: &mut impl Write,
+    budget_bytes: u64,
 ) -> Result<std::process::ExitStatus> {
     use std::{
         os::{fd::OwnedFd, unix::net::UnixStream},
@@ -217,16 +302,24 @@ pub fn protected(
         .spawn()?;
     drop(command);
     let mut filter = crate::secrets::Redactor::new(keys);
-    let mut remaining = wire::LOG_LIMIT as usize;
-    let mut budget = remaining;
+    let reserved = reserve(budget_bytes);
+    let mut head = budget_bytes as usize - reserved;
+    let mut tail = std::collections::VecDeque::new();
+    let mut truncated = false;
     let mut emit = |bytes: Vec<u8>| -> Result<()> {
-        let n = budget.min(bytes.len());
+        let n = head.min(bytes.len());
         for chunk in bytes[..n].chunks(CHUNK) {
             send(stream, 0, chunk)?;
         }
-        budget -= n;
+        head -= n;
+        tail.extend(&bytes[n..]);
+        if tail.len() > reserved {
+            truncated = true;
+            tail.drain(..tail.len() - reserved);
+        }
         Ok(())
     };
+    let mut after_exit = 0;
     let mut buf = [0; CHUNK];
     loop {
         let exited = child.try_wait()?.is_some();
@@ -247,18 +340,22 @@ pub fn protected(
             }
             Err(e) => return Err(e.into()),
         };
-        if remaining > 0 {
-            let n = n.min(remaining);
-            emit(filter.push(&buf[..n], false))?;
-            remaining -= n;
-        } else if exited {
-            break;
+        emit(filter.push(&buf[..n], false))?;
+        if exited {
+            // A detached descendant may keep writing after the shell dies.
+            after_exit += n;
+            if after_exit > 1024 * 1024 {
+                break;
+            }
         }
     }
-    // A value may extend past the truncation boundary. Withhold the
-    // unresolved suffix in that case, even if it is only a single byte.
-    if remaining != 0 {
-        emit(filter.push(&[], true))?;
+    emit(filter.push(&[], true))?;
+    if truncated && reserved > 0 {
+        tail.drain(..NOTICE.len());
+        send(stream, 0, NOTICE)?;
+    }
+    for chunk in tail.make_contiguous().chunks(CHUNK) {
+        send(stream, 0, chunk)?;
     }
     Ok(child.wait()?)
 }
@@ -270,15 +367,25 @@ pub fn follow(
     child: &mut std::process::Child,
     files: &[std::fs::File],
     stream: &mut impl Write,
+    budget_bytes: u64,
 ) -> Result<std::process::ExitStatus> {
     use std::os::unix::fs::FileExt;
     let mut buf = [0; CHUNK];
     let mut offsets = vec![0; files.len()];
+    let head = budget_bytes - reserve(budget_bytes) as u64;
     loop {
-        let status = child.try_wait()?;
+        let status = if offsets.iter().all(|n| *n == head) {
+            Some(child.wait()?)
+        } else {
+            child.try_wait()?
+        };
+        let end = if status.is_some() { budget_bytes } else { head };
         for (i, (file, offset)) in files.iter().zip(&mut offsets).enumerate() {
-            while *offset < wire::LOG_LIMIT {
-                let len = CHUNK.min((wire::LOG_LIMIT - *offset) as usize);
+            if status.is_some() && end > head {
+                compact(file, budget_bytes)?;
+            }
+            while *offset < end {
+                let len = CHUNK.min((end - *offset) as usize);
                 let n = file.read_at(&mut buf[..len], *offset)?;
                 if n == 0 {
                     break;
@@ -289,9 +396,6 @@ pub fn follow(
         }
         if let Some(status) = status {
             return Ok(status);
-        }
-        if offsets.iter().all(|n| *n == wire::LOG_LIMIT) {
-            return Ok(child.wait()?);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -322,7 +426,8 @@ mod tests {
         bytes.extend_from_slice(b"files");
         let mut reader = &bytes[..];
         let mut forwarded = vec![];
-        let result: i32 = Output::relay(2, false, &mut forwarded, None).receive(&mut reader)?;
+        let result: i32 =
+            Output::relay(2, false, &mut forwarded, None, false).receive(&mut reader)?;
         assert_eq!(result, 42);
         assert_eq!(forwarded, frames);
         assert_eq!(reader, b"files");
@@ -337,8 +442,16 @@ mod tests {
             .arg("-ec")
             .arg(r#"printf start; printf %s "$TOKEN" >&2; head -c 500000 /dev/zero"#);
         let mut raw = vec![];
-        assert!(protected(command, &values, &mut raw)?.success());
-        let mut reader = &raw[..];
+        assert!(protected(command, &values, &mut raw, wire::LOG_LIMIT)?.success());
+        let text = unframe(&raw)?;
+        assert!(!text.windows(7).any(|s| s == b"fixture"));
+        assert!(text.starts_with(b"start***"));
+        assert_eq!(text.len(), wire::LOG_LIMIT as usize);
+        Ok(())
+    }
+
+    fn unframe(raw: &[u8]) -> Result<Vec<u8>> {
+        let mut reader = raw;
         let mut text = vec![];
         while !reader.is_empty() {
             let mut prefix = [0; 4];
@@ -348,9 +461,59 @@ mod tests {
             text.extend_from_slice(&reader[..n]);
             reader = &reader[n..];
         }
-        assert!(!text.windows(7).any(|s| s == b"fixture"));
-        assert!(text.starts_with(b"start***"));
-        assert!(text.len() <= wire::LOG_LIMIT as usize);
+        Ok(text)
+    }
+
+    #[test]
+    fn protected_and_ordinary_failures_keep_a_bounded_tail() -> Result<()> {
+        use std::process::Command;
+        let values = Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        let budget = wire::LOG_LIMIT + TAIL as u64;
+        for secret in [true, false] {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-ec").arg(
+                r#"printf start; head -c 500000 /dev/zero; printf 'failed %s' "$TOKEN" >&2; exit 9"#,
+            );
+            let mut raw = vec![];
+            let status = if secret {
+                protected(command, &values, &mut raw, budget)?
+            } else {
+                let file = tempfile::tempfile()?;
+                let mut child = command
+                    .env_remove("TOKEN")
+                    .stdout(file.try_clone()?)
+                    .stderr(file.try_clone()?)
+                    .spawn()?;
+                follow(&mut child, &[file], &mut raw, budget)?
+            };
+            assert_eq!(status.code(), Some(9));
+            let text = unframe(&raw)?;
+            assert_eq!(text.len(), budget as usize);
+            assert!(text.starts_with(b"start"));
+            assert!(text[text.len() - TAIL..].starts_with(NOTICE));
+            assert!(text.ends_with(if secret { b"failed ***" } else { b"failed " }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keep_exactly_sized_logs_and_use_the_tail_when_one_byte_over() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let budget = limit(true);
+        assert_eq!(budget, 16 * 1024 * 1024);
+        let file = tempfile::tempfile()?;
+        file.write_all_at(b"last", budget - 4)?;
+        compact(&file, budget)?;
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, budget - TAIL as u64)?;
+        assert_eq!(byte, [0]);
+        file.write_all_at(b"!", budget)?;
+        compact(&file, budget)?;
+        let mut end = vec![0; TAIL];
+        file.read_exact_at(&mut end, budget - TAIL as u64)?;
+        assert!(end.starts_with(NOTICE));
+        assert!(end.ends_with(b"last!"));
+        assert_eq!(file.metadata()?.len(), budget);
         Ok(())
     }
 
@@ -365,6 +528,30 @@ mod tests {
         };
         out.mask_reply(&mut reply);
         assert_eq!(reply.log, "failed ***");
+        Ok(())
+    }
+
+    #[test]
+    fn extended_budget_requires_both_peers_and_exactly_one_initial_marker() -> Result<()> {
+        let mut raw = vec![];
+        announce(&mut raw)?;
+        for _ in 0..=wire::LOG_LIMIT as usize / CHUNK {
+            send(&mut raw, 0, &[b'x'; CHUNK])?;
+        }
+        let mut forwarded = vec![];
+        let mut old = Output::relay(1, false, &mut forwarded, None, false);
+        assert!(old.receive::<u32>(&mut &raw[..]).is_err());
+        assert!(forwarded.is_empty());
+        let mut bytes = raw.clone();
+        wire::send(&mut bytes, &17u32)?;
+        let mut peer = Output::relay(1, false, &mut forwarded, None, true);
+        assert_eq!(peer.receive::<u32>(&mut &bytes[..])?, 17);
+        assert_eq!(forwarded, raw);
+        let mut invalid = vec![];
+        announce(&mut invalid)?;
+        announce(&mut invalid)?;
+        let mut peer = Output::relay(1, false, &mut forwarded, None, true);
+        assert!(peer.receive::<u32>(&mut &invalid[..]).is_err());
         Ok(())
     }
 

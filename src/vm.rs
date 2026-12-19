@@ -28,6 +28,8 @@ struct VmRequest {
     live: Option<usize>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     failed_outputs: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    extended_logs: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -409,6 +411,7 @@ impl Executor for Profile {
                         benchmark: crate::benchmark::enabled(),
                         live: (logs.count() > 0).then_some(logs.count()),
                         failed_outputs: logs.failed_outputs(),
+                        extended_logs: logs.extended(),
                     },
                 )?;
                 if let Some(keys) = credentials {
@@ -597,6 +600,7 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         benchmark,
         live,
         failed_outputs,
+        extended_logs,
     } = wire::recv(s)?;
     use crate::secrets;
     let credentials = match request.version {
@@ -617,6 +621,11 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     }
     let mut timings = benchmark.then(crate::benchmark::GuestTimings::default);
     crate::source_disk::receive(s, tmp.path(), source_drive, timings.as_mut())?;
+    let budget = live::limit(extended_logs);
+    if extended_logs {
+        ensure!(live.is_some(), "extended logs require a live job");
+        live::announce(s)?;
+    }
     let log_path = tmp.path().join("job.log");
     let mut command = Command::new("/bin/sh");
     command
@@ -640,7 +649,12 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     match live {
         None => (),
         Some(1) if credentials.is_some() => (),
-        Some(1) => readers.push(File::open(&log_path)?),
+        Some(1) => readers.push(
+            File::options()
+                .read(true)
+                .write(extended_logs)
+                .open(&log_path)?,
+        ),
         Some(n @ 2..=8) => {
             let dir = tmp.path().join("batch-logs");
             fs::create_dir(&dir)?;
@@ -648,6 +662,9 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
                 readers.push(File::create_new(dir.join(i.to_string()))?);
             }
             command.env(live::BATCH_LOGS, dir);
+            if extended_logs {
+                command.env(live::BATCH_EXTENDED, "1");
+            }
             if failed_outputs {
                 command.env(live::FAILED_OUTPUTS, "1");
             }
@@ -656,11 +673,11 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     }
     let start = Instant::now();
     let status = if let Some(keys) = &credentials {
-        live::protected(command, keys, s)?
+        live::protected(command, keys, s, budget)?
     } else if readers.is_empty() {
         command.status()?
     } else {
-        live::follow(&mut command.spawn()?, &readers, s)?
+        live::follow(&mut command.spawn()?, &readers, s, budget)?
     };
     if let Some(t) = timings.as_mut() {
         t.command = start.elapsed();
@@ -744,6 +761,7 @@ mod tests {
                 benchmark: true,
                 live: None,
                 failed_outputs: false,
+                extended_logs: false,
             },
         )?;
         let inputs = tempfile::tempdir()?;
@@ -825,6 +843,29 @@ mod tests {
     }
 
     #[test]
+    fn extended_guest_keeps_failure_output_beyond_the_old_limit() -> Result<()> {
+        let (mut host, mut guest) = UnixStream::pair()?;
+        let worker = thread::spawn(move || guest_request(&mut guest));
+        wire::send(
+            &mut host,
+            &json!({
+                "version":wire::VERSION,"live":1,"extended_logs":true,
+                "command":"head -c 300000 /dev/zero; printf failure >&2; exit 7"
+            }),
+        )?;
+        wire::send_files(&mut host, tempfile::tempdir()?.path())?;
+        let mut frames = vec![];
+        let reply: VmReply =
+            live::Output::relay(1, false, &mut frames, None, true).receive(&mut host)?;
+        assert_eq!(reply.reply.code, 7);
+        assert!(reply.reply.log.is_empty());
+        assert!(frames.starts_with(&[255; 4]));
+        assert!(frames.len() > wire::LOG_LIMIT as usize);
+        assert!(frames.ends_with(b"failure"));
+        worker.join().unwrap()
+    }
+
+    #[test]
     fn guest_injects_only_with_ack_and_blocks_sensitive_outputs() -> Result<()> {
         use crate::secrets;
         let keys = secrets::Values::new(vec![("TOKEN".into(), "fixture".into())])?;
@@ -901,7 +942,7 @@ mod tests {
         fs::write(signal, "")?;
         let mut forwarded = vec![];
         let reply: VmReply =
-            live::Output::relay(2, true, &mut forwarded, None).receive(&mut host)?;
+            live::Output::relay(2, true, &mut forwarded, None, false).receive(&mut host)?;
         assert_eq!(reply.reply.code, 0, "{}", reply.reply.log);
         assert_eq!(forwarded, b"\x81\0\0\x06failed");
         let out = tempfile::tempdir()?;

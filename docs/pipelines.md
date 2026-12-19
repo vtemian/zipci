@@ -21,6 +21,21 @@ TOML uses `[jobs.build]` and `command`. YAML uses `tasks` and `run`. Each job ru
 - `cache` defaults to false. Enable it for deterministic jobs. Keep it off for deployments, live checks and other side effects. Include scripts, fixtures, lockfiles and configuration when narrowing inputs.
 - `--repo DIR` and `--rev COMMIT` select a repository and revision. Uncommitted edits are excluded. `--pipeline FILE` overrides the workflow with a local TOML or YAML file. `--target JOB` selects the job and its prerequisites. `zipci graph` emits Graphviz DOT.
 
+## Follow job output
+
+A terminal running `zipci client run` receives job output on stderr as the
+guest writes it. Set `ZIPCI_LIVE=1` for live output through a pipe, or set
+`ZIPCI_LIVE=0` for completion logs. Secret jobs always use protected streaming.
+JSON summaries stay on stdout. A cache hit has no new command log.
+
+Matching coordinators, workers and guest snapshots support up to 16 MiB per
+live job, including each member of a batch. For larger logs ZipCI reserves
+the last 64 KiB for a truncation notice and the final output. That portion
+arrives at completion. Use a matching batch helper for extended batch logs.
+Older guests and completion logs retain the first 256 KiB. When live output
+falls back to a legacy limit, the coordinator warns that the log may be cut
+short. Protected jobs require compatible workers and guests.
+
 ## Give a trusted job access to secrets
 
 List the environment variable names the job needs. Keep the values outside Git.

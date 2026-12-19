@@ -244,9 +244,9 @@ fn execute(
         wire::read_log(log)?
     } else {
         // Release excess space now, even while the guest drains the prefix.
-        if log.metadata()?.len() > wire::LOG_LIMIT {
-            log.set_len(wire::LOG_LIMIT)?;
-        }
+        let budget =
+            crate::live::limit(env::var(crate::live::BATCH_EXTENDED).as_deref() == Ok("1"));
+        crate::live::compact(&log, budget)?;
         String::new()
     };
     // Only one private copy of the input union needs to fit alongside the
@@ -290,6 +290,7 @@ fn run(
         );
         for i in 0..jobs.len() {
             let file = File::options()
+                .read(true)
                 .write(true)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
                 .open(dir.join(i.to_string()))?;
