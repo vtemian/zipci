@@ -3,6 +3,7 @@
 mod archive;
 pub(crate) mod jobs;
 pub(crate) mod logs;
+pub(crate) mod web;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};

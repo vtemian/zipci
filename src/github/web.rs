@@ -1,0 +1,219 @@
+//! Loopback API. Repository aliases are operator-defined, never filesystem paths.
+use super::{Config, archive, logs, private_meta};
+use crate::hook;
+use anyhow::{Result, ensure};
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, Request, State},
+    http::StatusCode as Code,
+    middleware::{self, Next},
+    response::Response,
+    routing::get,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::PathBuf,
+    sync::Arc,
+};
+
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Grant {
+    file: PathBuf,
+    #[serde(default)]
+    read: BTreeSet<String>,
+    #[serde(default)]
+    write: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    listen: String,
+    repos: BTreeMap<String, PathBuf>,
+    tokens: Vec<Grant>,
+}
+
+struct Server {
+    repos: BTreeMap<String, Arc<Config>>,
+    tokens: BTreeMap<Vec<u8>, Grant>,
+}
+
+type App = Arc<Server>;
+type Http<T> = Result<T, Code>;
+
+impl Server {
+    fn repo(&self, user: &Grant, alias: &str) -> Http<Arc<Config>> {
+        self.repos
+            .get(alias)
+            .filter(|_| user.read.contains(alias) || user.write.contains(alias))
+            .cloned()
+            .ok_or(Code::NOT_FOUND)
+    }
+    fn load(cfg: Settings) -> Result<Self> {
+        let mut repos = BTreeMap::new();
+        let mut states = BTreeSet::new();
+        for (alias, path) in cfg.repos {
+            ensure!(
+                crate::name_ok(&alias) && path.is_absolute(),
+                "invalid repository alias or path"
+            );
+            let repo = Config::load(&path)?;
+            ensure!(
+                states.insert(repo.state.canonicalize()?),
+                "duplicate repository state"
+            );
+            repos.insert(alias, Arc::new(repo));
+        }
+        let mut tokens = BTreeMap::new();
+        for grant in cfg.tokens {
+            ensure!(
+                grant
+                    .read
+                    .iter()
+                    .chain(&grant.write)
+                    .all(|a| repos.contains_key(a)),
+                "unknown repository in token permissions"
+            );
+            ensure!(
+                grant.file.is_absolute() && private_meta(&grant.file)?.is_file(),
+                "invalid token path"
+            );
+            let token = hook::read_secret(&grant.file)?;
+            ensure!(
+                token.len() >= 32 && token.iter().all(u8::is_ascii_graphic),
+                "invalid API token"
+            );
+            ensure!(
+                tokens
+                    .insert(Sha256::digest(token).to_vec(), grant)
+                    .is_none(),
+                "duplicate API token"
+            );
+        }
+        ensure!(
+            !tokens.is_empty() && !repos.is_empty(),
+            "configure repositories and access"
+        );
+        Ok(Self { repos, tokens })
+    }
+}
+
+async fn require(State(app): State<App>, mut req: Request, next: Next) -> Http<Response> {
+    let token = req
+        .headers()
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .ok_or(Code::UNAUTHORIZED)?;
+    let user = app
+        .tokens
+        .get(Sha256::digest(token).as_slice())
+        .ok_or(Code::UNAUTHORIZED)?;
+    req.extensions_mut().insert(user.clone());
+    let mut res = next.run(req).await;
+    res.headers_mut()
+        .insert("cache-control", "private, no-store".parse().unwrap());
+    Ok(res)
+}
+
+async fn projects(State(app): State<App>, Extension(g): Extension<Grant>) -> Json<Value> {
+    let repos: Vec<_> = app
+        .repos
+        .keys()
+        .filter_map(|a| {
+            let c = app.repo(&g, a).ok()?;
+            Some(json!({"alias":a,"repo":c.repo,"branch":c.branch,"write":g.write.contains(a)}))
+        })
+        .collect();
+    Json(json!({"repos":repos}))
+}
+
+async fn query<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Http<Json<T>> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+        .map(Json)
+        .map_err(|_| Code::NOT_FOUND)
+}
+
+#[derive(Deserialize)]
+struct History {
+    before: Option<u64>,
+}
+
+async fn history(
+    State(app): State<App>,
+    Extension(g): Extension<Grant>,
+    Path(alias): Path<String>,
+    Query(q): Query<History>,
+) -> Http<Json<Value>> {
+    let repo = app.repo(&g, &alias)?;
+    query(move || Ok(json!({"runs":archive::page(&repo.state,q.before)?}))).await
+}
+
+async fn detail(
+    State(app): State<App>,
+    Extension(g): Extension<Grant>,
+    Path((alias, id)): Path<(String, u64)>,
+) -> Http<Json<Value>> {
+    let repo = app.repo(&g, &alias)?;
+    query(move || archive::detail(&repo.state, id)).await
+}
+
+#[derive(Deserialize)]
+struct Log {
+    job: String,
+    #[serde(default)]
+    offset: u64,
+}
+
+async fn output(
+    State(app): State<App>,
+    Extension(g): Extension<Grant>,
+    Path((alias, id)): Path<(String, u64)>,
+    Query(log): Query<Log>,
+) -> Http<Json<logs::Page>> {
+    let repo = app.repo(&g, &alias)?;
+    query(move || logs::page(&repo.state, id, &log.job, log.offset)).await
+}
+
+fn routes(app: App) -> Router {
+    Router::new()
+        .route("/api/repos", get(projects))
+        .route("/api/repos/{alias}/runs", get(history))
+        .route("/api/repos/{alias}/runs/{id}", get(detail))
+        .route("/api/repos/{alias}/runs/{id}/logs", get(output))
+        .route_layer(middleware::from_fn_with_state(app.clone(), require))
+        .with_state(app)
+}
+
+pub(crate) fn start(mut args: impl Iterator<Item = String>) -> Result<()> {
+    let usage = "zipci server start [--config FILE]";
+    let path = match args.next().as_deref() {
+        None => "/etc/zipci/server.toml".into(),
+        Some("--config") => args.next().ok_or_else(|| anyhow::anyhow!(usage))?,
+        _ => anyhow::bail!(usage),
+    };
+    ensure!(
+        args.next().is_none() && private_meta(path.as_ref())?.is_file(),
+        "{usage}"
+    );
+    let cfg: Settings = toml::from_str(&fs::read_to_string(path)?)
+        .map_err(|_| anyhow::anyhow!("invalid server config"))?;
+    let addr = hook::loopback(&cfg.listen)?;
+    let app = Arc::new(Server::load(cfg)?);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            eprintln!("ZipCI listening on {}", listener.local_addr()?);
+            axum::serve(listener, routes(app)).await?;
+            Ok(())
+        })
+}
