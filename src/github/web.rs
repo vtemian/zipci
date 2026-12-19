@@ -4,6 +4,7 @@ mod dispatch;
 mod oauth;
 mod results;
 mod session;
+mod setup;
 use super::{Config, archive, logs, private_meta};
 use crate::hook;
 use anyhow::{Result, ensure};
@@ -28,6 +29,8 @@ use std::{
 #[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Grant {
+    #[serde(default)]
+    admin: bool,
     file: PathBuf,
     #[serde(default)]
     read: BTreeSet<String>,
@@ -42,6 +45,7 @@ struct Grant {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    onboarding: Option<PathBuf>,
     dispatch: Option<bool>,
     public_url: Option<String>,
     listen: String,
@@ -54,6 +58,7 @@ struct Settings {
 }
 
 struct Server {
+    onboarding: Option<PathBuf>,
     oauth: Option<Arc<oauth::OAuth>>,
     secrets: BTreeMap<String, Vec<u8>>,
     deployments: BTreeMap<String, Arc<deploy::Project>>,
@@ -70,11 +75,17 @@ impl Server {
     fn repo(&self, user: &Grant, alias: &str) -> Http<Arc<Config>> {
         self.repos
             .get(alias)
-            .filter(|_| user.read.contains(alias) || user.write.contains(alias))
+            .filter(|_| user.admin || user.read.contains(alias) || user.write.contains(alias))
             .cloned()
             .ok_or(Code::NOT_FOUND)
     }
     fn load(cfg: Settings) -> Result<Self> {
+        if let Some(path) = &cfg.onboarding {
+            ensure!(
+                cfg.dispatch != Some(false) && path.is_absolute() && private_meta(path)?.is_dir(),
+                "onboarding requires dispatch and a private directory"
+            );
+        }
         let mut repos = BTreeMap::new();
         let mut states = BTreeSet::new();
         let mut secrets = BTreeMap::new();
@@ -131,7 +142,8 @@ impl Server {
             );
         }
         ensure!(
-            (!tokens.is_empty() || cfg.github.is_some()) && !repos.is_empty(),
+            (!tokens.is_empty() || cfg.github.is_some())
+                && (!repos.is_empty() || cfg.onboarding.is_some()),
             "configure repositories and access"
         );
         if let Some(url) = &cfg.public_url {
@@ -158,6 +170,7 @@ impl Server {
             .transpose()?
             .map(Arc::new);
         Ok(Self {
+            onboarding: cfg.onboarding,
             oauth,
             secrets,
             deployments: deploy::load(cfg.environments, &repos)?,
@@ -207,10 +220,14 @@ async fn projects(State(app): State<App>, Extension(g): Extension<Grant>) -> Jso
         .keys()
         .filter_map(|a| {
             let c = app.repo(&g, a).ok()?;
-            Some(json!({"alias":a,"repo":c.repo,"branch":c.branch,"write":g.write.contains(a)}))
+            Some(json!({"alias":a,"repo":c.repo,"branch":c.branch,"write":g.admin || g.write.contains(a)}))
         })
         .collect();
-    Json(json!({"repos":repos}))
+    let mut reply = json!({"repos":repos});
+    if g.admin && app.onboarding.is_some() {
+        reply["onboarding"] = true.into();
+    }
+    Json(reply)
 }
 
 async fn query<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Http<Json<T>> {
@@ -337,7 +354,7 @@ async fn control(
     Json(body): Json<Control>,
 ) -> Http<Json<Value>> {
     let repo = app.repo(&g, &alias)?;
-    if !g.write.contains(&alias) {
+    if !g.admin && !g.write.contains(&alias) {
         return Err(Code::FORBIDDEN);
     }
     let rerun = match action.as_str() {
@@ -359,6 +376,8 @@ async fn index() -> axum::response::Html<&'static str> {
 fn routes(app: App) -> Router {
     Router::new()
         .route("/api/repos", get(projects))
+        .route("/api/setup", get(setup::status).post(setup::connect))
+        .route("/api/setup/repos", get(setup::list))
         .route(
             "/api/repos/{alias}/deployments",
             get(deploy::history).post(deploy::request),
@@ -415,6 +434,9 @@ fn routes(app: App) -> Router {
 pub(crate) fn start(mut args: impl Iterator<Item = String>) -> Result<()> {
     let usage = "zipci server start [--config FILE]";
     let path = match args.next().as_deref() {
+        None if !std::path::Path::new("/etc/zipci/server.toml").try_exists()? => {
+            "/srv/zipci/dashboard/server.toml".into()
+        }
         None => "/etc/zipci/server.toml".into(),
         Some("--config") => args.next().ok_or_else(|| anyhow::anyhow!(usage))?,
         _ => anyhow::bail!(usage),

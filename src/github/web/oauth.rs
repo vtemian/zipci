@@ -29,6 +29,8 @@ pub(super) struct Settings {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct User {
+    #[serde(default)]
+    admin: bool,
     id: u64,
     #[serde(default)]
     read: BTreeSet<String>,
@@ -74,6 +76,7 @@ pub(super) fn configure(cfg: Settings, base: Option<&str>, aliases: &[&String]) 
             "invalid GitHub user grant"
         );
         let grant = Grant {
+            admin: u.admin,
             file: format!("github:{}", u.id).into(),
             read: u.read,
             write: u.write,
@@ -151,7 +154,7 @@ pub(super) async fn start(State(app): State<App>, Query(q): Query<Start>) -> Htt
     Ok(res)
 }
 
-fn github(url: &str, input: &str, flag: &str) -> Result<Value> {
+pub(super) fn github(url: &str, input: &str, flag: &str) -> Result<Value> {
     let mut child = command("curl")
         .args([
             "--disable",
