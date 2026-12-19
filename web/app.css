@@ -48,3 +48,51 @@ h1 { font-size: clamp(22px, 3vw, 28px); font-weight: 670; letter-spacing: -.035e
 .signin label { font-weight: 550; margin-bottom: -8px }
 .divider { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--muted) }
 .divider::before, .divider::after { content: ""; height: 1px; background: var(--border); flex: 1 }
+
+[hidden] { display: none !important }
+nav { min-width: 0 }
+nav select { color: #f3f6fb; background: #1c2a3a; border-color: #445164; max-width: min(460px, 60%); margin-right: auto }
+.row, .refs, .badge { display: flex; gap: 10px; align-items: center; flex-wrap: wrap }
+.spread { justify-content: space-between }
+.center { text-align: center; margin: 20px 0 }
+.muted, time, .refs, .refs a { color: var(--muted) }
+time, .duration { font-variant-numeric: tabular-nums }
+.mono { font-family: var(--mono); font-size: .94em }
+.refs { font-size: 13px; gap: 6px 15px; margin-top: 5px }
+.refs a, .run-link { text-decoration: none }
+.refs a:hover, .run-link:hover { text-decoration: underline }
+.filters { margin: 24px 0 16px }
+.filters input { flex: 1; max-width: 390px }
+.filters .muted { font-size: 13px; margin-left: auto }
+.runs { margin: 0; padding: 0; list-style: none }
+.run { padding: 18px 22px; display: grid; align-items: center; grid-template-columns: 102px 1fr auto auto; gap: 20px }
+.run + .run { border-top: 1px solid var(--border) }
+.run:hover { background: color-mix(in srgb, var(--link) 4%, transparent) }
+.run-link { color: inherit; font-size: 16px; font-weight: 610; line-height: 1.4 }
+.run-link .mono { color: var(--muted); font-size: 13px; margin-right: 5px; font-weight: normal }
+.run time { font-size: 13px; text-align: end; min-width: 165px }
+.empty { padding: 30px; text-align: center; color: var(--muted) }
+.badge {
+  display: inline-flex; gap: 6px; justify-self: start; color: var(--muted); flex-wrap: nowrap;
+  font-size: 12px; font-weight: 620; padding: 4px 9px; border-radius: 6px;
+  background: color-mix(in srgb, currentColor 9%, transparent);
+}
+.badge span { font: bold 14px/1 var(--mono) }
+[data-state=running] span { font-size: 10px }
+[data-state=failure], [data-state=error] { color: var(--danger) }
+[data-state=success] { color: var(--action) }
+[data-state=running] { color: var(--link) }
+@media (max-width: 790px) {
+  .bar, nav { gap: 10px }
+  nav select { max-width: calc(100% - 88px); font-size: 13px }
+  .run { padding: 14px; grid-template-columns: auto 1fr auto; gap: 10px }
+  .run div:first-of-type { grid-column: 1 / -1; grid-row: 2 }
+  .run time { font-size: 12px; min-width: 0; grid-column: 2; grid-row: 1 }
+  .duration { font-size: 13px; text-align: right }
+}
+@media (max-width: 540px) {
+  .bar { flex-direction: column; align-items: stretch }
+  nav:empty { display: none }
+  .filters .muted { flex-basis: 100% }
+  .filters select { width: 130px }
+}

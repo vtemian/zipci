@@ -51,6 +51,10 @@ class Console(unittest.TestCase):
                 server.shutdown()
         self.assertIn('data-test="passed"', result.stdout, result.stdout[-1200:])
 
+    def test_history(self):
+        self.check_page("/?test=history")
+        self.check_page("/?test=history", 375)
+
     def test_auth(self):
         self.check_page("/?test=auth", 390)
 
