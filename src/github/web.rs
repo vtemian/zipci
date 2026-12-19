@@ -287,7 +287,14 @@ async fn events(
 fn routes(app: App) -> Router {
     Router::new()
         .route("/api/repos", get(projects))
-        .route("/api/repos/{alias}/deployments", get(deploy::history))
+        .route(
+            "/api/repos/{alias}/deployments",
+            get(deploy::history).post(deploy::request),
+        )
+        .route(
+            "/api/repos/{alias}/deployments/{id}/{action}",
+            post(deploy::action),
+        )
         .route("/api/repos/{alias}/runs", get(history))
         .route("/api/repos/{alias}/runs/{id}", get(detail))
         .route("/api/repos/{alias}/runs/{id}/logs", get(output))

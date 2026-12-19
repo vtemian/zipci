@@ -1,7 +1,9 @@
 //! Operator-defined environments. A build can never choose a command.
+mod actions;
 use super::{
     App, Config, Extension, Grant, History, Http, Json, Path, Query, State, archive, query,
 };
+pub(super) use actions::{action, request};
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use serde::Deserialize;
