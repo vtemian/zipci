@@ -55,6 +55,7 @@ pub fn fallback(job: &str, log: &str) {
 pub enum Output<'a> {
     Off,
     Local(&'a [&'a str]),
+    Relay(usize, &'a mut dyn Write),
 }
 
 impl<'a> Output<'a> {
@@ -70,6 +71,7 @@ impl<'a> Output<'a> {
         match self {
             Self::Off => 0,
             Self::Local(jobs) => jobs.len(),
+            Self::Relay(count, _) => *count,
         }
     }
 
@@ -104,17 +106,20 @@ impl<'a> Output<'a> {
             );
             let chunk = &mut buf[..len];
             input.read_exact(chunk)?;
-            if let Self::Local(jobs) = self {
-                let text = clean(&mut tails[member], chunk, false);
-                if !text.is_empty() {
-                    emit(jobs[member], text.as_bytes());
+            match self {
+                Self::Relay(_, output) => send(output, member, chunk)?,
+                Self::Local(jobs) => {
+                    let text = clean(&mut tails[member], chunk, false);
+                    if !text.is_empty() {
+                        emit(jobs[member], text.as_bytes());
+                    }
                 }
+                Self::Off => unreachable!("member check excludes disabled logs"),
             }
         }
     }
 }
 
-#[cfg(any(target_os = "linux", test))]
 fn send(out: &mut impl Write, member: usize, chunk: &[u8]) -> Result<()> {
     out.write_all(&(LOG | (member as u32) << 24 | chunk.len() as u32).to_be_bytes())?;
     out.write_all(chunk)?;
@@ -168,6 +173,24 @@ mod tests {
         assert_eq!(clean(&mut tail, b"\xac\xffok\r\n\xe2", false), "€�ok\n");
         assert_eq!(clean(&mut tail, b"", true), "�");
         assert!(tail.is_empty());
+    }
+
+    #[test]
+    fn relay_preserves_raw_chunks_and_stops_before_output_files() -> Result<()> {
+        let mut frames = vec![];
+        send(&mut frames, 0, b"\xe2")?;
+        send(&mut frames, 1, b"hello")?;
+        send(&mut frames, 0, b"\x82\xac")?;
+        let mut bytes = frames.clone();
+        wire::send(&mut bytes, &42)?;
+        bytes.extend_from_slice(b"files");
+        let mut reader = &bytes[..];
+        let mut forwarded = vec![];
+        let result: i32 = Output::Relay(2, &mut forwarded).receive(&mut reader)?;
+        assert_eq!(result, 42);
+        assert_eq!(forwarded, frames);
+        assert_eq!(reader, b"files");
+        Ok(())
     }
 
     #[test]

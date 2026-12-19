@@ -957,19 +957,15 @@ impl Run<'_> {
         let timeout = Duration::from_secs(job.timeout_secs);
         let disk = worker.is_none().then(|| executor.source_disk()).flatten();
         let mut send = |s: &mut dyn Write| transfer(self.repo, selected, deps, &extras, disk, s);
+        let names = [n];
+        let mut logs = live::Output::local(&names);
         let reply = if let Some(w) = worker {
             eprintln!("{n}: worker {}", w.name);
             w.bind(job.profile.as_deref(), executor.identity())
-                .execute(&command, timeout, &output, &mut send)
+                .execute(&command, timeout, &output, &mut send, &mut logs)
                 .with_context(|| format!("worker {}", w.name))?
         } else {
-            executor.execute(
-                &command,
-                timeout,
-                &output,
-                &mut |s| send(s),
-                &mut live::Output::local(&[n]),
-            )?
+            executor.execute(&command, timeout, &output, &mut |s| send(s), &mut logs)?
         };
         self.finish(
             n,
