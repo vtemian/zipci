@@ -776,6 +776,11 @@ function showDeployments(repo) {
     el("div", {class: "row spread heading"}, el("h1", {}, "Deployments"), refresh), message, selection, content);
 
   let timer, busy = false, snapshot, candidate, revision = 0;
+  let pages = [], lastID;
+  const newer = button("Newer", () => load(false, false, pages.slice(0, -1)));
+  const older = button("Older", () => load(false, false, [...pages, lastID]));
+  const page = el("span", {role: "status", class: "muted"});
+  const paging = el("div", {class: "row paging"}, page, newer, older);
   signal.addEventListener("abort", () => clearTimeout(timer));
   function lock(value) {
     busy = value;
@@ -798,6 +803,7 @@ function showDeployments(repo) {
         history.replaceState(null, "", deploymentsPath(repo));
       }
       snapshot = null;
+      pages = [];
     } catch (error) {
       report(error);
     } finally {
@@ -858,8 +864,15 @@ function showDeployments(repo) {
           item.rollback_of ? "Rollback of #" + item.rollback_of : null),
         source(item), timestamp(item.created)), actions));
     }
-    if (!deployments.length) list.append(el("li", {class: "empty"}, "No deployments yet."));
-    content.replaceChildren(cards, el("h2", {class: "heading"}, "Deployment history"), list);
+    if (!deployments.length) list.append(el("li", {class: "empty"},
+      pages.length ? "No older deployments." : "No deployments yet."));
+    page.textContent = "Page " + (pages.length + 1);
+    lastID = deployments.at(-1)?.id;
+    newer.hidden = !pages.length;
+    older.hidden = deployments.length < 50;
+    paging.hidden = newer.hidden && older.hidden;
+    const history = el("div", {class: "row heading spread"}, el("h2", {}, "Deployment history"), paging);
+    content.replaceChildren(cards, history, list);
   }
 
   function source(item) {
@@ -868,7 +881,7 @@ function showDeployments(repo) {
       el("span", {class: "mono", title: item.sha}, item.sha.slice(0, 8)));
   }
 
-  async function load(keepMessage = false, background = false) {
+  async function load(keepMessage = false, background = false, cursors = pages) {
     if (signal.aborted || busy) return;
     clearTimeout(timer);
     const ticket = ++revision;
@@ -878,10 +891,12 @@ function showDeployments(repo) {
       message.textContent = "";
     }
     try {
-      const data = await api(path);
+      const suffix = cursors.length ? "?before=" + cursors.at(-1) : "";
+      const data = await api(path + suffix);
       if (ticket !== revision) return;
       const key = JSON.stringify(data);
-      if (key !== snapshot) {
+      if (key !== snapshot || cursors !== pages) {
+        pages = cursors;
         draw(data);
         snapshot = key;
       }

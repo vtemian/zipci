@@ -85,6 +85,11 @@
         if (path.endsWith("approve")) return new Response(null, {status: 409});
         return ok(deployment);
       }
+      if (scenario === "deploy-pages") {
+        const deployments = path.endsWith("?before=51") ? [deployment] :
+          Array.from({length: 50}, (_, i) => ({...deployment, id: 100 - i, can_rollback: false}));
+        return ok({environments: [{name: "production", current: 4, approval: true}], deployments});
+      }
       return ok({
         environments: [{name: "production", current: 4, approval: true, can_deploy: true}],
         deployments: [{...deployment, id: 5, can_approve: true, can_reject: true, can_rollback: false,
@@ -168,6 +173,14 @@
       check(operation?.path.endsWith("/cancel") && !$("button.cancel"), "cancel");
     } else if (scenario === "reader" && !$(".deployment")) {
       check($(".pane h2").textContent === "Runner diagnostics" && !$(".actions button"), "reader");
+    } else if (scenario === "deploy-pages") {
+      check(document.querySelectorAll(".deployment").length === 50 && !$(".deployment button"), "latest deployments");
+      $(".paging button:last-child").click();
+      await until(() => $(".deployment button"));
+      check($(".deployment button").textContent === "Roll back to #2" && $(".paging button:last-child").hidden, "older page");
+      $(".paging button").click();
+      await until(() => $(".paging button").hidden);
+      check(document.querySelectorAll(".deployment").length === 50, "newer page");
     } else if ($(".deployment")) {
       check($(".environment").textContent.includes("#4") && $(".deployment .badge").dataset.state === "approval", "environment");
       if (scenario === "reader") {
