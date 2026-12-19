@@ -110,7 +110,8 @@ class ReleaseTest(unittest.TestCase):
         templates = TOOL.parents[1] / "packaging/launchpad/debian/control"
         fields = dict(line.split(": ", 1) for line in templates.read_text().replace("\n ", " ").splitlines()
                       if line.startswith(("Build-Depends:", "Depends:")))
-        self.assertIn("curl", fields["Build-Depends"].split(", "))
+        for tool in ("curl", "openssl"):
+            self.assertIn(tool, fields["Build-Depends"].split(", "))
         deps = "ca-certificates, curl, git, openssh-client, python3 (>= 3.10)"
         self.assertTrue(fields["Depends"].endswith(deps))
         for arch, target in [("amd64", LINUX), ("arm64", "aarch64-unknown-linux-musl")]:
