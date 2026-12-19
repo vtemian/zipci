@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Clone, Deserialize)]
@@ -45,6 +45,7 @@ struct Grant {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    onboarding_profile: Option<PathBuf>,
     onboarding: Option<PathBuf>,
     dispatch: Option<bool>,
     public_url: Option<String>,
@@ -58,14 +59,21 @@ struct Settings {
 }
 
 struct Server {
+    onboarding_profile: PathBuf,
     onboarding: Option<PathBuf>,
     oauth: Option<Arc<oauth::OAuth>>,
-    secrets: BTreeMap<String, Vec<u8>>,
+    registry: Mutex<Registry>,
     deployments: BTreeMap<String, Arc<deploy::Project>>,
     sessions: session::Sessions,
     public_url: Option<String>,
-    repos: BTreeMap<String, Arc<Config>>,
+
     tokens: BTreeMap<Vec<u8>, Grant>,
+}
+
+struct Registry {
+    repos: BTreeMap<String, Arc<Config>>,
+    secrets: BTreeMap<String, Vec<u8>>,
+    workers: Vec<std::thread::JoinHandle<Result<()>>>,
 }
 
 type App = Arc<Server>;
@@ -73,18 +81,22 @@ type Http<T> = Result<T, Code>;
 
 impl Server {
     fn repo(&self, user: &Grant, alias: &str) -> Http<Arc<Config>> {
-        self.repos
+        self.registry
+            .lock()
+            .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+            .repos
             .get(alias)
             .filter(|_| user.admin || user.read.contains(alias) || user.write.contains(alias))
             .cloned()
             .ok_or(Code::NOT_FOUND)
     }
-    fn load(cfg: Settings) -> Result<Self> {
+    fn load(mut cfg: Settings) -> Result<Self> {
         if let Some(path) = &cfg.onboarding {
             ensure!(
                 cfg.dispatch != Some(false) && path.is_absolute() && private_meta(path)?.is_dir(),
                 "onboarding requires dispatch and a private directory"
             );
+            setup::discover(path, &mut cfg.repos)?;
         }
         let mut repos = BTreeMap::new();
         let mut states = BTreeSet::new();
@@ -170,11 +182,17 @@ impl Server {
             .transpose()?
             .map(Arc::new);
         Ok(Self {
+            onboarding_profile: cfg
+                .onboarding_profile
+                .unwrap_or_else(|| crate::onboard::DEFAULT_PROFILE.into()),
             onboarding: cfg.onboarding,
             oauth,
-            secrets,
             deployments: deploy::load(cfg.environments, &repos)?,
-            repos,
+            registry: Mutex::new(Registry {
+                repos,
+                secrets,
+                workers: vec![],
+            }),
             tokens,
             public_url: cfg.public_url,
             sessions: session::Sessions::default(),
@@ -214,20 +232,25 @@ async fn browser(req: Request, next: Next) -> Http<Response> {
     Ok(res)
 }
 
-async fn projects(State(app): State<App>, Extension(g): Extension<Grant>) -> Json<Value> {
-    let repos: Vec<_> = app
+async fn projects(State(app): State<App>, Extension(g): Extension<Grant>) -> Http<Json<Value>> {
+    let registry = app
+        .registry
+        .lock()
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+    let repos: Vec<_> = registry
         .repos
-        .keys()
-        .filter_map(|a| {
-            let c = app.repo(&g, a).ok()?;
-            Some(json!({"alias":a,"repo":c.repo,"branch":c.branch,"write":g.admin || g.write.contains(a)}))
+        .iter()
+        .filter_map(|(a, c)| {
+            let write = g.admin || g.write.contains(a);
+            (write || g.read.contains(a))
+                .then(|| json!({"alias":a,"repo":c.repo,"branch":c.branch,"write":write}))
         })
         .collect();
     let mut reply = json!({"repos":repos});
     if g.admin && app.onboarding.is_some() {
         reply["onboarding"] = true.into();
     }
-    Json(reply)
+    Ok(Json(reply))
 }
 
 async fn query<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Http<Json<T>> {
@@ -379,6 +402,7 @@ fn routes(app: App) -> Router {
         .route("/api/setup", get(setup::status).post(setup::connect))
         .route("/api/setup/repos", get(setup::list))
         .route("/api/setup/preview", post(setup::preview))
+        .route("/api/setup/approve", post(setup::approve))
         .route(
             "/api/repos/{alias}/deployments",
             get(deploy::history).post(deploy::request),

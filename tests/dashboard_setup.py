@@ -23,6 +23,7 @@ def test(binary, root):
     private(root / "guest", guest)
     config = private(root / "server", f"""listen="127.0.0.1:0"
 onboarding="{root}"
+onboarding_profile="{root}/profile"
 [repos]
 [[tokens]]
 file="{root}/owner"
@@ -108,6 +109,28 @@ else:
         assert "make" in preview["pipeline"] and len(preview["digest"]) == 64
         private(root / "workflow", workflow.replace("make", "test"))
         assert api("setup/preview", target)["digest"] != preview["digest"]
+
+        approval = dict(target, alias="demo", digest=preview["digest"])
+        api("setup/approve", approval, 403, guest)
+        api("setup/approve", dict(approval, alias=".."), 400)
+        api("setup/approve", approval, 409)
+        private(root / "workflow", workflow)
+        api("setup/approve", approval, 500)
+        assert not (root / "repositories/demo").exists()
+        private(root / "profile", "fixture")
+        result = api("setup/approve", approval)
+        folder = root / "repositories/demo"
+        assert folder.stat().st_mode & 0o777 == 0o700
+        assert result["webhook"] == "/github/demo" and result["alias"] == "demo"
+        assert (folder / "pipeline.toml").read_text() == preview["pipeline"]
+        assert (folder / "webhook.key").read_text() == result["secret"] and len(result["secret"]) == 64
+        assert api("repos/demo/runs") == {"runs": []}
+        api("repos/demo/runs", status=404, key=guest)
+        api("setup/approve", approval, 409)
+    with server() as api:
+        assert api("repos")["repos"] == [dict(target, alias="demo", write=True)]
+        assert api("repos/demo/runs") == {"runs": []}
+        assert api("repos", key=guest) == {"repos": []}
 
 
 with tempfile.TemporaryDirectory() as tmp:

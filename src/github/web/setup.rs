@@ -226,3 +226,6 @@ pub(super) async fn preview(
     })
     .await
 }
+
+mod approve;
+pub(super) use approve::{approve, discover};

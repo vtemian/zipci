@@ -15,15 +15,22 @@ pub(super) async fn receive(
     headers: HeaderMap,
     body: Bytes,
 ) -> Http<Code> {
-    let repo = app.repos.get(&alias).ok_or(Code::NOT_FOUND)?.clone();
-    let secret = app.secrets.get(&alias).ok_or(Code::NOT_FOUND)?;
+    let (repo, secret) = {
+        let reg = app
+            .registry
+            .lock()
+            .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+        let repo = reg.repos.get(&alias).ok_or(Code::NOT_FOUND)?.clone();
+        let secret = reg.secrets.get(&alias).ok_or(Code::NOT_FOUND)?.clone();
+        (repo, secret)
+    };
     let header = |name: &str| {
         let mut entries = headers.get_all(name).iter();
         let value = entries.next()?.to_str().ok()?;
         entries.next().is_none().then_some(value)
     };
     let tag = header("x-hub-signature-256")
-        .and_then(|h| hook::authenticate(secret, h, &body))
+        .and_then(|h| hook::authenticate(&secret, h, &body))
         .ok_or(Code::UNAUTHORIZED)?;
     let event = header("x-github-event")
         .ok_or(Code::BAD_REQUEST)?
@@ -58,37 +65,65 @@ pub(super) async fn serve(listener: tokio::net::TcpListener, app: App) -> Result
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     // Acquire every lock before accepting events or starting a single job.
-    let mut owners = vec![];
-    for alias in app.secrets.keys() {
-        let repo = app.repos[alias].clone();
-        let lock = github::lock(&repo.state.join("serve.lock"), true)?;
-        owners.push((repo, lock));
-    }
-    let mut threads = vec![];
-    for (repo, lock) in owners {
-        threads.push(thread::spawn(move || {
-            let _guard = lock;
-            repo.worker()
-        }));
+    {
+        let mut registry = app
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("registry unavailable"))?;
+        let mut owners = vec![];
+        for alias in registry.secrets.keys() {
+            let repo = registry.repos[alias].clone();
+            let lock = github::lock(&repo.state.join("serve.lock"), true)?;
+            owners.push((repo, lock));
+        }
+        for (repo, lock) in owners {
+            registry.start(repo, lock)?;
+        }
     }
     eprintln!("ZipCI listening on {}", listener.local_addr()?);
     let stopped = async {
-        while !threads.iter().any(thread::JoinHandle::is_finished) {
+        while app
+            .registry
+            .lock()
+            .is_ok_and(|reg| !reg.workers.iter().any(thread::JoinHandle::is_finished))
+        {
             tokio::time::sleep(Duration::from_millis(300)).await;
         }
     };
     let result = tokio::select! {
-        result=axum::serve(listener,super::routes(app))=>result.map_err(anyhow::Error::from),
+        result=axum::serve(listener,super::routes(app.clone()))=>result.map_err(anyhow::Error::from),
         _=term.recv()=>Ok(()),
         _=interrupt.recv()=>Ok(()),
         _=stopped=>Err(anyhow::anyhow!("repository worker exited")),
     };
     STOP.store(true, Ordering::Relaxed);
     let mut ok = true;
+    let threads = std::mem::take(
+        &mut app
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .workers,
+    );
     for worker in threads {
         worker.thread().unpark();
         ok &= matches!(worker.join(), Ok(Ok(())));
     }
     ensure!(ok, "repository worker failed");
     result
+}
+
+impl super::Registry {
+    pub(super) fn start(
+        &mut self,
+        repo: std::sync::Arc<github::Config>,
+        lock: std::fs::File,
+    ) -> Result<()> {
+        ensure!(!STOP.load(Ordering::Relaxed), "server shutting down");
+        self.workers.push(thread::Builder::new().spawn(move || {
+            let _guard = lock;
+            repo.worker()
+        })?);
+        Ok(())
+    }
 }
