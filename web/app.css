@@ -1,0 +1,50 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f5f7fa; --panel: white; --ink: #162334; --muted: #546478;
+  --border: #d7dfe7; --action: #00664e; --link: #1756ac; --danger: #ac243f;
+  --mono: ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: var(--ink); background: var(--bg);
+  font: 14px/1.5 system-ui, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #10161e; --panel: #18212c; --ink: #eef4fa; --muted: #acbbcf;
+    --border: #344253; --action: #63ecc3; --link: #96bcff; --danger: #ff96a7;
+  }
+}
+* { box-sizing: border-box }
+body, h1, h2, p { margin: 0 }
+a { color: var(--link); text-underline-offset: .2em }
+:focus-visible { outline: 3px solid #599eff; outline-offset: 3px }
+button, .button, input, select {
+  display: inline-flex; align-items: center; justify-content: center;
+  font: inherit; color: inherit; background: var(--panel); text-decoration: none;
+  border: 1px solid var(--border); border-radius: 7px; padding: 8px 12px; min-height: 40px;
+  max-width: 100%; min-width: 0;
+}
+button, .button, select { cursor: pointer; font-weight: 550 }
+button:hover, .button:hover { border-color: var(--action) }
+button:disabled { cursor: wait; opacity: .6 }
+.primary { background: var(--action); color: var(--panel); border-color: var(--action) }
+.primary:hover { filter: brightness(1.12) }
+.skip { position: absolute; top: -100px; background: var(--panel); padding: 12px }
+.skip:focus { top: 4px; left: 8px }
+.frame { max-width: 1350px; margin: auto; padding-inline: clamp(14px, 4vw, 52px) }
+header { color-scheme: dark; background: #101b28; color: #f8fafc }
+.bar, .brand, nav { display: flex; align-items: center; gap: 18px }
+.bar { min-height: 64px; padding-block: 10px; flex-wrap: wrap }
+.brand { color: inherit; text-decoration: none; font-size: 20px; letter-spacing: -.8px; font-weight: 750; gap: 7px }
+.brand svg { fill: #63ecc3 }
+nav { flex: 1; justify-content: end }
+nav button { background: transparent; border-color: #445164; font-size: 13px }
+nav button:hover { border-color: #63ecc3 }
+#notice:not(:empty) { padding-top: 20px; color: var(--danger) }
+main { padding-block: clamp(22px, 4vw, 40px); overflow-wrap: anywhere }
+h1 { font-size: clamp(22px, 3vw, 28px); font-weight: 670; letter-spacing: -.035em; line-height: 1.24 }
+.card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px }
+.signin, .signin form { display: grid; gap: 14px }
+.signin { max-width: 410px; padding: clamp(20px, 4vw, 32px); margin: 9vh auto; box-shadow: 0 10px 24px #151c2d08 }
+.signin h1 { margin-bottom: 12px }
+.signin label { font-weight: 550; margin-bottom: -8px }
+.divider { display: flex; gap: 10px; align-items: center; font-size: 13px; color: var(--muted) }
+.divider::before, .divider::after { content: ""; height: 1px; background: var(--border); flex: 1 }

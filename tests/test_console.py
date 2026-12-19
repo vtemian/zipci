@@ -1,0 +1,59 @@
+"""Offline DOM checks in an isolated Chromium profile. Run with python3 tests/test_console.py."""
+import http.server
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CHROME = os.getenv("CHROME") or shutil.which("chromium") or shutil.which("google-chrome") or (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/app.css", "/app.js", "/fixture.js"):
+            file = ROOT / ("tests/console.js" if path == "/fixture.js" else "web" + path)
+            mime = "text/css" if path.endswith("css") else "text/javascript"
+            body = file.read_bytes()
+        else:
+            body = (ROOT / "web/index.html").read_bytes().replace(
+                b"<script defer", b'<script src="/fixture.js"></script><script defer'
+            )
+            mime = "text/html"
+        self.send_response(200)
+        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'")
+        self.send_header("Content-Type", mime + ";charset=utf-8")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *_):
+        pass
+
+
+class Console(unittest.TestCase):
+    def check_page(self, path, width=1100):
+        with tempfile.TemporaryDirectory() as profile, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                result = subprocess.run([
+                    CHROME, "--headless", "--no-first-run", "--disable-background-networking",
+                    "--disable-extensions", "--user-data-dir=" + profile, "--dump-dom",
+                    "--virtual-time-budget=3000", "--window-size=%d,900" % width,
+                    "http://127.0.0.1:%s%s" % (server.server_port, path)
+                ], capture_output=True, text=True, timeout=30, check=True)
+            finally:
+                server.shutdown()
+        self.assertIn('data-test="passed"', result.stdout, result.stdout[-1200:])
+
+    def test_auth(self):
+        self.check_page("/?test=auth", 390)
+
+
+if __name__ == "__main__":
+    unittest.main()
