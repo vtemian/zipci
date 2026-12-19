@@ -110,6 +110,7 @@ mod tests {
         let tmp = tempfile::tempdir()?;
         let root = tmp.path();
         let mut q = Ledger {
+            record_only: false,
             repo: "demo/app".into(),
             branch: "main".into(),
             runs: vec![],

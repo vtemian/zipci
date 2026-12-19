@@ -86,6 +86,7 @@ mod tests {
     #[test]
     fn busy_queue_and_repeated_failures_do_not_starve_other_deliveries() -> Result<()> {
         let mut q = Ledger {
+            record_only: false,
             repo: "demo/app".into(),
             branch: "main".into(),
             runs: vec![],

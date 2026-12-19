@@ -199,6 +199,7 @@ mod tests {
              INSERT INTO runs SELECT id,json_object('phase','success','created',id) FROM ids;",
         )?;
         let mut ledger = Ledger {
+            record_only: false,
             repo: "demo/app".into(),
             branch: "main".into(),
             runs: vec![],

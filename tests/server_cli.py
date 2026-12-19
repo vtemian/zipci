@@ -32,6 +32,8 @@ listen='127.0.0.1:0'
 secret_file='{root}/secret'
 token_file='{root}/github'
 """)
+    other = (root / "other").read_text()
+    private(root / "other", other.split("secret_file")[0] + "record_only=true\n")
     private(root / "oauth", "oauth_fixturE")
     private(root / "curl", f"""#!{sys.executable} -I
 from urllib.parse import parse_qs
@@ -59,7 +61,7 @@ client_id='fixture'
 secret_file='{root}/oauth'
 [[github.users]]
 id=42
-read=['other']
+write=['other']
 [repos]
 studio='{root}/studio'
 other='{root}/other'
@@ -132,6 +134,14 @@ write=['studio']
             get(cb, 403, None, {"Cookie": pending})
             available = get("/api/repos", 200, None, {"Cookie": session})["repos"]
             assert [r["alias"] for r in available] == ["other"]
+            assert not available[0]["write"]
+            get("/api/repos/other/runs/1/rerun", 403, None,
+                {"Cookie": session, "X-ZipCI-Request": "1"}, {})
+            # A dispatch configuration cannot reuse even an empty recording ledger.
+            private(root / "mixed", other)
+            result = subprocess.run([binary, "server", "github", "list",
+                                     "--config", root / "mixed"], capture_output=True)
+            assert result.returncode and b"separate state" in result.stderr
             headers = {"X-ZipCI-Request": "1"}
             get("/auth/token", 403, None, body={"token": key})
             get("/auth/token", 401, None, headers, {"token": "bad"})

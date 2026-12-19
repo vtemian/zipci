@@ -54,7 +54,9 @@ struct Config {
     branch: String,
     listen: String,
     state: PathBuf,
-    secret_file: PathBuf,
+    #[serde(default)]
+    record_only: bool,
+    secret_file: Option<PathBuf>,
     #[serde(default)]
     https_fetch: bool,
     #[serde(default)]
@@ -132,9 +134,21 @@ impl Config {
                 .all(|&id| id > 0),
             "invalid trusted GitHub user ID"
         );
-        cfg.validate_auth()?;
-        for file in [&cfg.state, &cfg.secret_file]
-            .into_iter()
+        if cfg.record_only {
+            ensure!(
+                cfg.secret_file.is_none()
+                    && cfg.token_file.is_none()
+                    && cfg.app_private_key_file.is_none()
+                    && cfg.installation_id.is_none()
+                    && cfg.checks_app_id.is_none(),
+                "omit GitHub credentials for record_only state"
+            );
+        } else {
+            ensure!(cfg.secret_file.is_some(), "missing secret_file");
+            cfg.validate_auth()?;
+        }
+        for file in std::iter::once(&cfg.state)
+            .chain(cfg.secret_file.iter())
             .chain(cfg.token_file.iter())
             .chain(cfg.app_private_key_file.iter())
             .chain(cfg.profile.iter())
@@ -334,6 +348,8 @@ impl Run {
 
 #[derive(Serialize, Deserialize)]
 struct Ledger {
+    #[serde(default)]
+    record_only: bool,
     repo: String,
     branch: String,
     runs: Vec<Run>,
@@ -425,6 +441,7 @@ fn lock(path: &Path, nonblock: bool) -> Result<File> {
 
 impl Config {
     fn control(&self, id: u64, rerun: bool, failed_only: bool) -> Result<Run> {
+        ensure!(!self.record_only, "local recordings are read-only");
         self.update(|q| {
             if rerun {
                 // Older attempts can outlive the dispatch ledger. The worker
@@ -468,6 +485,7 @@ impl Config {
             serde_json::from_slice(&fs::read(&file)?)?
         } else {
             Ledger {
+                record_only: self.record_only,
                 repo: self.repo.clone(),
                 branch: self.branch.clone(),
                 runs: vec![],
@@ -476,6 +494,10 @@ impl Config {
         ensure!(
             ledger.repo == self.repo && ledger.branch == self.branch,
             "use separate state for each repository and branch"
+        );
+        ensure!(
+            ledger.record_only == self.record_only,
+            "use separate state for local recordings and GitHub dispatch"
         );
         let before = serde_json::to_vec(&ledger)?;
         let active: BTreeSet<_> = ledger
@@ -1030,12 +1052,16 @@ extern "C" fn stop(_: libc::c_int) {
 
 impl Config {
     fn webhook_key(&self) -> Result<Vec<u8>> {
+        let file = self
+            .secret_file
+            .as_ref()
+            .context("set dispatch=false for local recordings")?;
         self.check_policy()?;
         ensure!(
-            private_meta(&self.secret_file)?.is_file(),
+            private_meta(file)?.is_file(),
             "expected a private secret file"
         );
-        let secret = hook::read_secret(&self.secret_file)?;
+        let secret = hook::read_secret(file)?;
         ensure!(
             secret.len() >= 32 && self.independent(&secret)?,
             "use an independent webhook secret of at least 32 bytes"

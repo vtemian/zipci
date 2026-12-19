@@ -243,7 +243,7 @@ async fn projects(State(app): State<App>, Extension(g): Extension<Grant>) -> Htt
         .filter_map(|(a, c)| {
             let write = g.admin || g.write.contains(a);
             (write || g.read.contains(a))
-                .then(|| json!({"alias":a,"repo":c.repo,"branch":c.branch,"write":write}))
+                .then(|| json!({"alias":a,"repo":c.repo,"branch":c.branch,"write":write && !c.record_only}))
         })
         .collect();
     let mut reply = json!({"repos":repos});
@@ -377,7 +377,7 @@ async fn control(
     Json(body): Json<Control>,
 ) -> Http<Json<Value>> {
     let repo = app.repo(&g, &alias)?;
-    if !g.admin && !g.write.contains(&alias) {
+    if repo.record_only || (!g.admin && !g.write.contains(&alias)) {
         return Err(Code::FORBIDDEN);
     }
     let rerun = match action.as_str() {

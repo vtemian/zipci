@@ -119,10 +119,11 @@ pub(super) fn load(
     }
     let mut result = BTreeMap::new();
     for (alias, environments) in groups {
-        let state = &repos
+        let repo = repos
             .get(&alias)
-            .context("unknown environment repository")?
-            .state;
+            .context("unknown environment repository")?;
+        ensure!(!repo.record_only, "local recordings cannot be deployed");
+        let state = &repo.state;
         let lease = crate::github::lock(&state.join("deploy.lock"), true)?;
         init(&archive::open(state)?)?;
         result.insert(
