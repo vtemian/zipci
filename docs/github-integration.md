@@ -75,3 +75,22 @@ python3 tests/github_cli.py /usr/bin/zipci --kvm-profile /srv/zipci/bundle/profi
 ```
 
 The fixture uses a temporary repository, a signed loopback webhook and a local stand-in for the GitHub API. Both the push and approved PR must start fresh guests for the same commit, then the PR rerun must hit its own cache. It also checks stale approvals, cancellation and pending status recovery. It never contacts GitHub. Omit `--kvm-profile` to run the transport and queue tests without KVM.
+
+## Choose workers and job credentials
+
+The repository config accepts an optional table with the same placement rules as a local run. Use absolute paths in trusted directories. Omit unused keys.
+
+```toml
+[execution]
+workers = "/etc/zipci/workers.toml"
+profiles = "/srv/zipci/profiles"
+bundles = "/srv/zipci/bundles"
+observer = "/opt/zipci/observer"
+batch_helper = "/usr/bin/zipci"
+batch_profile = "large"
+secrets_dir = "/etc/zipci/app-secrets"
+```
+
+Without a pool the server runs locally with two slots. A pool defaults to its total capacity, up to 64 slots. Set top-level `jobs` to override this per repository. Use dedicated trusted hosts and account for simultaneous builds when assigning slots to different repositories. The coordinator can use the service account’s SSH agent to connect to the configured workers.
+
+Only pushes to the protected branch and their retries can resolve [job credentials](pipelines.md#give-a-trusted-job-access-to-secrets). An approved PR still lacks the secrets directory. Keep it separate from webhook keys, API tokens, repository state and worker configuration. Jobs that require credentials always execute again on a failed-only retry.

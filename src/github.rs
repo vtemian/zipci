@@ -1,6 +1,7 @@
 //! GitHub is a trigger and status sink. A delivery never supplies a remote,
 //! host command, worker, credential, pipeline path or cache namespace.
 mod archive;
+mod execution;
 pub(crate) mod jobs;
 pub(crate) mod logs;
 pub(crate) mod web;
@@ -50,6 +51,8 @@ struct Config {
     state: PathBuf,
     secret_file: PathBuf,
     token_file: PathBuf,
+    #[serde(default)]
+    execution: execution::Policy,
     profile: Option<PathBuf>,
     pipeline: Option<PathBuf>,
     jobs: Option<usize>,
@@ -116,6 +119,7 @@ impl Config {
                 "use absolute paths in the GitHub config"
             );
         }
+        cfg.execution.validate()?;
         if !cfg.state.exists() {
             fs::DirBuilder::new().mode(0o700).create(&cfg.state)?;
         }
@@ -785,9 +789,12 @@ impl Config {
             .arg("--profile")
             .arg(self.profile_path())
             .arg("--state")
-            .arg(self.state.join("caches").join(scope))
-            .arg("--jobs")
-            .arg(self.jobs.unwrap_or(2).to_string());
+            .arg(self.state.join("caches").join(scope));
+        self.execution
+            .apply(&mut cmd, run.target.review.is_none())?;
+        if let Some(jobs) = self.jobs {
+            cmd.arg("--jobs").arg(jobs.to_string());
+        }
         if let Some(p) = &self.pipeline {
             cmd.arg("--pipeline").arg(p);
         }
