@@ -438,6 +438,24 @@ write=["demo"]
                 assert phase(16, "stale", sent=False)["rerun_of"] == 15
                 assert not (state / "run-16.log").exists()
                 assert len(checks) == 3 and (root / "fetches").read_bytes() == fetches
+
+                # Force a real uncached job failure and supply a synthetic JUnit artifact.
+                live["state"] = "APPROVED"
+                (state / "caches/pr-7").rename(state / "old-cache")
+                artifacts = state / "attempts/17/artifacts/sample"
+                artifacts.mkdir(parents=True)
+                (artifacts / "report.xml").write_text(
+                    '<testsuite><testcase name="private-name" time="1.25">'
+                    '<failure>private-detail</failure></testcase></testsuite>')
+                cli("rerun", "--id", 4)
+                assert phase(17, "failure")["check_run_id"] == 303
+                output = checks[303]["output"]
+                assert "1 failed" in output["summary"] and "1250 ms" in output["summary"]
+                note, = output["annotations"]
+                assert note["path"] == "zipci.toml" and note["start_line"] == note["end_line"] == 1
+                assert note["annotation_level"] == "failure" and "sample" in note["message"]
+                for private in ("private-name", "private-detail", str(root), "should-not-execute"):
+                    assert private not in json.dumps(output)
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
     for path in [state / "runs.json", *state.glob("run-*.log")]:

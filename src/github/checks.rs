@@ -1,4 +1,5 @@
 //! Every attempt owns its own GitHub App check, including reruns of one SHA.
+mod output;
 use super::{Config, Phase, Run};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -71,6 +72,7 @@ fn payload(cfg: &Config, r: &Run, check: &Check) -> Value {
         body["details_url"] = format!("{base}/{}", r.id).into();
     }
     if !r.phase.active() {
+        body["output"] = output::summary(cfg, r);
         body["status"] = "completed".into();
         body["conclusion"] = match r.phase {
             Phase::Success => "success",
