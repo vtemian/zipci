@@ -111,6 +111,15 @@
         if (path.endsWith("approve")) return new Response(null, {status: 409});
         return ok(deployment);
       }
+      if (scenario.startsWith("recover-")) {
+        const applied = operation?.path.endsWith("confirm-applied");
+        const item = {...deployment, id: 8, sha: "ab".repeat(20), previous_id: 4, can_rollback: false,
+          can_reconcile: scenario !== "recover-requester", status: "uncertain"};
+        if (operation) Object.assign(item, {status: applied ? "success" : "unchanged", reconciled: 1710000400});
+        return ok({environments: [{name: "production", approval: true,
+          current: operation ? (applied ? 8 : 4) : null, uncertain: operation ? null : item}],
+          deployments: [item, {...deployment, can_rollback: false}]});
+      }
       if (scenario === "deploy-pages") {
         const deployments = path.endsWith("?before=51") ? [deployment] :
           Array.from({length: 50}, (_, i) => ({...deployment, id: 100 - i, can_rollback: false}));
@@ -244,6 +253,28 @@
       check(operation?.path.endsWith("/cancel") && !$("button.cancel"), "cancel");
     } else if (scenario === "reader" && !$(".deployment")) {
       check($(".pane h2").textContent === "Runner diagnostics" && !$(".actions button"), "reader");
+    } else if (scenario.startsWith("recover-")) {
+      const card = $(".environment");
+      check(card.textContent.includes("Current deployment unknown") && card.textContent.includes("#8"),
+        "unknown release");
+      check(card.textContent.includes("ab".repeat(20)) && card.textContent.includes("#4"), "full SHA and predecessor");
+      check(!$(".deployment button"), "rollback blocked");
+      if (scenario === "recover-requester") {
+        check(!$(".environment button") && card.textContent.includes("approver"), "independent approver required");
+      } else {
+        const applied = scenario === "recover-applied";
+        const decision = document.querySelectorAll(".environment button")[applied ? 0 : 1];
+        let prompt;
+        window.confirm = text => { prompt = text; return false; };
+        decision.click();
+        check(!operation && prompt.includes("#8") && prompt.includes("production") &&
+          prompt.includes(applied ? "took effect" : "unchanged"), "explicit confirmation");
+        window.confirm = () => true;
+        decision.click();
+        await until(() => $(".deployment").textContent.includes("Outcome confirmed"));
+        check(operation.path.endsWith(applied ? "/8/confirm-applied" : "/8/confirm-unchanged"), "record outcome");
+        check($(".environment").textContent.includes("Current deployment #" + (applied ? 8 : 4)), "release restored");
+      }
     } else if (scenario === "deploy-pages") {
       check(document.querySelectorAll(".deployment").length === 50 && !$(".deployment button"), "latest deployments");
       $(".paging button:last-child").click();

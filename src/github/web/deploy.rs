@@ -82,13 +82,20 @@ fn init(db: &Connection) -> Result<()> {
         previous_id INTEGER, rollback_of INTEGER);
         CREATE UNIQUE INDEX IF NOT EXISTS deploying ON deployments(environment)
             WHERE status IN ('pending','running');
-        CREATE INDEX IF NOT EXISTS deployed ON deployments(environment,status,id);",
+        CREATE INDEX IF NOT EXISTS deployed ON deployments(environment,status,id);
+        CREATE TABLE IF NOT EXISTS deployment_reconciliations(
+            deployment_id INTEGER PRIMARY KEY REFERENCES deployments(id),
+            reconciler BLOB NOT NULL, reconciled INTEGER NOT NULL, applied INTEGER NOT NULL);",
     )?;
     // A restart can change both permissions and commands. Never execute an
     // old request in a new policy context, or replay an uncertain side effect.
+    // Older versions also called started deployments interrupted. Recover
+    // these on upgrade without assuming whether a release actually took effect.
     db.execute(
-        "UPDATE deployments SET status='interrupted',finished=?1
-        WHERE status IN ('pending','running')",
+        "UPDATE deployments
+         SET status=CASE WHEN status='pending' AND started IS NULL THEN 'interrupted' ELSE 'uncertain' END,
+             finished=coalesce(finished,?1)
+         WHERE status IN ('pending','running') OR (status='interrupted' AND started IS NOT NULL)",
         [archive::now()?],
     )?;
     Ok(())
@@ -133,19 +140,44 @@ fn principal(grant: &Grant) -> Vec<u8> {
     Sha256::digest(grant.file.as_os_str().as_encoded_bytes()).to_vec()
 }
 
-fn state(db: &Connection, env: &str) -> Result<(Option<i64>, bool)> {
+struct ReleaseState {
+    current: Option<i64>,
+    active: bool,
+    uncertain: Option<i64>,
+}
+
+impl ReleaseState {
+    fn blocked(&self) -> bool {
+        self.active || self.uncertain.is_some()
+    }
+}
+
+fn state(db: &Connection, env: &str) -> Result<ReleaseState> {
+    // Older services could have accepted several actions after a crash.
+    // Reconcile those in order before trusting the rollback chain again.
     Ok(db.query_row(
         "SELECT
         (SELECT max(id) FROM deployments WHERE environment=?1 AND status='success'),
-        EXISTS(SELECT 1 FROM deployments WHERE environment=?1 AND status IN ('pending','running'))",
+        EXISTS(SELECT 1 FROM deployments WHERE environment=?1 AND status IN ('pending','running')),
+        (SELECT min(id) FROM deployments WHERE environment=?1 AND status='uncertain')",
         [env],
-        |r| Ok((r.get(0)?, r.get(1)?)),
+        |r| {
+            let uncertain: Option<i64> = r.get(2)?;
+            Ok(ReleaseState {
+                current: if uncertain.is_none() { r.get(0)? } else { None },
+                active: r.get(1)?,
+                uncertain,
+            })
+        },
     )?)
 }
 
 fn view(db: &Connection, project: &Project, user: &Grant, id: i64) -> Result<Value> {
-    let (mut value, requester) =
-        db.query_row("SELECT * FROM deployments WHERE id=?1", [id], |r| {
+    let (mut value, requester) = db.query_row(
+        "SELECT d.*,r.reconciled FROM deployments d
+             LEFT JOIN deployment_reconciliations r ON d.id=r.deployment_id WHERE d.id=?1",
+        [id],
+        |r| {
             let mut row = Value::Object(Default::default());
             for key in [
                 "id",
@@ -153,6 +185,7 @@ fn view(db: &Connection, project: &Project, user: &Grant, id: i64) -> Result<Val
                 "created",
                 "started",
                 "finished",
+                "reconciled",
                 "previous_id",
                 "rollback_of",
             ] {
@@ -162,7 +195,8 @@ fn view(db: &Connection, project: &Project, user: &Grant, id: i64) -> Result<Val
                 row[key] = Value::String(r.get(key)?);
             }
             Ok((row, r.get::<_, Vec<u8>>("requester")?))
-        })?;
+        },
+    )?;
     let name = value["environment"]
         .as_str()
         .context("missing environment")?;
@@ -171,12 +205,26 @@ fn view(db: &Connection, project: &Project, user: &Grant, id: i64) -> Result<Val
         .get(name)
         .map(|env| env.access(user))
         .unwrap_or_default();
-    let (current, busy) = state(db, name)?;
-    let review = approve && value["status"] == "pending" && requester != principal(user);
+    let state = state(db, name)?;
+    // A legacy success could have been recorded while an earlier release
+    // was still uncertain. Preserve the recorded link in the audit trail
+    // but derive the rollback target from all confirmed outcomes.
+    if value["status"] == "success" || value["status"] == "uncertain" {
+        let previous: Option<i64> = db.query_row(
+            "SELECT max(id) FROM deployments WHERE environment=?1 AND id<?2 AND status='success'",
+            (name, id),
+            |r| r.get(0),
+        )?;
+        value["previous_id"] = json!(previous);
+    }
+    let independent = approve && requester != principal(user);
+    let review = independent && value["status"] == "pending" && state.uncertain.is_none();
+    value["can_reconcile"] = json!(independent && !state.active && state.uncertain == Some(id));
     value["can_approve"] = json!(review);
     value["can_reject"] = json!(review);
-    value["can_rollback"] =
-        json!(deploy && !busy && current == Some(id) && !value["previous_id"].is_null());
+    value["can_rollback"] = json!(
+        deploy && !state.blocked() && state.current == Some(id) && !value["previous_id"].is_null()
+    );
     Ok(value)
 }
 
@@ -195,11 +243,15 @@ pub(super) async fn history(
         let tx = db.transaction()?;
         let mut environments = Vec::new();
         for env in project.environments.values() {
-            let (current, busy) = state(&tx, &env.name)?;
+            let state = state(&tx, &env.name)?;
+            let uncertain = state
+                .uncertain
+                .map(|id| view(&tx, &project, &user, id))
+                .transpose()?;
             let (deploy, approve) = env.access(&user);
             environments.push(
-                json!({"name":env.name,"approval":env.approval,"current":current,
-                "can_deploy":deploy && !busy,"can_approve":approve}),
+                json!({"name":env.name,"approval":env.approval,"current":state.current,
+                "uncertain":uncertain, "can_deploy":deploy && !state.blocked(),"can_approve":approve}),
             );
         }
         let mut select =
@@ -258,15 +310,30 @@ mod tests {
         add("production", "pending")?;
         assert!(add("production", "running").is_err());
         add("test", "running")?;
-        assert_eq!(state(&db, "production")?, (Some(1), true));
-        init(&db)?;
-        assert_eq!(state(&db, "production")?, (Some(1), false));
+        add("legacy", "interrupted")?;
+        db.execute(
+            "UPDATE deployments SET started=1 WHERE environment='legacy'",
+            [],
+        )?;
+        assert!(state(&db, "production")?.blocked());
+        for _ in 0..2 {
+            init(&db)?;
+            let prod = state(&db, "production")?;
+            assert_eq!(prod.current, Some(1));
+            assert!(!prod.blocked());
+            for (env, id) in [("test", 3), ("legacy", 4)] {
+                let recovered = state(&db, env)?;
+                assert_eq!(recovered.uncertain, Some(id));
+                assert_eq!(recovered.current, None);
+                assert!(recovered.blocked());
+            }
+        }
         let n: i64 = db.query_row(
             "SELECT count(*) FROM deployments WHERE status='interrupted' AND finished IS NOT NULL",
             [],
             |row| row.get(0),
         )?;
-        assert_eq!(n, 2);
+        assert_eq!(n, 1);
         Ok(())
     }
 }
