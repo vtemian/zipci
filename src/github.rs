@@ -3,6 +3,7 @@
 mod archive;
 mod auth;
 mod checks;
+mod delivery;
 mod execution;
 pub(crate) mod jobs;
 pub(crate) mod logs;
@@ -484,20 +485,12 @@ impl Config {
             .map(|r| r.id)
             .collect();
         let result = change(&mut ledger)?;
-        let mut retired = vec![];
         for r in &mut ledger.runs {
             if !r.phase.active() && active.contains(&r.id) {
                 r.finished = Some(archive::now()?);
             }
         }
-        while ledger.runs.len() > HISTORY {
-            let i = ledger
-                .runs
-                .iter()
-                .position(|r| !r.phase.active())
-                .context("queue full")?;
-            retired.push(ledger.runs.remove(i).id);
-        }
+        let retired = ledger.retire()?;
         let bytes = serde_json::to_vec(&ledger)?;
         if before != bytes || !file.exists() {
             let mut tmp = tempfile::NamedTempFile::new_in(&self.state)?;
@@ -1036,12 +1029,9 @@ impl Config {
             }
             if self.post(&r) {
                 self.update(|q| {
-                    // Local rerun/cancel traffic can retire terminal records
-                    // while a request is in flight.
-                    if let Some(stored) = q.runs.iter_mut().find(|run| run.id == r.id) {
-                        stored.status_sent = true;
-                        stored.status_pending = false;
-                    }
+                    let stored = q.get(r.id)?;
+                    stored.status_sent = true;
+                    stored.status_pending = false;
                     Ok(())
                 })?;
             } else {
