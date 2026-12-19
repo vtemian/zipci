@@ -20,7 +20,7 @@ pub(in crate::github::web) struct Empty {}
 
 enum Action {
     Request(Request),
-    Reject(i64),
+    Review(i64, bool),
 }
 
 fn internal<E>(_: E) -> Code {
@@ -66,22 +66,41 @@ fn request_run(
     {
         return Err(Code::CONFLICT);
     }
-    db.execute("INSERT INTO deployments(environment, run_id, sha, ref, status, requester, created, previous_id)
-        VALUES(?1,?2,?3,?4,'pending',?5,?6,?7)",
-        params![env.name,request.run_id,sha,format!("refs/heads/{}",repo.branch),principal(user),archive::now().map_err(internal)?,previous]).map_err(internal)?;
+    let now = archive::now().map_err(internal)?;
+    db.execute(
+        "INSERT INTO deployments(environment, run_id, sha, ref, status, requester, created,
+         previous_id, started) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![
+            env.name,
+            request.run_id,
+            sha,
+            format!("refs/heads/{}", repo.branch),
+            if env.approval { "pending" } else { "running" },
+            principal(user),
+            now,
+            previous,
+            (!env.approval).then_some(now),
+        ],
+    )
+    .map_err(internal)?;
     Ok(db.last_insert_rowid())
 }
 
-fn reject(db: &Connection, project: &Project, user: &Grant, id: i64) -> Http<i64> {
+fn review(db: &Connection, project: &Project, user: &Grant, id: i64, approve: bool) -> Http<i64> {
     let item = view(db, project, user, id).map_err(|_| Code::NOT_FOUND)?;
     if item["status"] != "pending" {
         return Err(Code::CONFLICT);
     }
-    if item["can_reject"] != true {
+    let permission = if approve { "can_approve" } else { "can_reject" };
+    if item[permission] != true {
         return Err(Code::FORBIDDEN);
     }
     db.execute(
-        "UPDATE deployments SET reviewer=?1, finished=?2, status='rejected' WHERE id=?3",
+        if approve {
+            "UPDATE deployments SET reviewer=?1, started=?2, status='running' WHERE id=?3"
+        } else {
+            "UPDATE deployments SET reviewer=?1, finished=?2, status='rejected' WHERE id=?3"
+        },
         params![principal(user), archive::now().map_err(internal)?, id],
     )
     .map_err(internal)?;
@@ -105,10 +124,13 @@ async fn update(app: App, user: Grant, alias: String, action: Action) -> Http<Js
             .map_err(internal)?;
         let id = match action {
             Action::Request(body) => request_run(&tx, &repo, &project, &user, body)?,
-            Action::Reject(id) => reject(&tx, &project, &user, id)?,
+            Action::Review(id, approve) => review(&tx, &project, &user, id, approve)?,
         };
         let row = view(&tx, &project, &user, id).map_err(internal)?;
         tx.commit().map_err(internal)?;
+        if row["status"] == "running" {
+            super::execute::start(project, repo, id, row.clone());
+        }
         Ok(Json(row))
     })
     .await
@@ -131,7 +153,8 @@ pub(in crate::github::web) async fn action(
     Json(_): Json<Empty>,
 ) -> Http<Json<Value>> {
     let action = match name.as_str() {
-        "reject" => Action::Reject(id),
+        "reject" => Action::Review(id, false),
+        "approve" => Action::Review(id, true),
         _ => return Err(Code::NOT_FOUND),
     };
     update(app, user, alias, action).await

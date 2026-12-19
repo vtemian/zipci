@@ -1,6 +1,8 @@
 """Run a real loopback server with a synthetic ledger and temporary operator command."""
 import http.client
 import json
+import os
+import time
 from pathlib import Path
 import secrets
 import select
@@ -31,7 +33,18 @@ token_file='{root}/github'
         for i in range(1, 5)
     ]
     private(state / "runs.json", json.dumps(dict(repo="example/app", branch="main", runs=runs)))
-    command = private(root / "command", f"#!/bin/sh\ntouch '{root}/ran'\n")
+    command = private(root / "command", f"""#!/bin/sh
+set -e
+[ -z "$DEPLOY_TEST_CANARY" ]
+printf '%s\\n' "$@" >> '{root}/ran'
+echo private-output >&2
+while [ -f '{root}/hold' ]; do sleep 0.05; done
+if [ -f '{root}/timeout' ]; then
+    (sleep 2; touch '{root}/leak') &
+    wait
+fi
+[ ! -f '{root}/fail' ]
+""")
     command.chmod(0o700)
     settings = f"""listen='127.0.0.1:0'
 [repos]
@@ -40,6 +53,12 @@ app='{repo}'
 repo='app'
 name='production'
 command='{command}'
+[[environments]]
+repo='app'
+name='test'
+command='{command}'
+approval=false
+timeout_secs=1
 """
     keys = {}
     for who, scopes in [("reader", "read"), ("writer", "write"),
@@ -51,7 +70,8 @@ command='{command}'
     config = private(root / "server", settings)
     base = "/api/repos/app/deployments"
     with subprocess.Popen([binary, "server", "start", "--config", config],
-                          stderr=subprocess.PIPE, text=True) as proc:
+                          stderr=subprocess.PIPE, text=True,
+                          env=dict(os.environ, DEPLOY_TEST_CANARY="private")) as proc:
         try:
             assert select.select([proc.stderr], [], [], 10)[0]
             line = proc.stderr.readline()
@@ -91,9 +111,46 @@ command='{command}'
             assert api("reviewer", "/1/reject", {})["status"] == "rejected"
             api("reviewer", "/1/reject", {}, 409)
             assert not (root / "ran").exists()
+
+            def wait_for(deploy_id, status):
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline:
+                    current = next(d for d in api()["deployments"] if d["id"] == deploy_id)
+                    if current["status"] == status:
+                        assert current["finished"] and current["started"]
+                        return current
+                    time.sleep(0.05)
+                raise AssertionError((status, current))
+
+            (root / "hold").touch()
+            assert api(body=create)["id"] == 2
+            for who in ("owner", "writer", "reader"):
+                api(who, "/2/approve", {}, 403)
+            assert api("reviewer", "/2/approve", {})["status"] == "running"
+            api("reviewer", "/2/approve", {}, 409)
+            api(body=create, status=409)
+            (root / "hold").unlink()
+            wait_for(2, "success")
+            assert (root / "ran").read_text().splitlines() == [
+                "--repo", "example/app", "--environment", "production",
+                "--deployment-id", "2", "--run-id", "1",
+                "--sha", "1"*40, "--ref", "refs/heads/main",
+            ]
+            assert api()["environments"][0]["current"] == 2
+            auto = dict(create, environment="test")
+            (root / "fail").touch()
+            assert api(body=auto)["status"] == "running"
+            wait_for(3, "failure")
+            (root / "fail").unlink()
+            (root / "timeout").touch()
+            assert api(body=auto)["id"] == 4
+            wait_for(4, "failure")
+            time.sleep(1.2)
+            assert not (root / "leak").exists()
+            assert api()["environments"][1]["current"] is None
         finally:
             proc.terminate()
-            proc.communicate(timeout=5)
+            assert "private-output" not in proc.communicate(timeout=5)[1]
 
 
 with tempfile.TemporaryDirectory() as tmp:

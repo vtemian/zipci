@@ -1,5 +1,6 @@
 //! Operator-defined environments. A build can never choose a command.
 mod actions;
+mod execute;
 use super::{
     App, Config, Extension, Grant, History, Http, Json, Path, Query, State, archive, query,
 };
@@ -67,7 +68,7 @@ impl Environment {
 }
 
 pub(super) struct Project {
-    _lease: File,
+    lease: File,
     environments: BTreeMap<String, Environment>,
 }
 
@@ -120,7 +121,7 @@ pub(super) fn load(
         result.insert(
             alias,
             Arc::new(Project {
-                _lease: lease,
+                lease,
                 environments,
             }),
         );
