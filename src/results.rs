@@ -15,6 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const MAX_PREVIOUS: usize = 10;
 const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 const MAX_PATH: usize = 1024;
@@ -174,13 +175,18 @@ fn scan(dir: &Path) -> Result<(Listing, Vec<junit::Case>, Vec<String>)> {
     Ok((listing, cases, warnings))
 }
 
-pub(crate) fn report(dir: &Path, _previous: &[PathBuf]) -> Result<Value> {
-    let (listing, cases, warnings) = scan(dir)?;
+/// Callers select attempts from the same project and visibility scope, newest first.
+pub(crate) fn report(dir: &Path, previous: &[PathBuf]) -> Result<Value> {
+    let (listing, mut cases, mut warnings) = scan(dir)?;
+    if !cases.is_empty() {
+        junit::history(&mut cases, previous, &mut warnings);
+    }
     Ok(json!({"artifacts":listing.files, "tests":junit::summary(cases), "warnings":warnings}))
 }
 
 pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let (mut dir, mut file, mut json) = (None, None, false);
+    let mut previous = Vec::new();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--artifacts" if dir.is_none() => {
@@ -188,12 +194,21 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                     args.next().context("missing artifacts directory")?,
                 ))
             }
-            "--download" if file.is_none() && !json => {
+            "--previous" if file.is_none() => {
+                let prior = args
+                    .next()
+                    .filter(|s| !s.starts_with("--"))
+                    .context("missing previous artifacts directory")?;
+                previous.push(PathBuf::from(prior));
+            }
+            "--download" if file.is_none() && !json && previous.is_empty() => {
                 file = Some(args.next().context("missing artifact path")?)
             }
             "--json" if !json && file.is_none() => json = true,
             _ => {
-                bail!("usage: zipci server results --artifacts DIR [--json | --download JOB/FILE]")
+                bail!(
+                    "usage: zipci server results --artifacts DIR [[--previous DIR ...] --json | --download JOB/FILE]"
+                )
             }
         }
     }
@@ -201,7 +216,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if let Some(path) = file {
         io::stdout().lock().write_all(&download(&dir, &path)?)?;
     } else {
-        println!("{}", report(&dir, &[])?);
+        println!("{}", report(&dir, &previous)?);
     }
     Ok(())
 }

@@ -1418,7 +1418,7 @@ const SERVER_HELP: &str = "ZipCI server (Linux KVM)
   zipci server source-disk --output FILE [--group NAME] [--repo DIR] [--rev COMMIT] [--pipeline FILE] [--json]
   zipci server environment --tools python,node [--dry-run] [--json]
   zipci server github <serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
-  zipci server results --artifacts DIR [--json | --download JOB/FILE]
+  zipci server results --artifacts DIR [[--previous DIR ...] --json | --download JOB/FILE]
   zipci server doctor [--profile FILE] [--json]
 
 Default profile: /srv/zipci/bundle/profile.toml

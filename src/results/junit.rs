@@ -1,5 +1,5 @@
 //! Only report names, verdicts and durations. Runner output may contain secrets.
-use super::{Artifact, read_file};
+use super::{Artifact, MAX_PREVIOUS, read_file, scan};
 use anyhow::{Context, Result, bail, ensure};
 use quick_xml::{
     Reader,
@@ -7,7 +7,7 @@ use quick_xml::{
 };
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::fs::File;
+use std::{collections::BTreeMap, fs::File, path::PathBuf};
 
 const MAX_XML: u64 = 2 << 20;
 const MAX_INPUT: u64 = 8 << 20;
@@ -22,6 +22,71 @@ pub(super) struct Case {
     name: String,
     duration_ms: u64,
     status: &'static str,
+    history: Vec<&'static str>,
+    flaky: bool,
+}
+
+// The report path includes the job. Repeated identifiers in a single attempt
+// are ambiguous (e.g. parameterized tests without distinct names).
+type Key<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+impl Case {
+    fn key(&self) -> Key<'_> {
+        (&self.path, &self.suite, &self.class, &self.name)
+    }
+}
+
+fn observations(cases: &[Case]) -> BTreeMap<Key<'_>, Option<&'static str>> {
+    let mut statuses = BTreeMap::new();
+    for case in cases {
+        statuses
+            .entry(case.key())
+            .and_modify(|status| *status = None)
+            .or_insert(Some(case.status));
+    }
+    statuses
+}
+
+pub(super) fn history(cases: &mut [Case], previous: &[PathBuf], warnings: &mut Vec<String>) {
+    if previous.is_empty() {
+        return;
+    }
+    if previous.len() > MAX_PREVIOUS {
+        warnings.push(format!(
+            "Compared only the first {MAX_PREVIOUS} previous attempts."
+        ));
+    }
+    let unique = {
+        let now = observations(cases);
+        cases
+            .iter()
+            .map(|case| now[&case.key()].is_some())
+            .collect::<Vec<_>>()
+    };
+    let mut incomplete = false;
+    for dir in previous.iter().take(MAX_PREVIOUS) {
+        let Ok((_, old_cases, issues)) = scan(dir) else {
+            incomplete = true;
+            continue;
+        };
+        incomplete |= !issues.is_empty();
+        let statuses = observations(&old_cases);
+        for (case, distinct) in cases.iter_mut().zip(&unique) {
+            if !distinct {
+                continue;
+            }
+            if let Some(Some(status)) = statuses.get(&case.key()) {
+                case.history.push(*status);
+            }
+        }
+    }
+    if incomplete {
+        warnings.push("Some previous reports could not be fully read.".into());
+    }
+    for case in cases {
+        let seen = |s| case.status == s || case.history.contains(&s);
+        case.flaky = seen("passed") && seen("failed");
+    }
 }
 
 pub(super) fn summary(cases: Vec<Case>) -> Value {
@@ -29,7 +94,7 @@ pub(super) fn summary(cases: Vec<Case>) -> Value {
     json!({
         "total":cases.len(), "passed":count("passed"), "failed":count("failed"),
         "skipped":count("skipped"), "duration_ms":cases.iter().map(|case| case.duration_ms).sum::<u64>(),
-        "cases":cases
+        "flaky":cases.iter().filter(|case| case.flaky).count(), "cases":cases
     })
 }
 
@@ -133,6 +198,8 @@ fn parse(data: &[u8], file: &Artifact, remaining: usize) -> Result<Vec<Case>> {
                             name,
                             duration_ms: (seconds * 1000.).round() as u64,
                             status: "passed",
+                            history: Vec::new(),
+                            flaky: false,
                         })
                     }
                     (b"error" | b"failure", Some(Frame::Case(case))) => {

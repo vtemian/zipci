@@ -141,3 +141,114 @@ fn malformed_or_oversized_xml_cannot_contribute_partial_cases() -> anyhow::Resul
     assert_eq!(listing["warnings"].as_array().unwrap().len(), 4);
     Ok(())
 }
+
+#[test]
+fn history_matches_unique_cases_by_job_report_suite_class_and_name() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    for dir in ["now", "recent", "older"] {
+        fs::create_dir_all(root.join(dir).join("unit"))?;
+    }
+    let write = |path: &str, body: &str| {
+        fs::write(
+            root.join(path),
+            format!(r#"<testsuite name="s">{body}</testsuite>"#),
+        )
+    };
+    write(
+        "now/unit/a.xml",
+        r#"
+        <testcase name="first"/>
+        <testcase name="second"><failure/></testcase>
+        <testcase name="third" classname="x"/>
+        <testcase name="fourth"/>
+        <testcase name="repeated"/>
+        <testcase name="repeated"/>
+        <testcase name="different-suite"/>
+    "#,
+    )?;
+    write(
+        "recent/unit/a.xml",
+        r#"
+        <testcase name="first"><skipped/></testcase>
+        <testcase name="second"/>
+        <testcase name="third"><failure/></testcase>
+        <testcase name="fourth"><failure/></testcase>
+        <testcase name="fourth"/>
+        <testcase name="repeated"><failure/></testcase>
+        <testsuite name="s2"><testcase name="different-suite"><failure/></testcase></testsuite>
+    "#,
+    )?;
+    write(
+        "older/unit/a.xml",
+        r#"<testcase name="first"><error/></testcase>"#,
+    )?;
+    fs::create_dir(root.join("older/other"))?;
+    write(
+        "older/other/a.xml",
+        r#"<testcase name="fourth"><error/></testcase>"#,
+    )?;
+    write(
+        "older/unit/b.xml",
+        r#"<testcase name="fourth"><error/></testcase>"#,
+    )?;
+    fs::write(root.join("older/unit/private.xml"), "<")?;
+    let output = results(&root.join("now"))
+        .current_dir(root)
+        .args([
+            "--previous",
+            "recent",
+            "--previous",
+            "missing",
+            "--previous",
+            "older",
+            "--json",
+        ])
+        .output()?;
+    assert!(output.status.success());
+    let doc: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(!doc.to_string().contains("private"));
+    assert_eq!(doc["warnings"].as_array().unwrap().len(), 1);
+    let tests = &doc["tests"];
+    assert_eq!(tests["flaky"], 2);
+    assert_eq!(tests["failed"], 1);
+    let cases = tests["cases"].as_array().unwrap();
+    assert_eq!(cases[0]["history"], json!(["skipped", "failed"]));
+    assert_eq!(cases[0]["flaky"], true);
+    assert_eq!(cases[1]["history"], json!(["passed"]));
+    for case in &cases[2..] {
+        assert_eq!(case["history"], json!([]));
+        assert_eq!(case["flaky"], false);
+    }
+    Ok(())
+}
+
+#[test]
+fn history_checks_only_ten_previous_attempts() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    fs::create_dir_all(root.join("now/unit"))?;
+    fs::create_dir_all(root.join("old/unit"))?;
+    fs::write(
+        root.join("now/unit/a.xml"),
+        r#"<testsuite><testcase name="a"/></testsuite>"#,
+    )?;
+    fs::write(
+        root.join("old/unit/a.xml"),
+        r#"<testsuite><testcase name="a"><error/></testcase></testsuite>"#,
+    )?;
+    let mut cmd = results(&root.join("now"));
+    for i in 0..10 {
+        cmd.arg("--previous").arg(root.join(i.to_string()));
+    }
+    let output = cmd
+        .arg("--previous")
+        .arg(root.join("old"))
+        .arg("--json")
+        .output()?;
+    assert!(output.status.success());
+    let doc: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(doc["tests"]["flaky"], 0);
+    assert_eq!(doc["warnings"].as_array().unwrap().len(), 1);
+    Ok(())
+}
