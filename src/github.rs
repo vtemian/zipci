@@ -1,6 +1,7 @@
 //! GitHub is a trigger and status sink. A delivery never supplies a remote,
 //! host command, worker, credential, pipeline path or cache namespace.
 mod archive;
+mod auth;
 mod checks;
 pub(crate) mod jobs;
 pub(crate) mod logs;
@@ -33,6 +34,7 @@ use std::{
 const HELP: &str =
     "zipci server github <serve|list|history|logs|cancel|rerun> --config FILE [--id ID] [--json]
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
+For App authentication replace token_file with checks_app_id, installation_id and app_private_key_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
 the configured branch. PRs require same-repo code and explicit approval of the SHA.
 Logs accept --job NAME and --follow. History accepts --before ID or --id ID. Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again. Use rerun --failed to reuse verified successes.";
@@ -50,7 +52,11 @@ struct Config {
     listen: String,
     state: PathBuf,
     secret_file: PathBuf,
-    token_file: PathBuf,
+    token_file: Option<PathBuf>,
+    app_private_key_file: Option<PathBuf>,
+    installation_id: Option<u64>,
+    #[serde(skip)]
+    installation_token: auth::Cache,
     checks_app_id: Option<u64>,
     profile: Option<PathBuf>,
     pipeline: Option<PathBuf>,
@@ -109,8 +115,11 @@ impl Config {
             cfg.approvers.iter().all(|&id| id > 0),
             "invalid approver ID"
         );
-        for file in [&cfg.state, &cfg.secret_file, &cfg.token_file]
+        cfg.validate_auth()?;
+        for file in [&cfg.state, &cfg.secret_file]
             .into_iter()
+            .chain(cfg.token_file.iter())
+            .chain(cfg.app_private_key_file.iter())
             .chain(cfg.profile.iter())
             .chain(cfg.pipeline.iter())
         {
@@ -502,11 +511,7 @@ fn token(path: &Path) -> Result<String> {
     );
     let s = String::from_utf8(hook::read_secret(path)?)
         .map_err(|_| anyhow::anyhow!("invalid GitHub token"))?;
-    ensure!(
-        s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-        "invalid GitHub token"
-    );
+    auth::validate_token(&s)?;
     Ok(s)
 }
 
@@ -520,6 +525,16 @@ impl Config {
     }
 
     fn github(&self, method: &str, path: &str, payload: Option<&Value>) -> Result<Value> {
+        let auth = self.api_token()?;
+        Self::request(
+            method,
+            &format!("repos/{}/{path}", self.repo),
+            payload,
+            &auth,
+        )
+    }
+
+    fn request(method: &str, path: &str, payload: Option<&Value>, auth: &str) -> Result<Value> {
         let mut cmd = command("curl");
         cmd.args([
             "--disable",
@@ -549,12 +564,8 @@ impl Config {
                 &data.to_string(),
             ]);
         }
-        let auth = token(&self.token_file)?;
         let mut child = cmd
-            .arg(format!(
-                "https://api.github.com/repos/{}/{}",
-                self.repo, path
-            ))
+            .arg(format!("https://api.github.com/{path}"))
             .stderr(Stdio::null())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -572,7 +583,7 @@ impl Config {
             status == if method == "POST" { "201" } else { "200" },
             "GitHub request failed, expected HTTP 2xx"
         );
-        if path.starts_with("statuses/") {
+        if path.split('/').nth(3) == Some("statuses") && method == "POST" {
             Ok(Value::Null)
         } else {
             Ok(serde_json::from_str(body)?)
@@ -959,7 +970,7 @@ impl Config {
         );
         let secret = hook::read_secret(&self.secret_file)?;
         ensure!(
-            secret.len() >= 32 && secret != token(&self.token_file)?.as_bytes(),
+            secret.len() >= 32 && self.independent(&secret)?,
             "use an independent webhook secret of at least 32 bytes"
         );
         Ok(secret)
