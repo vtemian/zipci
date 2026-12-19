@@ -65,3 +65,74 @@ fn lists_runs_and_paginates_in_json() -> anyhow::Result<()> {
     assert_eq!(json.trim(), r#"{"runs":[]}"#);
     Ok(())
 }
+
+#[test]
+fn rejects_unsafe_servers_and_unprotected_tokens_before_connecting() -> anyhow::Result<()> {
+    for server in [
+        "http://localhost",
+        "http://ci.example.org",
+        "http://127.0.0.1@ci.example.org",
+        "http://[::2]:1234",
+        "https://ci.example.org/?url",
+        "https://user:password@ci.example.org",
+        "file:///tmp/localhost",
+    ] {
+        let (home, mut cmd) = client(server)?;
+        let out = cmd.env("PATH", home.path()).arg("runs").output()?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("HTTPS origin"));
+    }
+    let (home, mut cmd) = client("https://ci.example.org:443")?;
+    let token = home.path().join(".config/zipci/token");
+    cmd.env("PATH", home.path()).arg("runs");
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o644))?;
+    assert!(String::from_utf8(cmd.output()?.stderr)?.contains("token file must be private"));
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600))?;
+    fs::write(&token, "secret\r\nX-header: injected")?;
+    let out = String::from_utf8(cmd.output()?.stderr)?;
+    assert!(out.contains("invalid client token") && !out.contains("secret"));
+    let dest = token.with_extension("other");
+    fs::rename(&token, &dest)?;
+    std::os::unix::fs::symlink(dest, token)?;
+    assert!(String::from_utf8(cmd.output()?.stderr)?.contains("reading client token"));
+    Ok(())
+}
+
+#[test]
+fn curl_receives_credentials_only_on_stdin_and_never_relays_redirect_bodies() -> anyhow::Result<()>
+{
+    let (home, mut cmd) = client("https://ci.example.org")?;
+    let curl = home.path().join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "--disable" ]
+case "$*" in *client-token*|*--location*) exit 7 ;; esac
+IFS= read -r header
+[ "$header" = "Authorization: Bearer client-token" ]
+printf 'private response content\n302'
+"#,
+    )?;
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700))?;
+    let out = cmd
+        .env("PATH", home.path())
+        .env_remove("HOME")
+        .args(["runs", "--config"])
+        .arg(home.path().join(".config/zipci/client.toml"))
+        .output()?;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let error = String::from_utf8(out.stderr)?;
+    assert!(
+        error.contains("HTTP 302") && !error.contains("private") && !error.contains("client-token")
+    );
+    Ok(())
+}
+
+#[test]
+fn json_safely_encodes_terminal_controls_without_losing_data() -> anyhow::Result<()> {
+    let body = r#"{"runs":[{"title":"headline\u009b\u202e"}]}"#;
+    let text = get(&["runs", "--json"], vec![("", body)])?;
+    assert_eq!(text.trim(), body);
+    Ok(())
+}

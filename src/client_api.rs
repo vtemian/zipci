@@ -12,6 +12,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+const MAX_BODY: usize = 2 * 1024 * 1024;
+const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
 const HELP: &str = "zipci runs [--before ID] [--config FILE] [--json]
 Default configuration is ~/.config/zipci/client.toml.";
 
@@ -119,7 +121,7 @@ impl Client {
                 "--max-time",
                 "15",
                 "--max-filesize",
-                "2097152",
+                &MAX_BODY.to_string(),
                 "--header",
                 "@-",
                 "--header",
@@ -142,12 +144,12 @@ impl Client {
             .stdout
             .take()
             .unwrap()
-            .take(2097157)
+            .take((MAX_BODY + STATUS_BYTES + 1) as u64)
             .read_to_end(&mut data);
         let status = child.wait()?;
         sent?;
         ensure!(
-            received? <= 2097156 && status.success(),
+            received? <= MAX_BODY + STATUS_BYTES && status.success(),
             "ZipCI request failed or response too large"
         );
         let (body, code) = std::str::from_utf8(&data)?
@@ -157,6 +159,27 @@ impl Client {
         ensure!((200..300).contains(&code), "ZipCI returned HTTP {code}");
         Ok(serde_json::from_str(body)?)
     }
+}
+
+fn unsafe_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+// serde_json escapes C0 controls. Encode C1 and bidirectional controls too,
+// preserving the decoded values for programs consuming the JSON stream.
+fn print_json(value: &Value) -> Result<()> {
+    use std::fmt::Write as _;
+    let mut line = String::new();
+    for c in value.to_string().chars() {
+        if unsafe_char(c) {
+            write!(line, "\\u{:04x}", c as u32)?;
+        } else {
+            line.push(c);
+        }
+    }
+    writeln!(std::io::stdout().lock(), "{line}")?;
+    Ok(())
 }
 
 fn display(run: &Value) -> Result<()> {
@@ -177,7 +200,7 @@ fn display(run: &Value) -> Result<()> {
     println!(
         "{}",
         line.chars()
-            .filter(|c| !c.is_control())
+            .filter(|&c| !unsafe_char(c))
             .collect::<String>()
             .trim_end()
     );
@@ -217,7 +240,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let page = client.get(&before.map(|id| format!("?before={id}")).unwrap_or_default())?;
     let runs = page["runs"].as_array().context("missing runs")?;
     if structured {
-        println!("{page}");
+        print_json(&page)?;
     } else if runs.is_empty() {
         println!("No runs found.");
     } else {
