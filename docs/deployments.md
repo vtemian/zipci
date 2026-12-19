@@ -52,11 +52,21 @@ All endpoints are relative to `/api/repos/{alias}/deployments`. Use an authentic
 | POST `/{id}/approve` | `{}` | Start the approved command. |
 | POST `/{id}/reject` | `{}` | Close the request without running the command. |
 | POST `/{id}/rollback` | `{}` | Request the previous successful revision of the current deployment, subject to the same approval policy. |
+| POST `/{id}/confirm-applied` | `{}` | Record that the interrupted release took effect. |
+| POST `/{id}/confirm-unchanged` | `{}` | Record that the interrupted release left the previous state in place. |
 
-The response to each POST is a deployment record. Poll the collection for completion. An environment’s `current` is the latest successful deployment ID. The current record’s `previous_id` identifies the rollback target. The new record’s `rollback_of` identifies the deployment being reversed. A stale rollback request or a conflicting change returns HTTP 409.
+The response to each POST is a deployment record. Poll the collection for completion. An environment’s `current` is the latest confirmed successful deployment ID once recovery is complete. The current record’s `previous_id` identifies the rollback target. The new record’s `rollback_of` identifies the deployment being reversed. A stale rollback request or a conflicting change returns HTTP 409.
 
 ## Recovery
 
 History is stored in each repository’s private `history.sqlite3`. One deployment-enabled service can hold that repository’s `deploy.lock` at a time. If the service dies while a foreground command is still running, that command retains the lock until it exits. Check for remaining commands before restarting. Never remove the lock file to bypass a live lock.
 
-A restart marks pending and running records `interrupted` and preserves the last recorded success. The external rollout may have completed before ZipCI could save its result. Check the actual environment and reconcile any change before submitting another request. ZipCI never automatically replays interrupted work.
+A restart closes an unapproved request as `interrupted`. No command ran, so the environment remains available. A deployment that reached `running` becomes `uncertain`. The external rollout may have completed before ZipCI saved its result. ZipCI never automatically replays it.
+
+While any release is uncertain, the environment returns `current` as `null` and blocks new releases and rollbacks. The `uncertain` field includes the deployment to check, even on older history pages. Other environments remain available.
+
+1. Check the live revision and the release system’s audit trail against the deployment ID, run ID and full SHA. If the result is partial or ambiguous, keep the environment blocked until you can establish a known state.
+2. A person other than the requester with repository `write` and `approve` must confirm the outcome, even for an automatic test deployment. Use `confirm-applied` for a verified rollout or `confirm-unchanged` if the previous state remained in place. Neither action runs the command.
+3. Refresh the collection. ZipCI records the approver’s principal, outcome and reconciliation time. The deployment shows `reconciled` in Unix seconds and status `success` or `unchanged`. A second confirmation returns HTTP 409.
+
+On upgrade, older interrupted releases with a start time also require reconciliation. Verify those in chronological order using the release history. ZipCI rebuilds the rollback target from confirmed successes, including any recovered deployment that took effect before a later recorded success.

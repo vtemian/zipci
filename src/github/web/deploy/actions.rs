@@ -21,6 +21,7 @@ pub(in crate::github::web) struct Empty {}
 enum Action {
     Request(Request),
     Review(i64, bool),
+    Reconcile(i64, bool),
     Rollback(i64),
 }
 
@@ -42,8 +43,8 @@ fn request_run(
     if !env.access(user).0 {
         return Err(Code::FORBIDDEN);
     }
-    let (previous, busy) = state(db, &env.name).map_err(internal)?;
-    if busy {
+    let state = state(db, &env.name).map_err(internal)?;
+    if state.blocked() {
         return Err(Code::CONFLICT);
     }
     // Never use a caller-provided ref, SHA, or output artifact.
@@ -72,7 +73,7 @@ fn request_run(
         sha: sha.into(),
         reference: format!("refs/heads/{}", repo.branch),
     };
-    queue(db, env, user, target, previous, None)
+    queue(db, env, user, target, state.current, None)
 }
 
 struct Revision {
@@ -161,6 +162,41 @@ fn review(db: &Connection, project: &Project, user: &Grant, id: i64, approve: bo
     Ok(id)
 }
 
+// The caller holds an IMMEDIATE transaction. Confirm only the recorded
+// release, with no caller-supplied target and no command invocation.
+fn reconcile(
+    db: &Connection,
+    project: &Project,
+    user: &Grant,
+    id: i64,
+    applied: bool,
+) -> Http<i64> {
+    let item = view(db, project, user, id).map_err(|_| Code::NOT_FOUND)?;
+    if item["status"] != "uncertain" {
+        return Err(Code::CONFLICT);
+    }
+    if item["can_reconcile"] != true {
+        return Err(Code::FORBIDDEN);
+    }
+    db.execute(
+        "INSERT INTO deployment_reconciliations(deployment_id,reconciler,reconciled,applied)
+         VALUES(?1,?2,?3,?4)",
+        params![
+            id,
+            principal(user),
+            archive::now().map_err(internal)?,
+            applied
+        ],
+    )
+    .map_err(internal)?;
+    db.execute(
+        "UPDATE deployments SET status=?1 WHERE id=?2 AND status='uncertain'",
+        params![if applied { "success" } else { "unchanged" }, id],
+    )
+    .map_err(internal)?;
+    Ok(id)
+}
+
 async fn update(app: App, user: Grant, alias: String, action: Action) -> Http<Json<Value>> {
     let repo = app.repo(&user, &alias)?;
     if !user.write.contains(&alias) {
@@ -179,6 +215,7 @@ async fn update(app: App, user: Grant, alias: String, action: Action) -> Http<Js
         let id = match action {
             Action::Request(body) => request_run(&tx, &repo, &project, &user, body)?,
             Action::Rollback(id) => rollback(&tx, &project, &user, id)?,
+            Action::Reconcile(id, applied) => reconcile(&tx, &project, &user, id, applied)?,
             Action::Review(id, approve) => review(&tx, &project, &user, id, approve)?,
         };
         let row = view(&tx, &project, &user, id).map_err(internal)?;
@@ -209,6 +246,8 @@ pub(in crate::github::web) async fn action(
 ) -> Http<Json<Value>> {
     let action = match name.as_str() {
         "rollback" => Action::Rollback(id),
+        "confirm-applied" => Action::Reconcile(id, true),
+        "confirm-unchanged" => Action::Reconcile(id, false),
         "reject" => Action::Review(id, false),
         "approve" => Action::Review(id, true),
         _ => return Err(Code::NOT_FOUND),

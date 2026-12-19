@@ -1,4 +1,5 @@
 """Run a real loopback server with a synthetic ledger and temporary operator command."""
+from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import http.client
 import json
@@ -62,6 +63,10 @@ name='test'
 command='{command}'
 approval=false
 timeout_secs=1
+[[environments]]
+repo='app'
+name='uat'
+command='{command}'
 """
     keys = {}
     for who, scopes in [("reader", "read"), ("writer", "write"),
@@ -91,6 +96,8 @@ timeout_secs=1
                 response = conn.getresponse()
                 data = response.read()
                 conn.close()
+                if status is None:
+                    return response.status
                 assert response.status == status, (suffix, status, response.status, data)
                 if status == 200:
                     assert str(root).encode() not in data
@@ -179,11 +186,12 @@ timeout_secs=1
             assert api(suffix="?before=5")["deployments"][0]["id"] == 4
 
             # Crash with one pending request and another environment in flight.
-            assert api(body=dict(create, run_id=4))["status"] == "pending"
+            assert api(body=dict(create, environment="uat", run_id=4))["status"] == "pending"
             before = (root / "ran").read_text()
             hold = root / "hold"
             hold.touch()
-            assert api(body=dict(auto, run_id=4))["status"] == "running"
+            assert api(body=dict(create, run_id=4))["id"] == 8
+            assert api("reviewer", "/8/approve", {})["status"] == "running"
             deadline = time.monotonic() + 5
             while (root / "ran").read_text() == before:
                 assert time.monotonic() < deadline
@@ -206,6 +214,14 @@ timeout_secs=1
                         assert time.monotonic() < deadline
                         time.sleep(0.05)
             completed = (root / "ran").read_text()
+            # A pre-upgrade environment may have later releases despite
+            # multiple interrupted commands, with a stale rollback chain.
+            with sqlite3.connect(state / "history.sqlite3") as db:
+                for status in ("interrupted", "interrupted", "success", "interrupted"):
+                    db.execute("""INSERT INTO deployments(
+                        environment,run_id,sha,ref,status,requester,created,started,finished)
+                        SELECT 'test',run_id,sha,ref,?,requester,created,started,finished
+                        FROM deployments WHERE id=4""", (status,))
             with subprocess.Popen([binary, "server", "start", "--config", config],
                                   stderr=subprocess.PIPE, text=True) as restarted:
                 try:
@@ -214,11 +230,51 @@ timeout_secs=1
                     assert line.startswith("ZipCI listening on 127.0.0.1:"), line
                     port = int(line.rsplit(":", 1)[1])
                     restored = api()
-                    assert restored["environments"][0]["current"] == 6
-                    assert [d["status"] for d in restored["deployments"][:2]] == [
-                        "interrupted", "interrupted",
-                    ]
+                    prod, test_env, uat = restored["environments"]
+                    assert uat["uncertain"] is None and uat["can_deploy"]
+                    assert prod["current"] is None and not prod["can_deploy"]
+                    assert prod["uncertain"]["id"] == 8 and not prod["uncertain"]["can_reconcile"]
+                    assert not any(d["can_rollback"] for d in restored["deployments"])
+                    pending = next(d for d in restored["deployments"] if d["id"] == 7)
+                    assert pending["status"] == "interrupted" and not pending["started"]
                     api("reviewer", "/7/approve", {}, 409)
+                    api("reviewer", "/7/confirm-applied", {}, 409)
+                    api(body=dict(create, run_id=4), status=409)
+                    api(suffix="/6/rollback", body={}, status=409)
+                    for who in ("reader", "writer", "owner"):
+                        api(who, "/8/confirm-applied", {}, 403)
+                    api("reviewer", "/8/confirm-applied", {}, 403, csrf=False)
+                    api("reviewer", "/8/confirm-applied", {"sha": "a"*40}, 422)
+                    # Current recovery information survives history pagination.
+                    info = api("reviewer", "?before=5")["environments"][0]["uncertain"]
+                    assert info["can_reconcile"] and info["previous_id"] == 6
+                    with ThreadPoolExecutor(max_workers=2) as pool:
+                        outcomes = [pool.submit(api, "reviewer", "/8/confirm-applied", {}, None)
+                                    for _ in range(2)]
+                        assert sorted(f.result() for f in outcomes) == [200, 409]
+                    api("reviewer", "/8/confirm-unchanged", {}, 409)
+                    assert api()["environments"][0]["current"] == 8
+                    rollback = api(suffix="/8/rollback", body={})
+                    assert rollback["rollback_of"] == 8 and rollback["run_id"] == 1
+                    assert rollback["status"] == "pending" and rollback["sha"] == "1"*40
+
+                    assert test_env["uncertain"]["id"] == 9
+                    api("reviewer", "/10/confirm-applied", {}, 403)
+                    unchanged = api("reviewer", "/9/confirm-unchanged", {})
+                    assert unchanged["status"] == "unchanged" and unchanged["reconciled"]
+                    assert api()["environments"][1]["uncertain"]["id"] == 10
+                    confirmed = api("reviewer", "/10/confirm-applied", {})
+                    assert confirmed["status"] == "success" and confirmed["reconciled"]
+                    assert api()["environments"][1]["uncertain"]["id"] == 12
+                    api("reviewer", "/12/confirm-unchanged", {})
+                    restored = api()
+                    assert restored["environments"][1]["current"] == 11
+                    latest = next(d for d in restored["deployments"] if d["id"] == 11)
+                    assert latest["can_rollback"] and latest["previous_id"] == 10
+                    with sqlite3.connect(state / "history.sqlite3") as db:
+                        decisions = db.execute("""SELECT deployment_id, applied, length(reconciler)
+                            FROM deployment_reconciliations ORDER BY deployment_id""").fetchall()
+                        assert decisions == [(8, 1, 32), (9, 0, 32), (10, 1, 32), (12, 0, 32)]
                     assert (root / "ran").read_text() == completed
                 finally:
                     restarted.terminate()
