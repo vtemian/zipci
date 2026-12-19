@@ -73,6 +73,9 @@
       ({...sample, id: 101 - i, phase: i ? "success" : "failure"}))});
     if (path === "/api/repos/app/runs?before=52") return ok({runs: [
       {...sample, id: 51, target: {sha: "98765432abcd"}, title: null, phase: "success", finished: null}]});
+    if (scenario === "expired" && (path.includes("/logs?") || path.endsWith("/results"))) {
+      issue = "requested expired data";
+    }
     if (path.includes("/logs?")) {
       if (scenario === "parts") {
         if (path.endsWith("offset=200")) return ok({text: "last", offset: 211, done: true});
@@ -123,7 +126,7 @@
       if (scenario === "title") return ok({...sample, phase: "running", title: polls++ ? "Fetched title" : null, jobs});
       if (scenario === "deploy") return ok({...sample, phase: "success", target: {sha: "01020304abcd"}, jobs: []});
       const phase = scenario === "cancel" ? (operation ? "cancelled" : "running") : "failure";
-      return ok({...sample, phase, jobs});
+      return ok({...sample, phase, jobs, data_expired: scenario === "expired"});
     }
     if (path.endsWith("/rerun") || path.endsWith("/cancel")) {
       operation = {path, ...JSON.parse(opts.body)};
@@ -132,7 +135,7 @@
     throw Error("Unexpected request " + path);
   };
   async function test() {
-    await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result") || $(".deployment") || $("#github-token") || $("#source"));
+    await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result") || $(".deployment") || $("#github-token") || $("#source") || $(".expired"));
     if (scenario === "auth") {
       check($(".signin a").getAttribute("href") === "/auth/github?next=%2F%3Ftest%3Dauth", "return URL");
       $("#token").value = "bad";
@@ -207,6 +210,15 @@
       check($(".jobs p").textContent === "No matching jobs.", "empty search");
       $(".needs button").click();
       check(!$(".jobs input").value && document.activeElement === $(".job[aria-pressed=true]"), "reveal dependency");
+    } else if (scenario === "expired") {
+      const section = $(".tabs [aria-current]").textContent;
+      const subject = {Jobs: "Logs", Tests: "Test results", Artifacts: "Artifacts"}[section];
+      check($(".expired").textContent.startsWith(subject + " for this run have expired"), "retention notice");
+      if (section === "Jobs") {
+        check($(".reason").textContent === "Tests failed" && $(".actions button"), "preserve job details");
+        $(".needs button").click();
+        check($(".reason a") && $(".expired") && !stream, "cached job provenance");
+      }
     } else if (scenario === "detail") {
       const choose = name => [...document.querySelectorAll(".job")].find(n => n.querySelector("strong").textContent === name).click();
       check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Tests failed", "failure selected");

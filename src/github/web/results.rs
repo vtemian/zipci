@@ -16,7 +16,10 @@ pub(super) async fn download(
 ) -> Http<impl axum::response::IntoResponse> {
     let repo = app.repo(&user, &alias)?;
     let bytes = query(move || {
-        archive::detail(&repo.state, id)?;
+        anyhow::ensure!(
+            archive::detail(&repo.state, id)?["data_expired"] != true,
+            "artifacts expired"
+        );
         results::download(
             &logs::attempt(&repo.state, id).join("artifacts"),
             &file.path,
@@ -45,16 +48,20 @@ pub(super) async fn report(
 ) -> Http<Json<Value>> {
     let repo = app.repo(&user, &alias)?;
     query(move || {
-        archive::detail(&repo.state, id)?;
+        anyhow::ensure!(
+            archive::detail(&repo.state, id)?["data_expired"] != true,
+            "artifacts expired"
+        );
         let db = archive::open(&repo.state)?;
         // One database per repository and branch. Keep PRs in their own
         // histories and skip cancellations, stale and pre-dispatch failures.
         let mut query = db.prepare(
-            "SELECT prev.id FROM runs prev JOIN runs current ON current.id=?1
+            "SELECT id FROM (SELECT prev.id FROM runs prev JOIN runs current ON current.id=?1
              WHERE prev.id < ?1 AND json_extract(prev.summary,'$.phase') IN ('failure','success')
                 AND json_extract(prev.summary,'$.target.review.number')
                  IS json_extract(current.summary,'$.target.review.number')
-             ORDER BY prev.id DESC LIMIT 10",
+             ORDER BY prev.id DESC LIMIT 10)
+             LEFT JOIN completed USING(id) WHERE coalesce(expired,0)=0 ORDER BY id DESC",
         )?;
         let dir = |i| logs::attempt(&repo.state, i).join("artifacts");
         let previous = query

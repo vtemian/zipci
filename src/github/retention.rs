@@ -10,16 +10,18 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS completed(
+       id INTEGER PRIMARY KEY REFERENCES runs(id), finished INTEGER NOT NULL,
+       expired INTEGER NOT NULL DEFAULT 0);
+     CREATE INDEX IF NOT EXISTS retained ON completed(finished DESC,id DESC)
+       WHERE expired=0;
+     CREATE TABLE IF NOT EXISTS retention_cursor(
+       singleton INTEGER PRIMARY KEY CHECK(singleton=1), upper_id INTEGER NOT NULL);";
+
 pub(super) fn index(db: &Connection, ledger: &Ledger) -> Result<()> {
-    db.execute_batch(
-        "CREATE TABLE IF NOT EXISTS completed(
-           id INTEGER PRIMARY KEY REFERENCES runs(id), finished INTEGER NOT NULL,
-           expired INTEGER NOT NULL DEFAULT 0);
-         CREATE INDEX IF NOT EXISTS retained ON completed(finished DESC,id DESC)
-           WHERE expired=0;
-         CREATE TABLE IF NOT EXISTS retention_cursor(
-           singleton INTEGER PRIMARY KEY CHECK(singleton=1), upper_id INTEGER NOT NULL);
-         INSERT OR IGNORE INTO retention_cursor SELECT 1,coalesce(max(id),0) FROM runs;",
+    db.execute(
+        "INSERT OR IGNORE INTO retention_cursor SELECT 1,coalesce(max(id),0) FROM runs",
+        [],
     )?;
     // The ledger gets rewritten when a status is delivered. Never revive
     // expired entries, even if they are still in that ledger.
@@ -314,7 +316,9 @@ mod tests {
         assert!(!logs::attempt(root, 1).exists());
         assert!(!cfg.log(1).exists());
         assert_eq!(archive::detail(root, 1)?["jobs"][0]["status"], "passed");
-        assert_eq!(logs::page(root, 1, "unit", 0)?.text, "");
+        assert_eq!(archive::detail(root, 1)?["data_expired"], true);
+        assert_eq!(archive::detail(root, 2)?["data_expired"], false);
+        assert_eq!(logs::page(root, 1, "unit", 0)?.text, logs::EXPIRED);
         assert!(sweep(&cfg)?);
         assert!(!sweep(&cfg)?);
         assert!(logs::attempt(root, 2).exists() && logs::attempt(root, 3).exists());
@@ -348,6 +352,7 @@ mod tests {
         assert!(!sweep(&cfg)?);
         assert!(latest.join("artifacts/unit/result").is_file());
         assert_eq!(logs::page(root, 4, "unit", 0)?.text, "test");
+        assert_eq!(logs::page(root, 1, "unit", 0)?.text, logs::EXPIRED);
         assert!(two.join("artifacts/extra/result").is_file());
         assert!(two.join("artifacts/unit").is_symlink());
         assert!(three.join("logs/manual.gz").is_file());

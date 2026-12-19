@@ -11,6 +11,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) const EXPIRED: &str = "[Log expired under the repository retention policy]\n";
 const BLOCK: usize = 32 * 1024;
 const PAGE: usize = 128 * 1024;
 const LIMIT: u64 = 16 * 1024 * 1024;
@@ -133,6 +134,13 @@ pub(super) fn page(state: &Path, id: u64, name: &str, offset: u64) -> Result<Pag
         name == "@runner" || job.is_some() || !terminal,
         "unknown job"
     );
+    if run["data_expired"] == true {
+        return Ok(Page {
+            text: EXPIRED.into(),
+            offset,
+            done: true,
+        });
+    }
     let done = terminal
         || job.is_some_and(|j| !matches!(j["status"].as_str(), Some("running" | "pending")));
     read(&path(state, id, name)?, offset, done)

@@ -250,6 +250,10 @@ const jobStates = {
 const live = phase => ["running", "queued", "cancelling"].includes(phase);
 const jobPath = (repo, id, name) => runPath(repo, id) + "?job=" + encodeURIComponent(name);
 
+function expiredNotice(subject) {
+  return el("p", {class: "empty expired"}, subject + " for this run have expired under the repository’s retention policy.");
+}
+
 function showRun(repo, id) {
   const signal = session.signal;
   const path = endpoint(repo) + "/" + id;
@@ -326,6 +330,7 @@ function showRun(repo, id) {
     if (updateJobs) updateJobs(run);
     else if (changed) {
       if (live(phase)) content.replaceChildren(el("p", {class: "empty"}, "Results will appear after the run finishes."));
+      else if (run.data_expired) content.replaceChildren(expiredNotice(view === "tests" ? "Test results" : "Artifacts"));
       else showResults(repo, id, view, content);
     }
   }
@@ -363,7 +368,7 @@ function jobsPanel(repo, id, host) {
   session.signal.addEventListener("abort", () => stream?.close());
   host.append(el("div", {class: "card workspace"}, sidebar, pane));
   let selected = query.get("job");
-  let visible, headingKey;
+  let visible, headingKey, expired;
   // Avoid replacing a log that someone is reading when a different job starts.
   for (const event of ["pointerdown", "focusin", "wheel"]) {
     log.addEventListener(event, () => { selected = visible; }, {passive: true});
@@ -403,7 +408,7 @@ function jobsPanel(repo, id, host) {
         jobs.scrollTop += bounds.top - area.top - (area.height - bounds.height) / 2;
       }
     }
-    const key = JSON.stringify(job);
+    const key = JSON.stringify([job, expired]);
     if (headingKey === key) return;
     headingKey = key;
     const label = job.name === "@runner" ? "Runner diagnostics" : job.name;
@@ -411,11 +416,11 @@ function jobsPanel(repo, id, host) {
       job.worker ? el("span", {class: "muted"}, job.worker) : null,
       job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : null);
     heading.replaceChildren(info);
-    if (["blocked", "cached", "pending"].includes(job.status)) {
+    if (expired || ["blocked", "cached", "pending"].includes(job.status)) {
       stream?.close();
       stream = null;
       const hints = {blocked: "This job did not start.", cached: "No new log was generated.", pending: "Waiting for a worker."};
-      log.replaceChildren(el("p", {class: "empty"}, hints[job.status]));
+      log.replaceChildren(expired ? expiredNotice("Logs") : el("p", {class: "empty"}, hints[job.status]));
     } else {
       if (stream?.name !== job.name) {
         stream?.close();
@@ -439,6 +444,7 @@ function jobsPanel(repo, id, host) {
   }
 
   return run => {
+    expired = run.data_expired;
     const runner = {name: "@runner", status: run.phase};
     all = [...run.jobs, runner];
     count.textContent = run.jobs.filter(j => j.status === "cached").length + " of " + run.jobs.length + " cached";

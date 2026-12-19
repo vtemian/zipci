@@ -74,6 +74,10 @@ Open **Artifacts** to search by job or path, sort by size and download
 individual files. The server limits downloads to 32 MiB per file. Treat
 downloaded files and log content as untrusted project output.
 
+After the [repository retention window](github-integration.md#operate-runs)
+closes, the console marks logs, test results and artifacts as expired.
+Job outcomes, timings, dependencies and retry links remain available.
+
 ## Deploy a successful branch run
 
 From **Runs**, open **Deployments** to see each environment's current
