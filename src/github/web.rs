@@ -13,7 +13,7 @@ use axum::{
     extract::{Path, Query, Request, State},
     http::StatusCode as Code,
     middleware::{self, Next},
-    response::Response,
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use serde::Deserialize;
@@ -396,6 +396,66 @@ async fn index() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("../../web/index.html"))
 }
 
+// Only top-level HTML navigations may create OAuth state. In particular,
+// a speculative fetch must not replace the browser's pending login cookie.
+fn browser_navigation(req: &Request) -> bool {
+    use axum::http::{Method, header};
+    let headers = req.headers();
+    if req.method() != Method::GET
+        || headers.contains_key(header::AUTHORIZATION)
+        || ["purpose", "sec-purpose", "x-purpose", "x-moz"]
+            .iter()
+            .any(|name| headers.contains_key(*name))
+        || headers
+            .get("sec-fetch-mode")
+            .is_some_and(|v| v != "navigate")
+        || headers
+            .get("sec-fetch-dest")
+            .is_some_and(|v| v != "document")
+    {
+        return false;
+    }
+    headers
+        .get_all(header::ACCEPT)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|range| {
+            let mut parts = range.split(';');
+            parts
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("text/html"))
+                && parts.filter_map(|p| p.split_once('=')).all(|(key, value)| {
+                    !key.trim().eq_ignore_ascii_case("q")
+                        || value
+                            .trim()
+                            .parse::<f32>()
+                            .is_ok_and(|q| q > 0.0 && q <= 1.0)
+                })
+        })
+}
+
+async fn run_page(
+    State(app): State<App>,
+    Path((alias, id)): Path<(String, String)>,
+    req: Request,
+) -> Http<Response> {
+    if app.oauth.is_some()
+        && app.tokens.is_empty()
+        && crate::name_ok(&alias)
+        && id.parse::<u64>().is_ok_and(|id| id > 0)
+        && browser_navigation(&req)
+        && matches!(app.authenticate(req.headers()), Err(Code::UNAUTHORIZED))
+    {
+        let next = req
+            .uri()
+            .path_and_query()
+            .map(|path| path.as_str().to_owned());
+        return oauth::begin(&app, next);
+    }
+    Ok(index().await.into_response())
+}
+
 fn routes(app: App) -> Router {
     Router::new()
         .route("/api/repos", get(projects))
@@ -423,7 +483,7 @@ fn routes(app: App) -> Router {
         )
         .route_layer(middleware::from_fn_with_state(app.clone(), require))
         .route("/", get(index))
-        .route("/runs/{alias}/{id}", get(index))
+        .route("/runs/{alias}/{id}", get(run_page))
         .route(
             "/app.js",
             get(|| async {

@@ -19,6 +19,71 @@ def private(path, data):
     return path
 
 
+def oauth_only(binary, root, settings):
+    config = private(root / "oauth-server", settings.split("[[tokens]]", 1)[0])
+    with subprocess.Popen([binary, "server", "start", "--config", config],
+                          env=dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"]),
+                          stderr=subprocess.PIPE, text=True) as proc:
+        try:
+            assert select.select([proc.stderr], [], [], 10)[0]
+            line = proc.stderr.readline()
+            assert line.startswith("ZipCI listening on 127.0.0.1:"), line
+            port = int(line.rsplit(":", 1)[1])
+
+            def visit(path, expected=200, method="GET", headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(method, path, headers={"Accept": "text/html,*/*;q=0.8", **(headers or {})})
+                response = conn.getresponse()
+                response.read()
+                conn.close()
+                assert response.status == expected, (path, response.status)
+                assert "no-store" in response.getheader("Cache-Control", "")
+                if expected != 303:
+                    assert not response.getheader("Location")
+                return response
+
+            link = "/runs/other/42?job=%40runner&next=%2F%2Finvalid.example"
+            visit("/")
+            visit("/api/repos/other/runs/42", 401)
+            visit(link, method="HEAD")
+            for headers in ({"Purpose": "prefetch"}, {"Sec-Purpose": "prefetch;prerender"},
+                            {"Sec-Fetch-Dest": "iframe"}, {"Sec-Fetch-Mode": "cors"},
+                            {"Accept": "*/*"}, {"Accept": "application/json, text/html;q=0"},
+                            {"Authorization": "Bearer invalid"}):
+                assert not visit(link, headers=headers).getheader("Set-Cookie")
+
+            challenge = visit(link, 303, headers={"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"})
+            location = challenge.getheader("Location")
+            assert location.startswith("https://github.com/login/oauth/authorize?")
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+            assert params["redirect_uri"] == ["https://ci.example.org/auth/github/callback"]
+            assert "next" not in params and all("/runs/" not in v for values in params.values() for v in values)
+            assert params["code_challenge_method"] == ["S256"]
+            private(root / "challenge", params["code_challenge"][0])
+            pending = challenge.getheader("Set-Cookie")
+            assert pending.startswith("__Host-zipci-login=")
+            assert all(flag in pending for flag in ("Secure", "HttpOnly", "SameSite=Lax"))
+            cb = "/auth/github/callback?code=example&state=" + params["state"][0]
+            visit(cb, 403)
+            cookie = {"Cookie": pending.split(";")[0]}
+            result = visit(cb, 303, headers=cookie)
+            assert result.getheader("Location") == link
+            visit(cb, 403, headers=cookie)
+            session = result.getheader("Set-Cookie")
+            assert session.startswith("__Host-zipci=") and "Secure" in session
+            cookie = {"Cookie": session.split(";")[0]}
+            visit(link, headers=cookie)
+            visit("/runs/studio/1", headers=cookie)
+            visit("/api/repos/studio/runs", 404, headers=cookie)
+            visit("/api/repos/other/runs", headers=cookie)
+            visit("/auth/logout", method="POST", headers={**cookie, "X-ZipCI-Request": "1"})
+            visit("/", headers=cookie)
+            visit(link, 303, headers=cookie)
+        finally:
+            proc.terminate()
+            proc.communicate(timeout=5)
+
+
 def test(binary, root):
     key = secrets.token_hex(32)
     private(root / "api", key)
@@ -72,6 +137,7 @@ read=['studio']
 file='{root}/writer'
 write=['studio']
 """)
+    oauth_only(binary, root, config.read_text())
     with subprocess.Popen([binary, "server", "start", "--config", config],
                           env=dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"]),
                           stderr=subprocess.PIPE, text=True) as proc:
@@ -105,7 +171,7 @@ write=['studio']
             for path, mime in (("/", "text/html"), ("/runs/studio/1", "text/html"),
                                ("/app.css", "text/css"), ("/app.js", "text/javascript")):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                conn.request("GET", path)
+                conn.request("GET", path, headers={"Accept": "text/html"})
                 response = conn.getresponse()
                 assert response.getheader("Content-Type").startswith(mime)
                 assert "frame-ancestors 'none'" in response.getheader("Content-Security-Policy")

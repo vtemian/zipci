@@ -35,6 +35,8 @@ Configure a GitHub webhook for each alias. A push to the configured protected br
 
 For browser sign-in, register a GitHub OAuth app with callback URL `https://ci.example.org/auth/github/callback` using your own origin. Save its client secret in a separate private file. The numeric GitHub IDs in the server configuration determine access. Use `gh api users/LOGIN --jq .id` to look them up. OAuth identifies a person. It never grants automatic access based on a GitHub organization or email address.
 
+If GitHub is the only sign-in method, opening a run link in a signed-out browser starts GitHub sign-in immediately. After sign-in you return to the same run and selected job. The home page still offers a sign-in button. Servers with `[[tokens]]` keep the sign-in chooser on run links.
+
 ## Configure access and repositories
 
 This is a manual configuration example for two existing repositories. Each value in `[repos]` points to a separate [repository config](github-integration.md#configure-the-service-user). A wizard-managed alias is discovered automatically and must be omitted from this table.

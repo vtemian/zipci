@@ -101,9 +101,12 @@ pub(super) struct Start {
 const COOKIE: &str = "__Host-zipci-login";
 
 pub(super) async fn start(State(app): State<App>, Query(q): Query<Start>) -> Http<Response> {
+    begin(&app, q.next)
+}
+
+pub(super) fn begin(app: &App, next: Option<String>) -> Http<Response> {
     let oauth = app.oauth.as_ref().ok_or(Code::NOT_FOUND)?;
-    let next = q
-        .next
+    let next = next
         .filter(|s| {
             s.starts_with('/')
                 && !s.starts_with("//")
