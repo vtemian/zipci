@@ -30,7 +30,8 @@ listen='127.0.0.1:0'
 secret_file='{root}/secret'
 token_file='{root}/github'
 """)
-    config = private(root / "server", f"""listen='127.0.0.1:0'
+    config = private(root / "server", f"""dispatch=false
+listen='127.0.0.1:0'
 [repos]
 studio='{root}/studio'
 other='{root}/other'

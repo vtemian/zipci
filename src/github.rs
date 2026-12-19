@@ -42,6 +42,8 @@ static STOP: AtomicBool = AtomicBool::new(false);
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(skip)]
+    details_base: Option<String>,
     repo: String,
     branch: String,
     listen: String,
@@ -236,6 +238,8 @@ struct Run {
     phase: Phase,
     created: u64,
     #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
     started: Option<u64>,
     #[serde(default)]
     finished: Option<u64>,
@@ -253,7 +257,7 @@ struct Run {
 
 impl Run {
     fn summary(&self) -> Value {
-        json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,
+        json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,"title":self.title,
             "failed_only":self.failed_only,"started":self.started,"finished":self.finished,"attempt":self.attempt.max(1),
             "rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
     }
@@ -310,6 +314,7 @@ impl Ledger {
             rerun_of,
             phase: Phase::Queued,
             created: archive::now()?,
+            title: None,
             started: None,
             failed_only: false,
             finished: None,
@@ -555,8 +560,11 @@ impl Config {
             Some(_) => "zipci/pull-request",
             None => "zipci/push",
         };
-        let payload = json!({"context":context,"state":r.phase.github(),
+        let mut payload = json!({"context":context,"state":r.phase.github(),
             "description":format!("ZipCI run #{}: {:?}",r.id,r.phase)});
+        if let Some(base) = &self.details_base {
+            payload["target_url"] = format!("{base}/{}", r.id).into();
+        }
         for i in 0..3 {
             if self
                 .api(&format!("statuses/{}", r.target.sha), Some(&payload))
@@ -722,6 +730,28 @@ impl Config {
         }
         if !self.trusted(&run.target)? {
             return Ok(Phase::Stale);
+        }
+        let subject = git()
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "show",
+                "-s",
+                "--no-show-signature",
+                "--format=%s",
+                &run.target.sha,
+            ])
+            .output()?;
+        if subject.status.success() {
+            let title = String::from_utf8_lossy(&subject.stdout)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect();
+            self.update(|q| {
+                q.get(run.id)?.title = Some(title);
+                Ok(())
+            })?;
         }
         ensure!(self.post(run), "cannot publish pending status");
         if self.cancelled(run.id)? {
@@ -890,10 +920,7 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 impl Config {
-    fn serve(self) -> Result<()> {
-        let _owner = lock(&self.state.join("serve.lock"), true)
-            .context("another GitHub listener owns this state")?;
-        self.update(|_| Ok(()))?;
+    fn webhook_key(&self) -> Result<Vec<u8>> {
         self.check_policy()?;
         ensure!(
             private_meta(&self.secret_file)?.is_file(),
@@ -904,6 +931,14 @@ impl Config {
             secret.len() >= 32 && secret != token(&self.token_file)?.as_bytes(),
             "use an independent webhook secret of at least 32 bytes"
         );
+        Ok(secret)
+    }
+
+    fn serve(self) -> Result<()> {
+        let _owner = lock(&self.state.join("serve.lock"), true)
+            .context("another GitHub listener owns this state")?;
+        self.update(|_| Ok(()))?;
+        let secret = self.webhook_key()?;
         let listener = TcpListener::bind(hook::loopback(&self.listen)?)?;
         listener.set_nonblocking(true)?;
         // SAFETY: this process only serves this listener. The C handler just

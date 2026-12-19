@@ -130,7 +130,20 @@ approvers=[42]
         path.write_text(value + "\n")
         path.chmod(0o600)
 
-    statuses, seen, rejected = [], [], []
+    for_web = root / "server.toml"
+    dashboard_token = secrets.token_hex(32)
+    (root / "dashboard-token").write_text(dashboard_token)
+    for_web.write_text(f"""listen="127.0.0.1:0"
+public_url="https://ci.example.org"
+[repos]
+demo="{config}"
+[[tokens]]
+file="{root}/dashboard-token"
+write=["demo"]
+""")
+    for_web.chmod(0o600)
+    (root / "dashboard-token").chmod(0o600)
+    statuses, seen, rejected, links = [], [], [], []
     identity = {"full_name": "demo/app"}
     push = dict(repository=identity, ref="refs/heads/main", after=sha, deleted=False,
                 handler="touch should-not-execute", repository_url="file:///ignored")
@@ -161,6 +174,7 @@ approvers=[42]
             assert self.path == f"/repos/demo/app/statuses/{sha}"
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             statuses.append((data["context"], data["state"]))
+            links.append(data.get("target_url"))
             if data["state"] == "pending" and (root / "dismiss-pending").exists():
                 live["state"] = "DISMISSED"
             if data["state"] == "success" and (root / "reject-terminal").exists():
@@ -184,13 +198,16 @@ approvers=[42]
         return wait_for(ready)
 
     @contextlib.contextmanager
-    def listener():
-        with subprocess.Popen([binary, "server", "github", "serve", "--config", config],
+    def listener(web=False):
+        nonlocal path
+        path = "/github/demo" if web else "/github"
+        command = ["start", "--config", for_web] if web else ["github", "serve", "--config", config]
+        with subprocess.Popen([binary, "server", *command],
                               env=env, cwd=root, stderr=subprocess.PIPE, text=True) as proc:
             try:
                 assert select.select([proc.stderr], [], [], 6)[0]
                 line = proc.stderr.readline().strip()
-                assert line.startswith("Listening for GitHub events on 127.0.0.1:"), line
+                assert line.startswith(("ZipCI listening on " if web else "Listening for GitHub events on ") + "127.0.0.1:"), line
                 yield int(line.rsplit(":", 1)[1])
             finally:
                 proc.terminate()
@@ -207,7 +224,7 @@ approvers=[42]
                    "X-GitHub-Delivery": secrets.token_hex(16),
                    "X-Hub-Signature-256": "sha256=" + hmac.digest(key.encode(), body, "sha256").hex()}
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=4)) as conn:
-            conn.request("POST", "/github", body + (b" " if changed else b""), headers)
+            conn.request("POST", path, body + (b" " if changed else b""), headers)
             reply = conn.getresponse()
             reply.read()
             assert reply.status == expected, (reply.status, expected)
@@ -218,7 +235,7 @@ approvers=[42]
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = adapters(root, server.server_port)
-        with listener() as port:
+        with listener(web=True) as port:
             send(push, 401, changed=True)
             send(dict(push, repository={"full_name": "other/app"}), 204)
             send(dict(push, ref="refs/heads/feature"), 204)
@@ -236,7 +253,8 @@ approvers=[42]
             assert not cli("list")["runs"]
             send(push, 202)
             send(push, 204)
-            phase(1, "success")
+            assert phase(1, "success")["title"] == "test"
+            assert links == ["https://ci.example.org/runs/demo/1"] * 2
             push_log = cli("logs", "--id", 1)["log"]
             if kvm_profile:
                 assert "cache miss" in push_log and "guest-ready" in push_log

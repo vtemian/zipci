@@ -1,4 +1,5 @@
 //! Loopback API. Repository aliases are operator-defined, never filesystem paths.
+mod dispatch;
 mod results;
 mod session;
 use super::{Config, archive, logs, private_meta};
@@ -35,6 +36,7 @@ struct Grant {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    dispatch: Option<bool>,
     public_url: Option<String>,
     listen: String,
     repos: BTreeMap<String, PathBuf>,
@@ -42,6 +44,7 @@ struct Settings {
 }
 
 struct Server {
+    secrets: BTreeMap<String, Vec<u8>>,
     sessions: session::Sessions,
     public_url: Option<String>,
     repos: BTreeMap<String, Arc<Config>>,
@@ -62,12 +65,25 @@ impl Server {
     fn load(cfg: Settings) -> Result<Self> {
         let mut repos = BTreeMap::new();
         let mut states = BTreeSet::new();
+        let mut secrets = BTreeMap::new();
         for (alias, path) in cfg.repos {
             ensure!(
                 crate::name_ok(&alias) && path.is_absolute(),
                 "invalid repository alias or path"
             );
-            let repo = Config::load(&path)?;
+            let mut repo = Config::load(&path)?;
+            repo.details_base = cfg
+                .public_url
+                .as_ref()
+                .map(|base| format!("{base}/runs/{alias}"));
+            if cfg.dispatch.unwrap_or(true) {
+                let secret = repo.webhook_key()?;
+                ensure!(
+                    !secrets.values().any(|key| key == &secret),
+                    "use separate repository webhook secrets"
+                );
+                secrets.insert(alias.clone(), secret);
+            }
             ensure!(
                 states.insert(repo.state.canonicalize()?),
                 "duplicate repository state"
@@ -117,6 +133,7 @@ impl Server {
             );
         }
         Ok(Self {
+            secrets,
             repos,
             tokens,
             public_url: cfg.public_url,
@@ -351,6 +368,10 @@ fn routes(app: App) -> Router {
         .route("/auth/logout", post(session::logout))
         .layer(axum::extract::DefaultBodyLimit::max(16384))
         .layer(middleware::from_fn(browser))
+        .route(
+            "/github/{alias}",
+            post(dispatch::receive).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
+        )
         .with_state(app)
 }
 
@@ -374,8 +395,6 @@ pub(crate) fn start(mut args: impl Iterator<Item = String>) -> Result<()> {
         .build()?
         .block_on(async {
             let listener = tokio::net::TcpListener::bind(addr).await?;
-            eprintln!("ZipCI listening on {}", listener.local_addr()?);
-            axum::serve(listener, routes(app)).await?;
-            Ok(())
+            dispatch::serve(listener, app).await
         })
 }
