@@ -2,7 +2,7 @@
 
 Use one listener per **trusted repository and branch** on a configured [Firecracker worker](first-worker.md). Protect the branch. A push to that branch authorizes execution of its pipeline and code. PRs are disabled until you explicitly opt in.
 
-For optional [GitHub App checks](github-checks.md), configure the App token and numeric ID to enable summaries, annotations and signed reruns.
+For optional [GitHub App checks](github-checks.md), choose automatic installation authentication or a managed token file to enable summaries, annotations and signed reruns.
 
 ## Configure the service user
 
