@@ -10,6 +10,7 @@ use std::{
 
 const LOG: u32 = 1 << 31;
 const CHUNK: usize = 8192;
+pub const BATCH_LOGS: &str = "ZIPCI_BATCH_LOGS";
 
 pub(crate) fn emit(job: &str, chunk: &[u8]) {
     let text = String::from_utf8_lossy(chunk);

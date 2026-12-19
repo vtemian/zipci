@@ -585,10 +585,8 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     crate::source_disk::receive(s, tmp.path(), source_drive, timings.as_mut())?;
     let log_path = tmp.path().join("job.log");
     let log = File::create(&log_path)?;
-    let streaming = live == Some(1);
-    let reader = streaming.then(|| File::open(&log_path)).transpose()?;
-    let start = Instant::now();
-    let mut child = Command::new("/bin/sh")
+    let mut command = Command::new("/bin/sh");
+    command
         .arg("-ec")
         .arg(request.command)
         .env_clear()
@@ -600,12 +598,29 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         .current_dir(src)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()?;
-    let status = if let Some(reader) = reader {
-        live::follow(&mut child, &[reader], s)?
-    } else {
+        .stderr(log);
+    // Keep the helper's diagnostics separate. An older batch helper ignores
+    // this private directory and returns its usual per-member result logs.
+    let mut readers = vec![];
+    match live {
+        None => (),
+        Some(1) => readers.push(File::open(&log_path)?),
+        Some(n @ 2..=8) => {
+            let dir = tmp.path().join("batch-logs");
+            fs::create_dir(&dir)?;
+            for i in 0..n {
+                readers.push(File::create_new(dir.join(i.to_string()))?);
+            }
+            command.env(live::BATCH_LOGS, dir);
+        }
+        _ => bail!("invalid guest log count"),
+    }
+    let start = Instant::now();
+    let mut child = command.spawn()?;
+    let status = if readers.is_empty() {
         child.wait()?
+    } else {
+        live::follow(&mut child, &readers, s)?
     };
     if let Some(t) = timings.as_mut() {
         t.command = start.elapsed();
@@ -616,7 +631,7 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         &VmReply {
             reply: Reply {
                 code,
-                log: if streaming {
+                log: if live == Some(1) {
                     String::new()
                 } else {
                     wire::limit_log(log_path)?
@@ -722,6 +737,52 @@ mod tests {
         let reply: VmReply = live::Output::Local(&["one"]).receive(&mut host)?;
         assert_eq!(reply.reply.code, 42);
         assert!(reply.reply.log.is_empty());
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn guest_batch_streams_member_logs() -> Result<()> {
+        // Re-enter this test as the real batch helper in a dedicated process.
+        // This keeps Linux's subreaper policy out of the parent test harness.
+        if std::env::var_os("ZIPCI_TEST_CHILD").is_some() {
+            return crate::batch_guest::guest();
+        }
+        let command = format!(
+            "ZIPCI_TEST_CHILD=1 exec {:?} --exact vm::tests::guest_batch_streams_member_logs",
+            std::env::current_exe()?
+        );
+        let inputs = tempfile::tempdir()?;
+        let deps = inputs.path().join("deps/.zipci");
+        fs::create_dir_all(&deps)?;
+        let signal = inputs.path().join("release");
+        let jobs = [
+            json!({"command":format!("printf ready; until test -f {signal:?}; do sleep 0.02; done"),"omit":[],"timeout_secs":5}),
+            json!({"command":"test -z \"$ZIPCI_BATCH_LOGS\"; printf failed >&2; exit 7","omit":[],"timeout_secs":5}),
+        ];
+        fs::write(deps.join("batch.json"), serde_json::to_vec(&jobs)?)?;
+        let (mut host, mut guest) = UnixStream::pair()?;
+        let worker = thread::spawn(move || guest_request(&mut guest));
+        wire::send(
+            &mut host,
+            &json!({"version":wire::VERSION,"command":command,"live":2}),
+        )?;
+        wire::send_files(&mut host, inputs.path())?;
+        let mut frame = [0; 9];
+        host.read_exact(&mut frame)?;
+        assert_eq!(&frame, b"\x80\0\0\x05ready");
+        fs::write(signal, "")?;
+        let mut forwarded = vec![];
+        let reply: VmReply = live::Output::Relay(2, &mut forwarded).receive(&mut host)?;
+        assert_eq!(reply.reply.code, 0, "{}", reply.reply.log);
+        assert_eq!(forwarded, b"\x81\0\0\x06failed");
+        let out = tempfile::tempdir()?;
+        wire::receive_files(&mut host, out.path())?;
+        for (i, code) in [0, 7].iter().enumerate() {
+            let path = out.path().join(format!("{i}/result.json"));
+            let result: crate::batch_guest::Outcome = serde_json::from_slice(&fs::read(path)?)?;
+            assert_eq!(result.code, *code);
+            assert!(result.log.is_empty());
+        }
         worker.join().unwrap()
     }
 

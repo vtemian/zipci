@@ -189,6 +189,7 @@ fn execute(
     src: &Inputs,
     deps: &Inputs,
     destination: &Path,
+    stream: Option<&File>,
     cleanup: fn() -> Result<()>,
 ) -> Result<Outcome> {
     let started = Instant::now();
@@ -206,7 +207,10 @@ fn execute(
     deps.project(&local_deps, &BTreeSet::from([MANIFEST, RUNNER]))?;
     fs::create_dir(&out)?;
     fs::create_dir(&tmp)?;
-    let log = tempfile::NamedTempFile::new_in(destination)?;
+    let mut log = match stream {
+        Some(file) => file.try_clone()?,
+        None => tempfile::tempfile_in(destination)?,
+    };
     let command = Instant::now();
     let mut child = Command::new("/bin/sh")
         .arg("-ec")
@@ -220,8 +224,8 @@ fn execute(
         .env("ZIPCI_OUT", &out)
         .env("TMPDIR", tmp)
         .stdin(Stdio::null())
-        .stdout(log.as_file().try_clone()?)
-        .stderr(log.as_file().try_clone()?)
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
         .process_group(0)
         .spawn()?;
     let code = wait(&mut child, Duration::from_secs(job.timeout_secs))?;
@@ -231,8 +235,17 @@ fn execute(
         wire::scan(&out)?;
         fs::rename(&out, destination.join("outputs"))?;
     }
-    let text = wire::limit_log(log.path().to_owned())?;
-    log.close()?;
+    let text = if stream.is_none() {
+        use io::Seek;
+        log.rewind()?;
+        wire::read_log(log)?
+    } else {
+        // Release excess space now, even while the guest drains the prefix.
+        if log.metadata()?.len() > wire::LOG_LIMIT {
+            log.set_len(wire::LOG_LIMIT)?;
+        }
+        String::new()
+    };
     // Only one private copy of the input union needs to fit alongside the
     // original. A failed cleanup must stop the batch before allocating more.
     workspace.close()?;
@@ -249,18 +262,53 @@ fn execute(
     })
 }
 
-fn run(src: &Path, deps: &Path, out: &Path, cleanup: fn() -> Result<()>) -> Result<()> {
+fn run(
+    src: &Path,
+    deps: &Path,
+    out: &Path,
+    log_dir: Option<&Path>,
+    cleanup: fn() -> Result<()>,
+) -> Result<()> {
     ensure!(
         out.symlink_metadata()?.is_dir() && fs::read_dir(out)?.next().is_none(),
         "expected empty batch output directory"
     );
     let sources = Inputs::scan(src)?;
     let dependencies = Inputs::scan(deps)?;
-    for (i, job) in members(&dependencies, &sources)?.iter().enumerate() {
+    let jobs = members(&dependencies, &sources)?;
+    // Open every descriptor before any member runs, outside the projection
+    // and output trees. Commands inherit only their own stdout and stderr.
+    let mut logs = vec![];
+    if let Some(dir) = log_dir {
+        ensure!(
+            dir.symlink_metadata()?.is_dir() && fs::read_dir(dir)?.count() == jobs.len(),
+            "wrong batch log count"
+        );
+        for i in 0..jobs.len() {
+            let file = File::options()
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dir.join(i.to_string()))?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.nlink() == 1 && meta.len() == 0,
+                "invalid batch log"
+            );
+            logs.push(file);
+        }
+    }
+    for (i, job) in jobs.iter().enumerate() {
         let destination = out.join(i.to_string());
         fs::create_dir(&destination)?;
-        let result = execute(job, &sources, &dependencies, &destination, cleanup)
-            .with_context(|| format!("batch member {i}"))?;
+        let result = execute(
+            job,
+            &sources,
+            &dependencies,
+            &destination,
+            logs.get(i),
+            cleanup,
+        )
+        .with_context(|| format!("batch member {i}"))?;
         File::create_new(destination.join("result.json"))?
             .write_all(&serde_json::to_vec(&result)?)?;
     }
@@ -285,7 +333,8 @@ pub(crate) fn guest() -> Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let cleanup = || Ok(());
-    run(&src, &deps, &out, cleanup)
+    let logs = env::var_os(crate::live::BATCH_LOGS).map(PathBuf::from);
+    run(&src, &deps, &out, logs.as_deref(), cleanup)
 }
 
 #[cfg(test)]
@@ -327,7 +376,7 @@ mod tests {
 
         fn run(&self, jobs: &[Member]) -> Result<()> {
             fs::write(self.deps.join(MANIFEST), serde_json::to_vec(jobs)?)?;
-            run(&self.src, &self.deps, &self.out, || Ok(()))
+            run(&self.src, &self.deps, &self.out, None, || Ok(()))
         }
 
         fn outcome(&self, i: usize) -> Result<Outcome> {
@@ -402,6 +451,33 @@ mod tests {
         }
         assert!(!f.out.join("0/outputs").exists());
         assert!(!f.out.join("1/outputs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_all_log_handles_before_running_any_member() -> Result<()> {
+        let f = Fixture::new()?;
+        let logs = tempfile::tempdir()?;
+        let run_live = || run(&f.src, &f.deps, &f.out, Some(logs.path()), || Ok(()));
+        let jobs = [
+            task("head -c 300000 /dev/zero", &[]),
+            task("printf error >&2; exit 7", &[]),
+        ];
+        fs::write(f.deps.join(MANIFEST), serde_json::to_vec(&jobs)?)?;
+        let first = logs.path().join("0");
+        let second = logs.path().join("1");
+        File::create_new(&first)?;
+        assert!(run_live().is_err());
+        symlink(&first, &second)?;
+        assert!(run_live().is_err());
+        assert_eq!(fs::read_dir(&f.out)?.count(), 0);
+        fs::remove_file(&second)?;
+        File::create_new(&second)?;
+        run_live()?;
+        assert_eq!(first.metadata()?.len(), wire::LOG_LIMIT);
+        assert_eq!(fs::read(second)?, b"error");
+        assert_eq!(f.outcome(1)?.code, 7);
+        assert!(f.outcome(0)?.log.is_empty() && f.outcome(1)?.log.is_empty());
         Ok(())
     }
 
