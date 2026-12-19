@@ -5,6 +5,7 @@ mod batch_guest;
 mod benchmark;
 mod blob_cache;
 mod cases;
+mod client_api;
 mod doctor;
 mod environment;
 mod explain;
@@ -1426,6 +1427,10 @@ impl Run<'_> {
 }
 const HELP: &str = "ZipCI
 
+  zipci runs                           List recent runs on a ZipCI service
+  zipci logs ID [--job NAME] [--follow] Read remote logs
+  zipci rerun ID [--failed]            Request another attempt
+  zipci cancel ID                      Request cancellation
   zipci client setup --host SSH_ALIAS   Connect to an existing worker
   zipci client onboard --host ci --verify   Connect and test a worker with sample jobs
   zipci client skill                    Get the agent onboarding instructions
@@ -1438,6 +1443,10 @@ Other commands include worker, listen, guest, fingerprint and --version.";
 
 const CLIENT_HELP: &str = "ZipCI client
 
+  zipci client runs [--before ID] [--config FILE] [--json]
+  zipci client logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
+  zipci client rerun ID [--failed] [--config FILE] [--json]
+  zipci client cancel ID [--config FILE] [--json]
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
   zipci client onboard [--workflow FILE] [--host SSH_ALIAS] [--verify] [--dry-run] [--json]
@@ -1525,9 +1534,13 @@ fn cli() -> Result<()> {
             (false, "github") => return github::run(args),
             (false, "environment") => return environment::run(args),
             (true, "setup") => action = "setup-client".into(),
+            (true, "runs" | "logs" | "rerun" | "cancel") => {}
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),
         }
+    }
+    if matches!(action.as_str(), "runs" | "logs" | "rerun" | "cancel") {
+        return client_api::run(&action, args);
     }
     if action == "--version" {
         println!("zipci {}", env!("CARGO_PKG_VERSION"));
