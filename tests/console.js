@@ -49,6 +49,11 @@
     if (path === "/api/repos/app/runs?before=52") return ok({runs: [
       {...sample, id: 51, target: {sha: "98765432abcd"}, title: null, phase: "success", finished: null}]});
     if (path.includes("/logs?")) {
+      if (scenario === "parts") {
+        if (path.endsWith("offset=200")) return ok({text: "last", offset: 211, done: true});
+        check(path.endsWith("offset=0"), "part cursor");
+        return ok({text: "first\n" + "\n".repeat(99999), offset: 100, done: false});
+      }
       if (scenario === "live") return ok({text: "π started\npar", offset: 122, done: false});
       if (scenario === "logs") {
         const lines = Array.from({length: 300}, (_, i) => "Line " + i);
@@ -203,6 +208,21 @@
       $(".log-tools input").value = "error";
       $(".log-tools input").dispatchEvent(new Event("input"));
       check($(".output mark").textContent === "ERROR" && document.querySelectorAll(".line").length === 1, "log search");
+    } else if (scenario === "parts") {
+      await until(() => stream);
+      const first = stream;
+      first.send("\n".repeat(100000), 200, false);
+      await until(() => $(".output").textContent.includes("last"));
+      check(first.closed && $(".number").textContent === "200001" && $(".log-parts").textContent.includes("Part 2"), "follow across parts");
+      $(".log-parts button").click();
+      await until(() => stream !== first);
+      stream.send("\n".repeat(100000) + "last", 211, true);
+      await until(() => $(".output").textContent.includes("first"));
+      $(".log-tools input").value = "last";
+      $(".log-tools input").dispatchEvent(new Event("input"));
+      check(!$(".line") && $(".output").textContent.includes("No matching"), "consistent replay boundary");
+      $(".log-parts button:last-child").click();
+      await until(() => $(".output").textContent.includes("last"));
     } else if (scenario === "live") {
       await until(() => stream);
       check(stream.url.endsWith("/events?job=unit&offset=122"), "server cursor");

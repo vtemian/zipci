@@ -417,10 +417,44 @@ function jobsPanel(repo, id, host) {
   };
 }
 
-
+// Compressed output can expand far beyond the size stored by the runner.
+// Retain one part in memory. Keep only the server cursors for earlier parts.
 function jobLog(host, path, name) {
+  const parts = [{offset: 0, line: 1}];
+  let active, state;
+  function open(index, follow) {
+    active?.close();
+    const previous = index ? () => open(index - 1, false) : null;
+    const advance = (cursor, length, following) => {
+      if (!parts[index + 1]) {
+        parts[index].length = length;
+        parts.push(cursor);
+      }
+      open(index + 1, following);
+    };
+    active = logPart(host, path, name, index, parts[index], previous, advance, follow);
+    active.update(state);
+  }
+  open(0, true);
+  return {
+    name,
+    update(status) {
+      state = status;
+      active.update(status);
+    },
+    close: () => active.close()
+  };
+}
+
+function logPart(host, path, name, index, part, previous, advance, following) {
   const request = new AbortController();
   const search = el("input", {type: "search", placeholder: "Search log", "aria-label": "Search log"});
+  const section = el("span", {class: "muted"}, "Part " + (index + 1) + " · Lines can span parts");
+  const next = button("Next part", () => advance(cursor(), received, false));
+  const parts = el("div", {class: "row log-parts"}, section,
+    previous ? button("Previous part", previous) : null, next);
+  parts.hidden = !index && !part.length;
+  next.hidden = true;
   const viewport = el("div", {class: "output", role: "region", "aria-label": "Log output", tabindex: "0"});
   const state = el("span", {role: "status", class: "muted"}, "Loading log…");
   const count = el("span", {class: "muted"});
@@ -439,10 +473,12 @@ function jobLog(host, path, name) {
     connect();
   });
   const size = 200;
-  let lines = [], offset = 0, first = 0, errorLine = -1;
-  let source, timer, failures = 0, done = false, following = true, failed = false;
+  let lines = [], offset = part.offset, received = 0, first = 0, errorLine = -1;
+  let source, timer, failures = 0, done = false, failed = false;
+  const cursor = () => ({offset, line: part.line + Math.max(0, lines.length - 1)});
   jump.hidden = retry.hidden = true;
-  host.replaceChildren(
+  follow.hidden = !!part.length;
+  host.replaceChildren(parts,
     el("div", {class: "row log-tools"}, search, jump, follow),
     viewport,
     el("div", {class: "row spread log-foot"}, state, retry, count, el("div", {class: "row"}, earlier, later)));
@@ -471,7 +507,7 @@ function jobLog(host, path, name) {
     const scroll = viewport.scrollTop;
     viewport.replaceChildren(...visible.map(i => {
       const row = el("div", {class: i === errorLine && failed ? "line error" : "line"},
-        el("span", {class: "number", "aria-hidden": "true"}, String(i + 1)));
+        el("span", {class: "number", "aria-hidden": "true"}, String(part.line + i)));
       const text = lines[i];
       if (!term) row.append(el("span", {}, text));
       else {
@@ -486,7 +522,11 @@ function jobLog(host, path, name) {
     count.textContent = total ? `${first + 1}–${first + visible.length} of ${total} ${term ? "matches" : "lines"}` : "";
     earlier.disabled = first === 0;
     later.disabled = first + size >= total;
-    follow.hidden = done;
+    follow.hidden = done || !!part.length;
+    if (!parts.hidden) {
+      search.placeholder = "Search this part";
+      search.setAttribute("aria-label", search.placeholder);
+    }
     follow.setAttribute("aria-pressed", String(following));
     jump.hidden = !failed || errorLine === -1;
     viewport.scrollTop = following ? viewport.scrollHeight : focus !== -1 ? 0 : scroll;
@@ -506,22 +546,32 @@ function jobLog(host, path, name) {
 
   function showFailure() {
     errorLine = lines.findIndex(line => /^\s*(error\b|fail(?:ed|ure)?\b|fatal\b|panic\b|traceback\b|not ok\b)|\bpanicked at\b/i.test(line));
-    render(following && failed ? errorLine : -1);
+    render(following && failed && !search.value ? errorLine : -1);
   }
   function receive(data) {
-    if (request.signal.aborted) return;
+    if (request.signal.aborted || done) return;
     if (data.offset < offset) throw Error("Log cursor moved backwards");
     if (data.offset > offset) failures = 0;
     offset = data.offset;
-    if (data.text) {
-      const next = ((lines.pop() || "") + data.text).split(/\r?\n/);
-      for (const line of next) lines.push(line.replace(/\x1b\[[0-9;]*m/g, ""));
+    // A replay can receive a larger final page if new output was appended.
+    const text = part.length ? data.text.slice(0, part.length - received) : data.text;
+    received += text.length;
+    if (text) {
+      const rows = ((lines.pop() || "") + text).split(/\r?\n/);
+      for (const line of rows) lines.push(line.replace(/\x1b\[[0-9;]*m/g, ""));
     }
-    done = data.done;
+    const more = part.length ? received === part.length :
+      !data.done && (received >= 8 * 1024 * 1024 || lines.length >= 200000);
+    done = more || data.done;
     if (done) {
       source?.close();
       clearTimeout(timer);
-      state.textContent = "Log complete";
+      if (more && following && !search.value) {
+        advance(cursor(), received, true);
+        return;
+      }
+      if (more) parts.hidden = next.hidden = false;
+      state.textContent = more ? "End of part" : "Log complete";
       showFailure();
     } else {
       state.textContent = "Live";
@@ -566,7 +616,6 @@ function jobLog(host, path, name) {
   }
   connect();
   return {
-    name,
     update(status) {
       const previous = failed;
       failed = ["failed", "failure", "error"].includes(status);

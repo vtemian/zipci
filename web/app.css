@@ -132,6 +132,7 @@ h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
 }
 
 .log { margin-top: 16px }
+.log-parts { font-size: 13px; margin-bottom: 10px }
 .log-tools input { flex: 1 1 140px }
 .log button { min-height: 34px; padding: 6px 10px; font-size: 13px }
 .log button:disabled { cursor: default }
@@ -142,7 +143,7 @@ h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
   border-radius: 8px; overflow-anchor: none; scrollbar-color: #58667a #101b28;
 }
 .output .empty { color: #b6c8d6 }
-.line { display: grid; grid-template-columns: 61px 1fr; white-space: pre-wrap; padding-right: 12px }
+.line { display: grid; grid-template-columns: 10ch 1fr; white-space: pre-wrap; padding-right: 12px }
 .line span { min-width: 0 }
 .number { color: #96a9bc; text-align: right; padding-right: 14px; user-select: none }
 .line:hover { background-color: #1c2a3a }
@@ -150,7 +151,7 @@ h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
 .log-foot { font-size: 12px; font-variant-numeric: tabular-nums }
 .log-foot .row { gap: 5px }
 @media (max-width: 540px) {
-  .line { grid-template-columns: 44px 1fr }
+  .line { grid-template-columns: 9ch 1fr }
   .number { padding-right: 9px }
   .output { font-size: 12px }
 }
