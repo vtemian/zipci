@@ -1,5 +1,6 @@
 //! Loopback API. Repository aliases are operator-defined, never filesystem paths.
 mod dispatch;
+mod oauth;
 mod results;
 mod session;
 use super::{Config, archive, logs, private_meta};
@@ -40,10 +41,13 @@ struct Settings {
     public_url: Option<String>,
     listen: String,
     repos: BTreeMap<String, PathBuf>,
+    #[serde(default)]
     tokens: Vec<Grant>,
+    github: Option<oauth::Settings>,
 }
 
 struct Server {
+    oauth: Option<Arc<oauth::OAuth>>,
     secrets: BTreeMap<String, Vec<u8>>,
     sessions: session::Sessions,
     public_url: Option<String>,
@@ -117,7 +121,7 @@ impl Server {
             );
         }
         ensure!(
-            !tokens.is_empty() && !repos.is_empty(),
+            (!tokens.is_empty() || cfg.github.is_some()) && !repos.is_empty(),
             "configure repositories and access"
         );
         if let Some(url) = &cfg.public_url {
@@ -132,7 +136,19 @@ impl Server {
                 "public_url must be an HTTPS origin without a trailing slash"
             );
         }
+        let oauth = cfg
+            .github
+            .map(|settings| {
+                oauth::configure(
+                    settings,
+                    cfg.public_url.as_deref(),
+                    &repos.keys().collect::<Vec<_>>(),
+                )
+            })
+            .transpose()?
+            .map(Arc::new);
         Ok(Self {
+            oauth,
             secrets,
             repos,
             tokens,
@@ -363,6 +379,8 @@ fn routes(app: App) -> Router {
                 )
             }),
         )
+        .route("/auth/github", get(oauth::start))
+        .route("/auth/github/callback", get(oauth::callback))
         .route("/auth/providers", get(session::providers))
         .route("/auth/token", post(session::token))
         .route("/auth/logout", post(session::logout))

@@ -1,4 +1,6 @@
 """Start the real dashboard on loopback with two independent repository states."""
+import os
+import urllib.parse
 import gzip
 import sqlite3
 import http.client
@@ -30,8 +32,34 @@ listen='127.0.0.1:0'
 secret_file='{root}/secret'
 token_file='{root}/github'
 """)
+    private(root / "oauth", "oauth_fixturE")
+    private(root / "curl", f"""#!{sys.executable} -I
+from urllib.parse import parse_qs
+from pathlib import Path
+import base64, hashlib, json, sys
+assert not any("oauth_fixturE" in arg or "test_bearer" in arg for arg in sys.argv)
+data = sys.stdin.read()
+if sys.argv[-1] == "https://github.com/login/oauth/access_token":
+    params = parse_qs(data)
+    assert params['client_secret'] == ['oauth_fixturE']
+    verifier = params['code_verifier'][0]
+    challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
+    assert challenge == Path({str(root / 'challenge')!r}).read_text()
+    print(json.dumps(dict(access_token='test_bearer')))
+else:
+    assert sys.argv[-1] == 'https://api.github.com/user'
+    assert data.strip() == 'Authorization: Bearer test_bearer'
+    print(json.dumps(dict(id=42)))
+""").chmod(0o700)
     config = private(root / "server", f"""dispatch=false
 listen='127.0.0.1:0'
+public_url='https://ci.example.org'
+[github]
+client_id='fixture'
+secret_file='{root}/oauth'
+[[github.users]]
+id=42
+read=['other']
 [repos]
 studio='{root}/studio'
 other='{root}/other'
@@ -43,6 +71,7 @@ file='{root}/writer'
 write=['studio']
 """)
     with subprocess.Popen([binary, "server", "start", "--config", config],
+                          env=dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"]),
                           stderr=subprocess.PIPE, text=True) as proc:
         try:
             assert select.select([proc.stderr], [], [], 10)[0]
@@ -82,7 +111,27 @@ write=['studio']
                 assert page and key.encode() not in page
                 conn.close()
             get("/api/repos", 401, "bad")
-            assert get("/auth/providers", token=None)["token"]
+            assert get("/auth/providers", token=None) == {"token": True, "github": True}
+
+            def redirect(path, cookie=""):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", path, headers={"Cookie": cookie})
+                r = conn.getresponse()
+                r.read()
+                conn.close()
+                assert r.status == 303 and "Secure" in r.getheader("Set-Cookie")
+                return r.getheader("Location"), r.getheader("Set-Cookie").split(";")[0]
+            location, pending = redirect("/auth/github?next=//invalid.example")
+            params = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
+            assert params["code_challenge_method"] == ["S256"]
+            private(root / "challenge", params["code_challenge"][0])
+            cb = "/auth/github/callback?code=example&state=" + params["state"][0]
+            get(cb, 403, None)
+            target, session = redirect(cb, pending)
+            assert target == "/"
+            get(cb, 403, None, {"Cookie": pending})
+            available = get("/api/repos", 200, None, {"Cookie": session})["repos"]
+            assert [r["alias"] for r in available] == ["other"]
             headers = {"X-ZipCI-Request": "1"}
             get("/auth/token", 403, None, body={"token": key})
             get("/auth/token", 401, None, headers, {"token": "bad"})

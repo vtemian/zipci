@@ -112,7 +112,7 @@ pub(super) struct Login {
 }
 
 pub(super) async fn providers(State(app): State<App>) -> Json<Value> {
-    Json(json!({"github":false,"token":!app.tokens.is_empty()}))
+    Json(json!({"github":app.oauth.is_some(),"token":!app.tokens.is_empty()}))
 }
 pub(super) async fn token(State(app): State<App>, Json(data): Json<Login>) -> Http<Response> {
     app.login(
