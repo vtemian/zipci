@@ -41,6 +41,12 @@ async function api(path, body, signal = session.signal) {
     if (response.status === 401) throw Error("That token was rejected. Check it and try again.");
     if (response.status === 403) throw Error("You do not have access to this resource.");
     if (response.status === 404) throw Error("This resource could not be found.");
+    if (response.status === 422 && path === "/api/setup/preview") {
+      throw Error("No supported pipeline could be imported. Add a zipci.toml to the default branch and try again.");
+    }
+    if (response.status === 409 && path === "/api/setup/approve") {
+      throw Error("The preview expired or the alias is in use. Go back, preview again and check the alias.");
+    }
     if (response.status === 409) throw Error("The resource is busy or its state has changed. Check its status and try again.");
     throw Error(`Request failed (HTTP ${response.status}). Please try again.`);
   }
@@ -88,7 +94,7 @@ async function signIn() {
 }
 
 async function start() {
-  const {repos} = await api("/api/repos");
+  const {repos, onboarding} = await api("/api/repos");
   const logout = button("Sign out", async () => {
     logout.disabled = true;
     try {
@@ -101,6 +107,10 @@ async function start() {
   });
   nav.replaceChildren(logout);
   main.replaceChildren(el("h1", {}, "Runs"));
+  if (onboarding === true && (!repos.length || (location.pathname === "/" && query.get("setup") === "1"))) {
+    showSetup(repos.length > 0);
+    return;
+  }
   if (!repos.length) {
     main.append(el("p", {}, "No repositories are available to this account."));
     return;
@@ -117,7 +127,7 @@ async function start() {
     main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
   } else if (route) showRun(repo, route[2]);
   else if (query.get("view") === "deployments") showDeployments(repo);
-  else showHistory(repo);
+  else showHistory(repo, onboarding === true);
 }
 
 const historyPath = alias => "/?repo=" + encodeURIComponent(alias);
@@ -175,7 +185,7 @@ function refs(repo, run) {
     run.attempt > 1 ? el("span", {}, "Attempt " + run.attempt) : null);
 }
 
-function showHistory(repo) {
+function showHistory(repo, onboarding) {
   document.title = repo.repo + " · Runs · ZipCI";
   const search = el("input", {type: "search", placeholder: "Search loaded runs", "aria-label": "Search loaded runs"});
   const filter = el("select", {"aria-label": "Filter by status"}, el("option", {value: ""}, "All statuses"),
@@ -225,7 +235,9 @@ function showHistory(repo) {
   search.oninput = filter.onchange = render;
   main.replaceChildren(
     el("div", {class: "row spread"}, el("h1", {}, "Runs"),
-      el("div", {class: "row"}, el("a", {class: "button", href: deploymentsPath(repo)}, "Deployments"), refresh)),
+      el("div", {class: "row"},
+        onboarding ? el("a", {class: "button primary", href: "/?setup=1"}, "Add repository") : null,
+        el("a", {class: "button", href: deploymentsPath(repo)}, "Deployments"), refresh)),
     el("div", {class: "filters row"}, search, filter, count), list,
     el("div", {class: "center"}, more));
   load(false);
@@ -927,6 +939,118 @@ function showDeployments(repo) {
     load(true);
   }
   init();
+}
+
+function showSetup(existing) {
+  const signal = session.signal;
+  document.title = "Add repository · ZipCI";
+  const progress = el("span", {class: "muted"});
+  const title = el("h2", {id: "setup-heading", tabindex: "-1"});
+  const panel = el("fieldset", {"aria-labelledby": title.id});
+  const issue = el("div", {role: "alert"});
+  const status = el("span", {role: "status"});
+  const form = el("form", {class: "card setup"}, progress, title, panel, status, issue);
+  const close = existing ? el("a", {href: "/"}, "Back to runs") : null;
+  main.replaceChildren(el("div", {class: "row spread"}, el("h1", {}, "Add repository"), close), form);
+
+  async function perform(task) {
+    if (signal.aborted || panel.disabled) return;
+    panel.disabled = true;
+    issue.textContent = "";
+    status.textContent = "Working…";
+    try {
+      await task();
+    } catch (error) {
+      if (!signal.aborted) issue.textContent = error.message;
+    } finally {
+      panel.disabled = false;
+      status.textContent = "";
+    }
+  }
+
+  function step(number, heading, submit, ...nodes) {
+    progress.textContent = "Step " + number + " of 4";
+    title.textContent = heading;
+    panel.replaceChildren(...nodes.filter(node => node != null));
+    form.onsubmit = event => {
+      event.preventDefault();
+      if (submit) perform(submit);
+    };
+    title.focus();
+  }
+  const action = text => el("button", {type: "submit", class: "primary"}, text);
+  const back = page => button("Back to repositories", () => perform(() => choose(page)));
+
+  async function begin() {
+    const setup = await api("/api/setup");
+    if (setup.connected) return choose(1);
+    const input = el("input", {id: "github-token", required: "", type: "password", autocomplete: "off"});
+    step(1, "Connect GitHub", async () => {
+      const token = input.value.trim();
+      input.value = "";
+      await api("/api/setup", {token});
+      step(2, "Choose a repository", () => choose(1), action("Load repositories"));
+      await choose(1);
+    }, el("p", {}, "Restrict the token to the repositories you want ZipCI to build. Grant read access to metadata and contents and write access to commit statuses."),
+    el("label", {for: input.id}, "Fine-grained GitHub access token"), input, action("Connect GitHub"));
+  }
+
+  async function choose(page) {
+    const {repos, more} = await api("/api/setup/repos?page=" + page);
+    const list = el("select", {id: "source", required: ""},
+      el("option", {value: ""}, "Select a repository"),
+      ...repos.map((repo, i) => el("option", {value: i}, repo.repo + " · " + repo.branch)));
+    const pagination = el("div", {class: "row"},
+      page > 1 ? button("Previous", () => perform(() => choose(page - 1))) : null,
+      "Page " + page, more ? button("Next", () => perform(() => choose(page + 1))) : null);
+    step(2, "Choose a repository", () => preview(repos[Number(list.value)], page),
+      el("p", {}, "Preview the pipeline on the default branch. This does not start a build or deployment."),
+      repos.length ? el("label", {for: list.id}, "Repository and branch") : "No repositories found. Check the token’s repository access.",
+      repos.length ? list : null, page > 1 || more ? pagination : null,
+      repos.length ? action("Preview pipeline") : button("Refresh", () => perform(() => choose(page))));
+  }
+
+  async function preview({repo, branch}, page) {
+    const {pipeline, source, digest} = await api("/api/setup/preview", {repo, branch});
+    const alias = el("input", {id: "alias", required: "", maxlength: 64, pattern: "[A-Za-z0-9_\\-]+",
+      title: "Use up to 64 letters, numbers, underscores or hyphens.", autocomplete: "off"});
+    alias.value = repo.replace(/[^A-Za-z0-9_-]/g, "-").slice(0, 64);
+    const trust = el("input", {type: "checkbox", required: "", id: "trust"});
+    step(3, "Review " + repo + " · " + branch, async () => {
+      const result = await api("/api/setup/approve", {alias: alias.value, repo, branch, digest});
+      finish(repo, result);
+    }, el("strong", {}, source),
+    el("pre", {class: "output", tabindex: "0", "aria-label": "Pipeline preview"}, pipeline),
+    el("small", {class: "mono muted"}, "Preview digest " + digest),
+    el("label", {for: alias.id}, "Repository alias"), alias, el("small", {class: "muted"}, alias.title),
+    el("label", {class: "trust", for: trust.id}, trust, "I trust this pipeline and future pushes to this branch to run code on my worker."),
+    el("div", {class: "row spread"}, back(page), action("Approve and add repository")));
+  }
+
+  function finish(repo, {webhook, secret, alias}) {
+    const url = el("input", {class: "mono", readonly: "", id: "webhook"});
+    url.value = webhook;
+    const field = el("input", {type: "password", class: "mono", id: "webhook-secret", readonly: "", autocomplete: "off"});
+    field.value = secret;
+    const reveal = button("Show secret", () => {
+      field.type = field.type === "password" ? "text" : "password";
+      reveal.textContent = field.type === "password" ? "Show secret" : "Hide secret";
+    });
+    const clear = () => { field.value = ""; };
+    window.addEventListener("pagehide", clear, {once: true, signal});
+    signal.addEventListener("abort", clear, {once: true});
+    history.replaceState(null, "", historyPath(alias));
+    step(4, "Add the webhook in GitHub", null,
+      el("p", {}, "In " + repo + ", open Settings → Webhooks → Add webhook. Copy the payload URL and secret below. The secret is shown only once."),
+      el("label", {for: url.id}, "Payload URL"), url,
+      webhook.startsWith("https://") ? null : "Expose this path through an HTTPS reverse proxy. Prefix it with your public HTTPS origin in GitHub.",
+      el("label", {for: field.id}, "Webhook secret"), el("div", {class: "row"}, field, reveal),
+      el("p", {}, "Set the content type to application/json. Select just the push event, leave Active checked and click Add webhook."),
+      el("a", {class: "button primary", href: historyPath(alias)}, "Open runs"));
+  }
+
+  step(1, "Connect GitHub", begin, action("Check connection"));
+  perform(begin);
 }
 
 start().catch(report);

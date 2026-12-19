@@ -9,11 +9,27 @@ zipci server setup
 ## What setup does
 
 - Uses your SSH account as the worker and invokes `sudo` for privileged operations. When launched directly as root, it uses the dedicated `zipci` account.
-- Installs missing tools and grants the worker access to KVM through the `kvm` group.
+- Grants the worker access to KVM through the `kvm` group. Fresh installs add missing tools including Git.
 - Prepares Firecracker v1.18.0, a pinned demo kernel, BusyBox, the Ubuntu host’s Bash runtime and a compatible ZipCI guest. The input record includes hashes for Bash, the loader and its libraries.
 - Seals the snapshot bundle, writes its profile to `/srv/zipci/bundle/profile.toml` and verifies the installation as the worker user.
+- Prepares a private dashboard directory at `/srv/zipci/dashboard` for the worker account. Existing settings and credentials are preserved.
 
 Setup leaves SSH policy and keys unchanged. Your client needs existing SSH access to the worker account. The optional `--dry-run` flag previews changes, and `--json` provides structured output for automation.
+
+## Start the dashboard
+
+Setup leaves the service stopped. To run it in the foreground, use the worker
+account in a session with KVM group access.
+
+```sh
+zipci server start --config /srv/zipci/dashboard/server.toml
+```
+
+The generated configuration listens on `127.0.0.1:8080`. Use a private tunnel
+for remote access. The initial administrator token is in
+`/srv/zipci/dashboard/owner.token`. Keep that file private. The setup report
+includes the paths to the files and omits the token itself. See the
+[console guide](console.md) to add a repository.
 
 ## First run
 

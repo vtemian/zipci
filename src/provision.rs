@@ -8,8 +8,9 @@ const HELP: &str = "zipci server setup [--json] [--dry-run]
 Prepare this x86-64 Ubuntu KVM worker for trusted jobs. Uses sudo when needed.
 Installs missing host tools, grants KVM access to the invoking user (zipci
 when run directly as root), downloads pinned snapshot inputs and verifies a
-sealed snapshot. SSH access remains under your control. Repeats verify the
-existing installation. --dry-run prints the plan without changing the host.";
+sealed snapshot. Creates private dashboard settings and an owner token without
+starting a service. SSH access remains under your control. Repeats preserve
+existing files. --dry-run prints the plan without changing the host.";
 
 fn setup(args: &[String], structured: bool) -> Result<Value> {
     let mut dry = false;
@@ -24,9 +25,12 @@ fn setup(args: &[String], structured: bool) -> Result<Value> {
     if dry {
         return Ok(json!({"ok":true,"dry_run":true,"role":"server",
             "profile":"/srv/zipci/bundle/profile.toml",
+            "dashboard_config":"/srv/zipci/dashboard/server.toml",
+            "owner_token_file":"/srv/zipci/dashboard/owner.token",
             "platform":"x86_64 Linux with KVM", "firecracker":"v1.18.0",
             "steps":["check KVM","install missing host tools","grant worker KVM access",
-                     "download and verify pinned inputs","build and seal a snapshot with Ubuntu Bash","verify worker"]}));
+                     "download and verify pinned inputs","build and seal a snapshot with Ubuntu Bash","verify worker",
+                     "initialize private dashboard files as the worker"]}));
     }
     ensure!(
         cfg!(all(target_os = "linux", target_arch = "x86_64")),
@@ -122,6 +126,14 @@ pub(crate) fn run(args: impl Iterator<Item = String>) -> Result<()> {
             "Worker ready for trusted jobs as {}. Snapshot {}",
             report["user"].as_str().unwrap(),
             report["profile_id"].as_str().unwrap()
+        );
+        println!(
+            "To run the dashboard as the worker, use zipci server start --config {}",
+            report["dashboard_config"].as_str().unwrap()
+        );
+        println!(
+            "The owner token file is {}",
+            report["owner_token_file"].as_str().unwrap()
         );
         println!(
             "On the client, use an SSH alias for this account and run zipci client onboard --host ALIAS --verify"
