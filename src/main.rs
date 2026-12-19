@@ -1058,6 +1058,7 @@ impl Run<'_> {
     }
 
     fn all(&self, pipeline: &Pipeline, max: usize) -> Result<BTreeMap<String, Product>> {
+        let recorder = github::jobs::Recorder::begin(pipeline, &self.repo.commit)?;
         let selected = self.repo.selections(pipeline)?;
         let blobs = &blob_cache::Cache::new(
             pipeline
@@ -1168,6 +1169,14 @@ impl Run<'_> {
                                 item.since.elapsed().as_secs_f64() * 1000.0
                             );
                             report.insert(next.clone(),serde_json::json!({"status":"hit","cache_explanation":explain::Finding::simple("hit"),"source":source,"waited":waited,"elapsed_ms":item.since.elapsed().as_millis(),"digest":product.digest}));
+                            if let Some(rec) = &recorder {
+                                rec.finish(
+                                    next,
+                                    item.since.elapsed().as_millis() as u64,
+                                    Some(&product),
+                                    Some(source),
+                                )?;
+                            }
                             done.insert(next.clone(), product);
                             waiting.remove(&choice);
                             continue;
@@ -1255,6 +1264,15 @@ impl Run<'_> {
                     }
                     let send = send.clone();
                     let worker = capacity.reserve(index, job.slots);
+                    if let Some(rec) = &recorder {
+                        for task in &tasks {
+                            rec.running(
+                                task.name,
+                                worker.map(|w| w.name.as_str()),
+                                &serde_json::to_value(&task.reason)?,
+                            )?;
+                        }
+                    }
                     let size = tasks.len();
                     launched += size;
                     executor_calls += 1;
@@ -1326,6 +1344,14 @@ impl Run<'_> {
                     }
                     if let Some(worker) = worker {
                         row["worker"] = worker.into();
+                    }
+                    if let Some(rec) = &recorder {
+                        rec.finish(
+                            name,
+                            duration.as_millis() as u64,
+                            result.as_ref().ok(),
+                            None,
+                        )?;
                     }
                     report.insert(name.clone(), row);
                     match result {

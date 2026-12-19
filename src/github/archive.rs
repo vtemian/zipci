@@ -32,6 +32,7 @@ pub(super) fn open(state: &Path) -> Result<Connection> {
          CREATE TABLE IF NOT EXISTS project(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             repo TEXT NOT NULL, branch TEXT NOT NULL);",
     )?;
+    db.execute_batch(super::jobs::SCHEMA)?;
     Ok(db)
 }
 
@@ -83,7 +84,10 @@ pub(super) fn detail(state: &Path, id: u64) -> Result<Value> {
     let raw: String = db
         .query_row("SELECT summary FROM runs WHERE id=?1", [id], |r| r.get(0))
         .context("unknown run ID")?;
-    Ok(serde_json::from_str(&raw)?)
+    let mut result: Value = serde_json::from_str(&raw)?;
+    let phase = result["phase"].as_str().context("missing phase")?;
+    result["jobs"] = Value::Array(super::jobs::detail(&db, id, phase)?);
+    Ok(result)
 }
 
 pub(super) fn attempt(previous: Option<&Run>) -> u64 {
@@ -124,7 +128,7 @@ mod tests {
         assert_eq!(first[0]["attempt"], 53);
         let older = page(root, first.last().unwrap()["id"].as_u64())?;
         assert_eq!(older.len(), 3);
-        assert_eq!(older[2], detail(root, 1)?);
+        assert_eq!(older[2]["id"], detail(root, 1)?["id"]);
         assert!(!older[2].to_string().contains("secret"));
         q.branch = "other".into();
         assert!(record(root, &q).is_err());

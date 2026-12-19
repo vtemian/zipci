@@ -1,6 +1,7 @@
 //! GitHub is a trigger and status sink. A delivery never supplies a remote,
 //! host command, worker, credential, pipeline path or cache namespace.
 mod archive;
+pub(crate) mod jobs;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -703,7 +704,9 @@ impl Config {
             .as_ref()
             .map_or_else(|| "push".into(), |pr| format!("pr-{}", pr.number));
         let mut cmd = command(env::current_exe()?);
-        cmd.arg("run")
+        cmd.env("ZIPCI_RUN_STATE", &self.state)
+            .env("ZIPCI_RUN_ID", run.id.to_string())
+            .arg("run")
             .arg("--repo")
             .arg(&repo)
             .arg("--rev")
