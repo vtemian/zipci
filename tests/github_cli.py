@@ -63,8 +63,8 @@ assert args[-1].startswith("https://api.github.com/repos/demo/app/")
 assert all((root / "token").read_text().strip() not in a for a in args)
 auth = sys.stdin.read().strip().removeprefix("Authorization: ")
 conn = http.client.HTTPConnection("127.0.0.1", {port}, timeout=3)
-payload = args[args.index("--data-binary")+1] if "--data-binary" in args else None
-conn.request("POST" if payload else "GET", args[-1][len("https://api.github.com"):],
+payload = args[args.index("--data-binary")+1].encode() if "--data-binary" in args else None
+conn.request(args[args.index("--request")+1], args[-1][len("https://api.github.com"):],
              payload, {{"Authorization": auth}})
 response = conn.getresponse()
 print(response.read().decode(), response.status, sep="\\n", end="")
@@ -144,6 +144,7 @@ write=["demo"]
     for_web.chmod(0o600)
     (root / "dashboard-token").chmod(0o600)
     statuses, seen, rejected, links = [], [], [], []
+    checks, updates = {}, []
     identity = {"full_name": "demo/app"}
     push = dict(repository=identity, ref="refs/heads/main", after=sha, deleted=False,
                 handler="touch should-not-execute", repository_url="file:///ignored")
@@ -164,13 +165,35 @@ write=["demo"]
             self.wfile.write(json.dumps(body).encode())
 
         def do_GET(self):
+            if self.path.startswith("/repos/demo/app/check-runs/"):
+                return self.reply(checks[int(self.path.rsplit("/", 1)[1])], 200)
+            if self.path == f"/repos/demo/app/commits/{sha}/check-runs?app_id=42&filter=all&per_page=100":
+                return self.reply(dict(check_runs=list(checks.values()), total_count=len(checks)), 200)
             seen.append(self.path)
             if (root / "outage").exists():
                 return self.reply({}, 503)
             self.reply({"/repos/demo/app/pulls/7": pr,
                         "/repos/demo/app/pulls/7/reviews/99": live}[self.path], 200)
 
+        def do_PATCH(self):
+            assert self.path.startswith("/repos/demo/app/check-runs/")
+            check = checks[int(self.path.rsplit("/", 1)[1])]
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert "head_sha" not in data and data["external_id"] == check["external_id"]
+            updates.append(data)
+            check.update(data)
+            self.reply(check, 503 if len(updates) == 1 else 200)
+
         def do_POST(self):
+            if self.path == "/repos/demo/app/check-runs":
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                check_id = len(checks) + 300
+                assert data["head_sha"] == sha and data["status"] == "in_progress"
+                if not checks:
+                    assert data["details_url"] == "https://ci.example.org/runs/demo/13"
+                checks[check_id] = dict(data, id=check_id, app=dict(id=42))
+                # Both the first create and update succeed but lose their responses.
+                return self.reply(checks[check_id], 503 if check_id == 300 else 201)
             assert self.path == f"/repos/demo/app/statuses/{sha}"
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             statuses.append((data["context"], data["state"]))
@@ -381,6 +404,15 @@ write=["demo"]
                 phase(12, "error")
                 assert not (state / "run-12.log").exists()
                 profile.chmod(0o600)
+            config.write_text(config.read_text() + "checks_app_id = 42\n")
+            before = len(statuses)
+            with listener(web=True) as port:
+                cli("rerun", "--id", 1)
+                assert phase(13, "success")["check_run_id"] == 300
+                assert cli("history", "--id", 13)["check_run_id"] == 300
+                assert len(statuses) == before and len(checks) == len(updates) == 1
+                assert checks[300]["conclusion"] == "success"
+                assert checks[300]["status"] == "completed"
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
     for path in [state / "runs.json", *state.glob("run-*.log")]:

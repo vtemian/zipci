@@ -1,6 +1,7 @@
 //! GitHub is a trigger and status sink. A delivery never supplies a remote,
 //! host command, worker, credential, pipeline path or cache namespace.
 mod archive;
+mod checks;
 pub(crate) mod jobs;
 pub(crate) mod logs;
 pub(crate) mod web;
@@ -50,6 +51,7 @@ struct Config {
     state: PathBuf,
     secret_file: PathBuf,
     token_file: PathBuf,
+    checks_app_id: Option<u64>,
     profile: Option<PathBuf>,
     pipeline: Option<PathBuf>,
     jobs: Option<usize>,
@@ -97,6 +99,7 @@ impl Config {
                     .success(),
             "invalid branch"
         );
+        ensure!(cfg.checks_app_id != Some(0), "invalid checks_app_id");
         hook::loopback(&cfg.listen)?;
         ensure!(
             (1..=64).contains(&cfg.jobs.unwrap_or(2)),
@@ -250,6 +253,8 @@ struct Run {
     rerun_of: Option<u64>,
     delivery: Option<String>,
     tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<checks::Check>,
     status_sent: bool,
     #[serde(default)]
     status_pending: bool,
@@ -258,6 +263,7 @@ struct Run {
 impl Run {
     fn summary(&self) -> Value {
         json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,"title":self.title,
+            "check_run_id": self.check.as_ref().and_then(|c|c.id),
             "failed_only":self.failed_only,"started":self.started,"finished":self.finished,"attempt":self.attempt.max(1),
             "rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
     }
@@ -275,7 +281,8 @@ impl Ledger {
     fn discard_superseded(&mut self) {
         let mut seen = BTreeSet::new();
         for r in self.runs.iter_mut().rev() {
-            if (r.status_pending || r.status_sent)
+            if r.check.is_none()
+                && (r.status_pending || r.status_sent)
                 && !seen.insert((&r.target.sha, r.target.review.is_some()))
             {
                 r.status_pending = false;
@@ -321,6 +328,7 @@ impl Ledger {
             attempt: archive::attempt(
                 rerun_of.and_then(|id| self.runs.iter().find(|r| r.id == id)),
             ),
+            check: None,
             status_sent: false,
             status_pending: false,
         });
@@ -498,9 +506,19 @@ fn token(path: &Path) -> Result<String> {
 
 impl Config {
     fn api(&self, path: &str, payload: Option<&Value>) -> Result<Value> {
+        self.github(
+            if payload.is_some() { "POST" } else { "GET" },
+            path,
+            payload,
+        )
+    }
+
+    fn github(&self, method: &str, path: &str, payload: Option<&Value>) -> Result<Value> {
         let mut cmd = command("curl");
         cmd.args([
             "--disable",
+            "--request",
+            method,
             "--silent",
             "--proto",
             "=https",
@@ -545,10 +563,10 @@ impl Config {
             .rsplit_once('\n')
             .context("missing GitHub response status")?;
         ensure!(
-            status == if payload.is_some() { "201" } else { "200" },
+            status == if method == "POST" { "201" } else { "200" },
             "GitHub request failed, expected HTTP 2xx"
         );
-        if payload.is_some() {
+        if path.starts_with("statuses/") {
             Ok(Value::Null)
         } else {
             Ok(serde_json::from_str(body)?)
@@ -566,10 +584,13 @@ impl Config {
             payload["target_url"] = format!("{base}/{}", r.id).into();
         }
         for i in 0..3 {
-            if self
-                .api(&format!("statuses/{}", r.target.sha), Some(&payload))
-                .is_ok()
-            {
+            let sent = if r.check.is_some() {
+                checks::publish(self, r)
+            } else {
+                self.api(&format!("statuses/{}", r.target.sha), Some(&payload))
+                    .map(|_| ())
+            };
+            if sent.is_ok() {
                 return true;
             }
             if STOP.load(Ordering::Relaxed) {
@@ -858,6 +879,10 @@ impl Config {
                 if let Some(r) = q.runs.iter_mut().find(|r| r.phase == Phase::Queued) {
                     r.phase = Phase::Running;
                     r.started = Some(archive::now()?);
+                    r.check = self
+                        .checks_app_id
+                        .map(|app| checks::Check::new(r.id, app))
+                        .transpose()?;
                     return Ok(Some(r.clone()));
                 }
                 // Prefer queued work. Retry only statuses, never the job.
