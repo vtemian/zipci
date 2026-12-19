@@ -29,8 +29,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'")
         self.send_header("Content-Type", mime + ";charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/verdict":
+            self.send_error(404)
+            return
+        self.server.verdict = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        self.send_response(204)
+        self.end_headers()
+        self.server.done.set()
 
     def log_message(self, *_):
         pass
@@ -39,21 +49,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
 class Console(unittest.TestCase):
     def check_page(self, path, width=1100):
         with tempfile.TemporaryDirectory() as profile, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.done = threading.Event()
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                result = subprocess.run([
+                with subprocess.Popen([
                     CHROME, "--headless", "--no-first-run", "--disable-background-networking",
-                    "--disable-extensions", "--user-data-dir=" + profile, "--dump-dom",
-                    "--virtual-time-budget=3000", "--window-size=%d,900" % width,
+                    "--disable-gpu", "--disable-component-update",
+                    "--disable-extensions", "--user-data-dir=" + profile,
+                    "--window-size=%d,900" % width,
                     "http://127.0.0.1:%s%s" % (server.server_port, path)
-                ], capture_output=True, text=True, timeout=30, check=True)
+                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as browser:
+                    try:
+                        self.assertTrue(server.done.wait(15), "No browser verdict for " + path)
+                        self.assertEqual(server.verdict, "passed")
+                    finally:
+                        if browser.poll() is None:
+                            browser.terminate()
+                            try:
+                                browser.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                browser.kill()
             finally:
                 server.shutdown()
-        self.assertIn('data-test="passed"', result.stdout, result.stdout[-1200:])
 
     def test_history(self):
         self.check_page("/?test=history")
         self.check_page("/?test=history", 375)
+
+    def test_detail(self):
+        self.check_page("/runs/app/101?test=detail", 375)
+        self.check_page("/runs/app/101?test=reader&job=%40runner")
+        self.check_page("/runs/app/101?test=cancel")
 
     def test_auth(self):
         self.check_page("/?test=auth", 390)

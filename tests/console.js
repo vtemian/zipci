@@ -7,10 +7,16 @@
   const ok = data => Response.json(data);
   const denied = () => new Response(null, {status: 401});
   let signed = scenario !== "auth";
-  let issue = "";
+  const jobs = [
+    {name: "build", status: "cached", source_run: 88, needs: []},
+    {name: "unit", status: "failed", elapsed_ms: 1150, needs: ["build"], worker: "worker-1", reason: "Tests failed"},
+    {name: "release", status: "blocked", needs: ["unit"], reason: "Dependency failed"}
+  ];
+  let issue = "", operation;
+  window.confirm = () => true;
   const sample = {id: 101, phase: "failure", created: 1710000000, started: 1710000001, finished: 1710000071,
     title: "Validate <img src=x> markup", target: {sha: "01020304abcd", review: {number: 12}}, attempt: 2};
-  const repo = {alias: "app", repo: "org/application", branch: "main", write: true};
+  const repo = {alias: "app", repo: "org/application", branch: "main", write: scenario !== "reader"};
   window.addEventListener("error", event => { issue = event.message; });
   window.addEventListener("unhandledrejection", event => { issue = String(event.reason); });
   document.addEventListener("securitypolicyviolation", () => { issue = "CSP violation"; });
@@ -27,6 +33,14 @@
       ({...sample, id: 101 - i, phase: i ? "success" : "failure"}))});
     if (path === "/api/repos/app/runs?before=52") return ok({runs: [
       {...sample, id: 51, target: {sha: "98765432abcd"}, title: "Earlier run", phase: "running", finished: null}]});
+    if (path === "/api/repos/app/runs/101") {
+      const phase = scenario === "cancel" ? (operation ? "cancelled" : "running") : "failure";
+      return ok({...sample, phase, jobs});
+    }
+    if (path.endsWith("/rerun") || path.endsWith("/cancel")) {
+      operation = {path, ...JSON.parse(opts.body)};
+      return path.endsWith("cancel") ? ok(sample) : new Response(null, {status: 403});
+    }
     throw Error("Unexpected request " + path);
   };
   async function test() {
@@ -58,12 +72,33 @@
       $(".filters input").value = "main";
       $(".filters input").dispatchEvent(new Event("input"));
       check($(".run-link").pathname === "/runs/app/51" && $(".center button").hidden, "search older runs");
+    } else if (scenario === "detail") {
+      const choose = name => [...document.querySelectorAll(".job")].find(n => n.querySelector("strong").textContent === name).click();
+      check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Tests failed", "failure selected");
+      choose("release");
+      check($(".reason").textContent === "Dependency failed", "blocked");
+      $(".needs button").click();
+      check(location.search === "?job=unit", "parent job");
+      choose("build");
+      check($(".reason a").getAttribute("href") === "/runs/app/88?job=build", "source");
+      $(".actions .primary").click();
+      await tick();
+      check(operation?.path.endsWith("/rerun") && operation.failed && $("#notice").textContent, "retry failed");
+      $(".actions button").click();
+      await tick();
+      check(operation?.failed === false, "full rerun");
+    } else if (scenario === "cancel") {
+      $(".cancel").click();
+      await tick();
+      check(operation?.path.endsWith("/cancel") && !$("button.cancel"), "cancel");
+    } else if (scenario === "reader") {
+      check($(".pane h2").textContent === "Runner diagnostics" && !$(".actions button"), "reader");
     } else throw Error("unknown scenario");
     check(!issue, issue);
     check(document.body.scrollWidth <= innerWidth, "horizontal overflow");
-    document.body.dataset.test = "passed";
+    navigator.sendBeacon("/verdict", "passed");
   }
   window.addEventListener("load", () => test().catch(error => {
-    document.body.textContent = String(error) + "\n" + error.stack;
+    navigator.sendBeacon("/verdict", String(error) + "\n" + error.stack);
   }));
 })();

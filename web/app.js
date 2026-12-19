@@ -106,11 +106,15 @@ async function start() {
   }
   const picker = el("select", {"aria-label": "Repository"},
     ...repos.map(repo => el("option", {value: repo.alias}, repo.repo)));
-  const repo = repos.find(r => r.alias === query.get("repo")) || repos[0];
+  const route = /^\/runs\/([^/]+)\/(\d+)$/.exec(location.pathname);
+  const alias = route ? decodeURIComponent(route[1]) : query.get("repo");
+  const repo = repos.find(r => r.alias === alias) || repos[0];
   picker.value = repo.alias;
   picker.onchange = () => location.assign(historyPath(picker.value));
   nav.prepend(picker);
-  showHistory(repo);
+  if (!route) showHistory(repo);
+  else if (alias === repo.alias) showRun(repo, route[2]);
+  else main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
 }
 
 const historyPath = alias => "/?repo=" + encodeURIComponent(alias);
@@ -123,7 +127,7 @@ const states = {
 };
 
 function badge(state) {
-  const [text, icon] = states[state] || [state, "·"];
+  const [text, icon] = states[state] || jobStates[state] || [state, "·"];
   return el("span", {class: "badge", "data-state": state},
     el("span", {"aria-hidden": "true"}, icon), text);
 }
@@ -211,6 +215,162 @@ function showHistory(repo) {
     el("div", {class: "filters row"}, search, filter, count), list,
     el("div", {class: "center"}, more));
   load(false);
+}
+
+const jobStates = {
+  passed: states.success, failed: states.failure, cached: ["Cached", "↺"],
+  pending: ["Pending", "◷"], blocked: ["Blocked", "−"]
+};
+const live = phase => ["running", "queued", "cancelling"].includes(phase);
+const jobPath = (repo, id, name) => runPath(repo, id) + "?job=" + encodeURIComponent(name);
+
+function showRun(repo, id) {
+  const signal = session.signal;
+  const path = endpoint(repo) + "/" + id;
+  const status = el("span", {role: "status"}, "Loading…");
+  const title = el("h1");
+  const actions = el("div", {class: "row actions"});
+  const meta = el("div");
+  const content = el("div");
+  const crumb = el("div", {class: "row muted"},
+    el("a", {href: historyPath(repo.alias)}, "Runs"), "/", "Run #" + id, status);
+  main.replaceChildren(crumb,
+    el("div", {class: "row spread heading"}, title, actions), meta, content);
+  const updateJobs = jobsPanel(repo, id, content);
+  let phase, pending = false, timer, version = 0;
+  signal.addEventListener("abort", () => clearTimeout(timer));
+
+  async function act(label, operation, failed) {
+    if (pending || !confirm(label + " for run #" + id + "?")) return;
+    pending = true;
+    for (const control of actions.children) control.disabled = true;
+    notice.textContent = "";
+    try {
+      const result = await api(path + "/" + operation, {failed});
+      if (operation === "rerun") location.assign(runPath(repo, result.id));
+      else {
+        clearTimeout(timer);
+        actions.replaceChildren();
+        phase = null;
+        refresh();
+      }
+    } catch (error) {
+      report(error);
+    } finally {
+      pending = false;
+      for (const control of actions.children) control.disabled = false;
+    }
+  }
+
+  function draw(run) {
+    const changed = phase !== run.phase;
+    if (changed) {
+      phase = run.phase;
+      document.title = "#" + id + " · " + repo.repo + " · ZipCI";
+      title.textContent = run.title || "Untitled run";
+      status.replaceChildren(badge(phase));
+      actions.replaceChildren();
+      if (repo.write) {
+        if (phase === "running" || phase === "queued") {
+          actions.append(button("Cancel run", () => act("Cancel", "cancel", false), "cancel"));
+        } else if (!live(phase)) {
+          actions.append(button("Rerun all", () => act("Rerun all jobs", "rerun", false)));
+          if (run.jobs.some(j => j.status === "failed")) {
+            actions.append(button("Retry failed", () => act("Retry failed jobs", "rerun", true), "primary"));
+          }
+        }
+      }
+      const details = refs(repo, run);
+      details.append(timestamp(run.created), el("span", {class: "duration"}));
+      if (run.rerun_of) details.append(el("a", {href: runPath(repo, run.rerun_of)}, "From #" + run.rerun_of));
+      meta.replaceChildren(details);
+    }
+    meta.querySelector(".duration").textContent = elapsed(run);
+    updateJobs(run);
+  }
+
+  async function refresh() {
+    if (signal.aborted) return;
+    const ticket = ++version;
+    if (phase == null) notice.textContent = "";
+    try {
+      const run = await api(path, null, signal);
+      if (signal.aborted || ticket !== version) return;
+      draw(run);
+      if (live(run.phase)) timer = setTimeout(refresh, 3000);
+    } catch (error) {
+      if (signal.aborted || ticket !== version) return;
+      status.replaceChildren(button("Retry loading", refresh));
+      phase = null;
+      report(error);
+    }
+  }
+  refresh();
+}
+
+function jobsPanel(repo, id, host) {
+  const jobs = el("div", {class: "job-list"});
+  const count = el("span", {class: "muted"});
+  const search = el("input", {type: "search", placeholder: "Find a job", "aria-label": "Find a job"});
+  const sidebar = el("section", {class: "jobs", "aria-label": "Jobs"},
+    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), search, jobs);
+  const heading = el("div");
+  const pane = el("section", {class: "pane", "aria-label": "Job details"}, heading);
+  host.append(el("div", {class: "card workspace"}, sidebar, pane));
+  let selected = query.get("job");
+  let all = [];
+  const controls = new Map();
+  function filter() {
+    const term = search.value.trim().toLowerCase();
+    for (const [name, node] of controls) node.hidden = !node.textContent.toLowerCase().includes(term);
+  }
+  search.oninput = filter;
+  function select(name) {
+    selected = name;
+    history.replaceState(null, "", jobPath(repo, id, name));
+    show(all.find(j => j.name === name));
+  }
+  function show(job) {
+    for (const [name, node] of controls) node.setAttribute("aria-pressed", String(job.name === name));
+    const label = job.name === "@runner" ? "Runner diagnostics" : job.name;
+    const info = el("div", {class: "row"}, el("h2", {}, label), badge(job.status),
+      job.worker ? el("span", {class: "muted"}, job.worker) : null,
+      job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : null);
+    heading.replaceChildren(info);
+    if (job.reason) heading.append(el("p", {class: "reason"}, job.reason));
+    if (job.status === "cached") {
+      heading.append(el("p", {class: "reason"}, "Reused a cached result",
+        job.source_run ? el("a", {href: jobPath(repo, job.source_run, job.name)}, " from run #" + job.source_run) : null));
+    }
+    if (job.needs?.length) {
+      const needs = el("div", {class: "row needs"}, "Depends on");
+      for (const name of job.needs) {
+        const parent = all.find(j => j.name === name);
+        needs.append(parent ? button(name, () => select(name), "link") : name);
+      }
+      heading.append(needs);
+    }
+  }
+
+  return run => {
+    const runner = {name: "@runner", status: run.phase};
+    all = [...run.jobs, runner];
+    count.textContent = run.jobs.filter(j => j.status === "cached").length + " of " + run.jobs.length + " cached";
+    for (const job of all) {
+      if (!controls.has(job.name)) {
+        const node = button("", () => select(job.name), "job");
+        jobs.insertBefore(node, controls.get("@runner") || null);
+        controls.set(job.name, node);
+      }
+      const node = controls.get(job.name);
+      const label = job === runner ? "Runner diagnostics" : job.name;
+      node.replaceChildren(el("strong", {}, label), badge(job.status),
+        job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : "");
+    }
+    filter();
+    show(all.find(j => j.name === selected) || all.find(j => j.status === "failed") ||
+      all.find(j => j.status === "running") || (run.phase === "error" ? runner : all[0]));
+  };
 }
 
 start().catch(report);
