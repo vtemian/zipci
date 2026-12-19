@@ -996,6 +996,12 @@ impl Run<'_> {
         } = delivery;
         let cache_dir = item.path(self.state);
         live::fallback(n, &reply.log)?;
+        if reply.failed_outputs {
+            if job.auto_inputs {
+                trace::take(&output)?;
+            }
+            github::jobs::export(n, &output)?;
+        }
         ensure!(reply.code == 0, "guest exited with {}", reply.code);
         // Only final outputs, not the VM disk or temporary state, enter cache.
         let observation = if job.auto_inputs {

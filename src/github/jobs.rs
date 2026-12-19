@@ -28,6 +28,23 @@ pub(crate) fn context() -> Result<Option<(PathBuf, u64)>> {
     Ok(Some((state.into(), id)))
 }
 
+// Publish a complete copy for the attempt. A failed job never contributes
+// to the result cache, even when it emits test XML or screenshots.
+pub(crate) fn export(name: &str, output: &Path) -> Result<()> {
+    let Some((state, id)) = context()? else {
+        return Ok(());
+    };
+    ensure!(crate::name_ok(name), "invalid job name");
+    let run = super::logs::attempt(&state, id);
+    let artifacts = run.join("artifacts");
+    std::fs::create_dir_all(&artifacts)?;
+    let tmp = tempfile::tempdir_in(&run)?;
+    let copy = tmp.path().join("outputs");
+    crate::wire::copy_tree_cache(output, &copy)?;
+    std::fs::rename(copy, artifacts.join(name))?;
+    Ok(())
+}
+
 impl Recorder {
     pub(crate) fn begin(pipeline: &Pipeline, commit: &str) -> Result<Option<Self>> {
         let Some((state, id)) = context()? else {
@@ -73,6 +90,9 @@ impl Recorder {
         product: Option<&Product>,
         hit: Option<&str>,
     ) -> Result<()> {
+        if let Some(p) = product {
+            export(name, &p.path)?;
+        }
         // Use the actual object path, not a digest of the outputs. Distinct
         // tests often have identical empty outputs. Paths include PR scope.
         let object = product

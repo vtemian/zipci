@@ -84,7 +84,25 @@ read=['studio']
             get("/api/repos/other/runs", 404)
             get("/api/repos/other/runs/1/logs?job=unit", 404)
             get("/api/repos/other/runs/1/events?job=unit", 404)
-            streaming(port, key, root / "studio.state")
+            state = root / "studio.state"
+            streaming(port, key, state)
+            artifact = state / "attempts/1/artifacts/unit"
+            artifact.mkdir(parents=True)
+            data = b'<testsuite><testcase name="case"><failure/></testcase></testsuite>'
+            (artifact / "junit.xml").write_bytes(data)
+            endpoint = "/api/repos/studio/runs/1"
+            results = get(endpoint + "/results")
+            assert results["tests"]["failed"] == 1
+            assert results["artifacts"][0]["path"] == "unit/junit.xml"
+            get(endpoint + "/artifacts?path=unit%2F..%2Fx", 404)
+            get("/api/repos/other/runs/1/artifacts?path=unit/junit.xml", 404)
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", endpoint + "/artifacts?path=unit/junit.xml",
+                         headers={"Authorization": "Bearer " + key})
+            response = conn.getresponse()
+            assert response.getheader("Content-Disposition") == "attachment"
+            assert response.read() == data
+            conn.close()
         finally:
             proc.terminate()
             assert key not in proc.communicate(timeout=5)[1]

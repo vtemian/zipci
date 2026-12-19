@@ -1,4 +1,5 @@
 //! Loopback API. Repository aliases are operator-defined, never filesystem paths.
+mod results;
 mod session;
 use super::{Config, archive, logs, private_meta};
 use crate::hook;
@@ -280,6 +281,11 @@ fn routes(app: App) -> Router {
         .route("/api/repos/{alias}/runs/{id}", get(detail))
         .route("/api/repos/{alias}/runs/{id}/logs", get(output))
         .route("/api/repos/{alias}/runs/{id}/events", get(events))
+        .route("/api/repos/{alias}/runs/{id}/results", get(results::report))
+        .route(
+            "/api/repos/{alias}/runs/{id}/artifacts",
+            get(results::download),
+        )
         .route_layer(middleware::from_fn_with_state(app.clone(), require))
         .route("/auth/providers", get(session::providers))
         .route("/auth/token", post(session::token))

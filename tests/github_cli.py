@@ -259,6 +259,7 @@ approvers=[42]
             assert cli("rerun", "--id", 3)["run"]["rerun_of"] == 3
             phase(4, "success")
             record = cli("history", "--id", 4)
+            assert (state / "attempts/4/artifacts/sample").is_dir()
             assert record["jobs"][0]["status"] == "cached"
             assert record["jobs"][0]["source_run"] == (3 if kvm_profile else None)
             assert cli("history", "--id", 3)["jobs"][0]["status"] == ("passed" if kvm_profile else "failed")
