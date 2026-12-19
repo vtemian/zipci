@@ -100,6 +100,12 @@ class ReleaseTest(unittest.TestCase):
                 self.assertEqual(files[f"{prefix}/{name}"][0], (self.root / name).read_bytes())
 
     def test_debian_packages(self):
+        templates = TOOL.parents[1] / "packaging/launchpad/debian/control"
+        fields = dict(line.split(": ", 1) for line in templates.read_text().replace("\n ", " ").splitlines()
+                      if line.startswith(("Build-Depends:", "Depends:")))
+        self.assertIn("curl", fields["Build-Depends"].split(", "))
+        deps = "ca-certificates, curl, git, openssh-client, python3 (>= 3.10)"
+        self.assertTrue(fields["Depends"].endswith(deps))
         for arch, target in [("amd64", LINUX), ("arm64", "aarch64-unknown-linux-musl")]:
             out = self.root / arch
             self.invoke(out, [f"{target}={target}"])
@@ -117,7 +123,7 @@ class ReleaseTest(unittest.TestCase):
             self.assertEqual(parts["debian-binary"], b"2.0\n")
             control = unpack(parts["control.tar.gz"])["control"][0].decode()
             self.assertIn(f"Architecture: {arch}\n", control)
-            self.assertIn("Depends: git, openssh-client, python3 (>= 3.10)\n", control)
+            self.assertIn(f"Depends: {deps}\n", control)
             files = unpack(parts["data.tar.gz"])
             self.assertEqual(set(files), {f"usr/share/zipci/{name}" for name in FILES}
                              | {"usr/bin/zipci", "usr/share/doc/zipci/copyright"})

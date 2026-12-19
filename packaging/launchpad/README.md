@@ -8,7 +8,7 @@
 | `noble` | 24.04 | `cargo-1.91` and `rustc-1.91` |
 | `resolute` | 26.04 | Distribution Cargo and Rust |
 
-Both architectures support the client. APT installs Git, the OpenSSH client and Python 3.10 or later. On an amd64 Linux server with KVM, `zipci server setup` installs missing server tools through APT and provisions the Firecracker snapshot. Use `zipci server doctor` to verify the server. Run trusted jobs only.
+Both architectures support the client. APT installs the CA certificates, curl, Git, the OpenSSH client and Python 3.10 or later. On an amd64 Linux server with KVM, `zipci server setup` installs missing server tools through APT and provisions the Firecracker snapshot. Use `zipci server doctor` to verify the server. Run trusted jobs only.
 
 ## Prepare unsigned source
 
@@ -30,7 +30,7 @@ On macOS add `--stage-only` to prepare the tree and original tarball, then run `
 
 ## Rebuild and verify
 
-Use a clean amd64 or arm64 environment matching the selected series with Ubuntu updates and universe enabled. Install build-essential, debhelper, git, python3 and the build tools listed above. Rebuild the actual source upload offline.
+Use a clean amd64 or arm64 environment matching the selected series with Ubuntu updates and universe enabled. Install build-essential, debhelper, curl, git, python3 and the build tools listed above. Rebuild the actual source upload offline.
 
 ```sh
 cd "$out"
