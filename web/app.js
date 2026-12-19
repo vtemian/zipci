@@ -340,9 +340,10 @@ function showRun(repo, id) {
 function jobsPanel(repo, id, host) {
   const jobs = el("div", {class: "job-list"});
   const count = el("span", {class: "muted"});
-  const search = el("input", {type: "search", placeholder: "Find a job", "aria-label": "Find a job"});
+  const search = el("input", {type: "search", placeholder: "Find a job or status", "aria-label": "Find a job or status"});
+  const empty = el("p", {class: "muted", role: "status"});
   const sidebar = el("section", {class: "jobs", "aria-label": "Jobs"},
-    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), search, jobs);
+    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), search, empty, jobs);
   const heading = el("div");
   const log = el("div", {class: "log"});
   const pane = el("section", {class: "pane", "aria-label": "Job details"}, heading, log);
@@ -350,20 +351,49 @@ function jobsPanel(repo, id, host) {
   session.signal.addEventListener("abort", () => stream?.close());
   host.append(el("div", {class: "card workspace"}, sidebar, pane));
   let selected = query.get("job");
+  let visible, headingKey;
+  // Avoid replacing a log that someone is reading when a different job starts.
+  for (const event of ["pointerdown", "focusin", "wheel"]) {
+    log.addEventListener(event, () => { selected = visible; }, {passive: true});
+  }
   let all = [];
   const controls = new Map();
   function filter() {
     const term = search.value.trim().toLowerCase();
-    for (const [name, node] of controls) node.hidden = !node.textContent.toLowerCase().includes(term);
+    let any = false;
+    for (const node of controls.values()) {
+      node.hidden = !node.textContent.toLowerCase().includes(term);
+      if (!node.hidden) any = true;
+    }
+    empty.textContent = any ? "" : "No matching jobs.";
   }
   search.oninput = filter;
   function select(name) {
     selected = name;
+    const target = controls.get(name);
+    if (target.hidden) {
+      search.value = "";
+      filter();
+    }
     history.replaceState(null, "", jobPath(repo, id, name));
     show(all.find(j => j.name === name));
+    target.focus({preventScroll: true});
   }
   function show(job) {
-    for (const [name, node] of controls) node.setAttribute("aria-pressed", String(job.name === name));
+    const target = controls.get(job.name);
+    const changed = visible !== job.name;
+    visible = job.name;
+    for (const [name, node] of controls) node.setAttribute("aria-pressed", String(visible === name));
+    if (changed && !target.hidden) {
+      const area = jobs.getBoundingClientRect();
+      const bounds = target.getBoundingClientRect();
+      if (bounds.top < area.top || bounds.bottom > area.bottom) {
+        jobs.scrollTop += bounds.top - area.top - (area.height - bounds.height) / 2;
+      }
+    }
+    const key = JSON.stringify(job);
+    if (headingKey === key) return;
+    headingKey = key;
     const label = job.name === "@runner" ? "Runner diagnostics" : job.name;
     const info = el("div", {class: "row"}, el("h2", {}, label), badge(job.status),
       job.worker ? el("span", {class: "muted"}, job.worker) : null,
@@ -408,8 +438,12 @@ function jobsPanel(repo, id, host) {
       }
       const node = controls.get(job.name);
       const label = job === runner ? "Runner diagnostics" : job.name;
-      node.replaceChildren(el("strong", {}, label), badge(job.status),
-        job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : "");
+      const key = JSON.stringify([job.status, job.elapsed_ms]);
+      if (node.dataset.summary !== key) {
+        node.dataset.summary = key;
+        node.replaceChildren(el("strong", {}, label), badge(job.status),
+          job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : "");
+      }
     }
     filter();
     show(all.find(j => j.name === selected) || all.find(j => j.status === "failed") ||

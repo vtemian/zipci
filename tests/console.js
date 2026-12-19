@@ -19,6 +19,8 @@
     {name: "unit", status: "failed", elapsed_ms: 1150, needs: ["build"], worker: "worker-1", reason: "Tests failed"},
     {name: "release", status: "blocked", needs: ["unit"], reason: "Dependency failed"}
   ];
+  if (scenario === "many") jobs.unshift(...Array.from({length: 60}, (_, i) =>
+    ({name: "setup-" + i, status: "passed", needs: []})));
   let issue = "", operation, stream, polls = 0;
   window.EventSource = class {
     constructor(url) {
@@ -131,6 +133,16 @@
       $(".filters input").dispatchEvent(new Event("input"));
       check($(".run-link").pathname === "/runs/app/51" && $(".center button").hidden, "search older runs");
       check($(".run-link").textContent.includes("Push to main") && $(".duration").textContent === "—", "missing metadata");
+    } else if (scenario === "many") {
+      const list = $(".job-list");
+      const current = $(".job[aria-pressed=true]").getBoundingClientRect();
+      const bounds = list.getBoundingClientRect();
+      check(current.top >= bounds.top && current.bottom <= bounds.bottom && scrollY === 0, "selection visible");
+      $(".jobs input").value = "missing";
+      $(".jobs input").dispatchEvent(new Event("input"));
+      check($(".jobs p").textContent === "No matching jobs.", "empty search");
+      $(".needs button").click();
+      check(!$(".jobs input").value && document.activeElement === $(".job[aria-pressed=true]"), "reveal dependency");
     } else if (scenario === "detail") {
       const choose = name => [...document.querySelectorAll(".job")].find(n => n.querySelector("strong").textContent === name).click();
       check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Tests failed", "failure selected");
