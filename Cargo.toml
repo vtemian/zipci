@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["json", "query", "http1", "tokio", "original-uri"] }
+base64 = "0.22"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
 hmac = "0.12"
