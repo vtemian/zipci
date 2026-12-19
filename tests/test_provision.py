@@ -34,13 +34,39 @@ class ProvisionGuards(unittest.TestCase):
         user = SimpleNamespace(pw_name="fixture", pw_uid=os.getuid(), pw_gid=os.getgid())
         with (patch.object(provision, "ROOT", self.root),
               patch.object(provision, "inputs"), patch.object(provision, "digest"),
+              patch.object(sys, "argv", ["-c", str(self.root / "zipci")]),
               patch.object(os, "chown"), patch.object(provision, "announce"),
               patch.object(provision, "cli", side_effect=RuntimeError("test stop")) as cli):
             with self.assertRaisesRegex(RuntimeError, "test stop"):
                 provision.build(user, self.root / "bundle")
             self.assertIn("--ubuntu-bash", cli.call_args.args)
             self.assertIn("--fixed-root", cli.call_args.args)
+            self.assertNotIn("--guest", cli.call_args.args)
+            self.assertNotIn("--guest-sha256", cli.call_args.args)
             self.assertFalse((self.root / "bundle").exists())
+
+    def test_fresh_worker_downloads_only_boot_inputs(self):
+        with (patch.object(provision, "download") as fetch, patch.object(provision, "extract") as extract,
+              patch.object(provision, "announce")):
+            provision.inputs(None, self.root)
+        self.assertEqual([call.args[1] for call in fetch.call_args_list], [provision.FC, provision.KERNEL])
+        extract.assert_called_once()
+        self.assertEqual(extract.call_args.args[2], self.root / "fc")
+
+    def test_sealed_input_record_must_identify_the_running_guest(self):
+        binary = self.root / "binary"
+        kernel = self.root / "kernel"
+        binary.write_bytes(b"synthetic firecracker")
+        kernel.write_bytes(b"synthetic linux")
+        record = self.root / "inputs.json"
+        with (patch.object(provision, "FC_SHA", provision.digest(binary)),
+              patch.object(provision, "KERNEL_SHA", provision.digest(kernel))):
+            record.write_text(json.dumps({"guest": "current"}))
+            provision.verify_inputs(self.root, "current")
+            for value in ({"guest": "obsolete"}, {}):
+                record.write_text(json.dumps(value))
+                with self.assertRaisesRegex(RuntimeError, "guest does not match"):
+                    provision.verify_inputs(self.root, "current")
 
     def test_fresh_worker_installs_missing_git(self):
         with (patch.object(Path, "is_file", lambda path: path != Path("/usr/bin/git")),

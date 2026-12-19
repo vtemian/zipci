@@ -10,11 +10,16 @@ zipci server setup
 
 - Uses your SSH account as the worker and invokes `sudo` for privileged operations. When launched directly as root, it uses the dedicated `zipci` account.
 - Grants the worker access to KVM through the `kvm` group. Fresh installs add missing tools including Git.
-- Prepares Firecracker v1.18.0, a pinned demo kernel, BusyBox, the Ubuntu host’s Bash runtime and a compatible ZipCI guest. The input record includes hashes for Bash, the loader and its libraries.
+- Prepares Firecracker v1.18.0, a pinned demo kernel, BusyBox, the Ubuntu host’s Bash runtime and the running ZipCI executable as the guest agent. The input record includes hashes for the agent, Bash, the loader and its libraries.
 - Seals the snapshot bundle, writes its profile to `/srv/zipci/bundle/profile.toml` and verifies the installation as the worker user.
 - Prepares a private dashboard directory at `/srv/zipci/dashboard` for the worker account. Existing settings and credentials are preserved.
 
 Setup leaves SSH policy and keys unchanged. Your client needs existing SSH access to the worker account. The optional `--dry-run` flag previews changes, and `--json` provides structured output for automation.
+
+Fresh snapshots use the installed agent for live logs, secret delivery and
+artifacts from failed jobs. Repeating setup verifies the installed snapshot
+and leaves its guest version unchanged. For newer guest features, provision
+a fresh worker or select a reviewed replacement profile.
 
 ## Start the dashboard
 
