@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"
+flate2 = "1"
 hmac = "0.12"
 httparse = "1.10"
 libc = "0.2"

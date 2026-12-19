@@ -47,6 +47,7 @@ Each accepted delivery enters a local queue. ZipCI fetches only the configured b
 zipci server github list   --config /etc/zipci/github.toml --json
 zipci server github history --config /etc/zipci/github.toml --json
 zipci server github logs   --config /etc/zipci/github.toml --id 1
+zipci server github logs   --config /etc/zipci/github.toml --id 1 --job unit --follow
 zipci server github cancel --config /etc/zipci/github.toml --id 1
 zipci server github rerun  --config /etc/zipci/github.toml --id 1
 ```
@@ -56,6 +57,8 @@ These commands are local to the worker. Use `--json` for agents. Reruns get new 
 GitHub receives `zipci/push` or `zipci/pull-request` commit statuses. A nonzero runner exit reports `failure`, including failures to start a VM. Listener errors, timeouts and active cancellations report `error`. Stale runs detected before posting and queued cancellations publish nothing. Logs remain local and may contain sensitive or untrusted job output.
 
 Inspect `phase`, `status_pending` and `status_sent` with `list --json`. The listener saves a terminal result and its pending delivery together. It tries each status up to three times. Failed terminal updates retry while idle after a minute or on restart, for the latest retained result per commit and context. A crash before local confirmation can repeat a status. Recovery never reruns a job to deliver its result.
+
+Use `--job NAME` for one job or `--follow` alone for runner diagnostics. When combined with `--json`, these options emit newline-delimited pages with text, a resume offset and a terminal flag. Each stream has its own compressed log under `attempts/ID/logs`, limited to 16 MiB of compressed data. A cache hit has no new output. Check `source_run` in the job history to find its original log when the producing attempt is known. A guest without live output support delivers its log at completion.
 
 The private SQLite file `history.sqlite3` retains run metadata after the dispatch ledger retires a delivery. Use `history --id ID` to see an attempt, including its parent, start and finish times in Unix seconds. History lists 50 attempts per page, newest first. Pass `--before ID` with the oldest ID on a page for the next page. Back up this database with the ledger and restore them together.
 

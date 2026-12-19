@@ -2,6 +2,7 @@
 //! host command, worker, credential, pipeline path or cache namespace.
 mod archive;
 pub(crate) mod jobs;
+pub(crate) mod logs;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,7 @@ const HELP: &str =
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
 the configured branch. PRs require same-repo code and explicit approval of the SHA.
-History accepts --before ID or --id ID. Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again.";
+Logs accept --job NAME and --follow. History accepts --before ID or --id ID. Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again.";
 const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -729,13 +730,26 @@ impl Config {
         let fd: std::os::fd::OwnedFd = writer.into();
         cmd.stdout(Stdio::from(fd.try_clone()?))
             .stderr(Stdio::from(fd));
-        let capture = thread::spawn(move || -> std::io::Result<()> {
-            std::io::copy(
-                &mut Read::by_ref(&mut output).take(MAX_LOG as u64),
-                &mut log,
-            )?;
-            if std::io::copy(&mut output, &mut std::io::sink())? > 0 {
-                writeln!(log, "\n[log truncated]")?;
+        let state = self.state.clone();
+        let run_id = run.id;
+        let capture = thread::spawn(move || -> Result<()> {
+            let mut buffer = [0; 16384];
+            let mut left = MAX_LOG;
+            let mut truncated = false;
+            loop {
+                let read = output.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                let bytes = &buffer[..read];
+                logs::append(&state, run_id, "@runner", &String::from_utf8_lossy(bytes))?;
+                let take = left.min(read);
+                log.write_all(&bytes[..take])?;
+                left -= take;
+                if take < read && !truncated {
+                    writeln!(log, "\n[log truncated]")?;
+                    truncated = true;
+                }
             }
             Ok(())
         });
@@ -893,6 +907,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut config = None;
     let mut id = None;
     let mut before = None;
+    let mut job = None;
+    let mut follow = false;
     let mut structured = false;
     let mut help = matches!(action.as_str(), "" | "-h" | "--help");
     while let Some(a) = args.next() {
@@ -900,6 +916,10 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--config" if config.is_none() => {
                 config = Some(args.next().context("--config requires FILE")?)
             }
+            "--job" if action == "logs" && job.is_none() => {
+                job = Some(args.next().context("--job requires NAME")?)
+            }
+            "--follow" if action == "logs" && !follow => follow = true,
             "--before" if before.is_none() && action == "history" => {
                 before = Some(
                     args.next()
@@ -963,6 +983,26 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Ok(());
     }
     let id = id.context(HELP)?;
+    if action == "logs" && (job.is_some() || follow) {
+        let mut cursor = 0;
+        loop {
+            let page = logs::page(&cfg.state, id, job.as_deref().unwrap_or("@runner"), cursor)?;
+            if structured {
+                println!("{}", serde_json::to_string(&page)?);
+            } else {
+                print!("{}", page.text);
+                std::io::stdout().flush()?;
+            }
+            if page.done || (!follow && page.offset == cursor) {
+                break;
+            }
+            if page.offset == cursor {
+                thread::sleep(Duration::from_millis(300))
+            }
+            cursor = page.offset;
+        }
+        return Ok(());
+    }
     if action == "logs" {
         let bytes = cfg.update(|q| {
             q.get(id)?;

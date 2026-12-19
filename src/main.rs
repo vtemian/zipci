@@ -997,6 +997,7 @@ impl Run<'_> {
             .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
             .collect();
         if !log.is_empty() {
+            github::logs::emit(n, &log)?;
             eprintln!("[{n}]\n{}", log.trim_end());
         }
         ensure!(reply.code == 0, "guest exited with {}", reply.code);
@@ -1346,6 +1347,9 @@ impl Run<'_> {
                         row["worker"] = worker.into();
                     }
                     if let Some(rec) = &recorder {
+                        if let Err(e) = &result {
+                            github::logs::emit(name, &format!("\n{e:#}\n"))?;
+                        }
                         rec.finish(
                             name,
                             duration.as_millis() as u64,

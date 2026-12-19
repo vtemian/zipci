@@ -262,6 +262,11 @@ approvers=[42]
             assert record["jobs"][0]["status"] == "cached"
             assert record["jobs"][0]["source_run"] == (3 if kvm_profile else None)
             assert cli("history", "--id", 3)["jobs"][0]["status"] == ("passed" if kvm_profile else "failed")
+            assert cli("logs", "--id", 4, "--job", "sample")["text"] == ""
+            assert "cache hit" in cli("logs", "--id", 4, "--follow")["text"]
+            failed_log = cli("logs", "--id", 3, "--job", "sample")
+            assert failed_log["done"] and ("guest-ready" if kvm_profile else "job sample") in failed_log["text"]
+            cli("logs", "--id", 4, "--job", "../missing", fail=True)
             assert record["attempt"] == 2 and record["rerun_of"] == 3
             assert record["created"] <= record["started"] <= record["finished"]
             assert "delivery" not in record and "tag" not in record
