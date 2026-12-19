@@ -33,6 +33,7 @@ pub(super) fn open(state: &Path) -> Result<Connection> {
             repo TEXT NOT NULL, branch TEXT NOT NULL);",
     )?;
     db.execute_batch(super::jobs::SCHEMA)?;
+    db.execute_batch(super::retention::SCHEMA)?;
     Ok(db)
 }
 
@@ -82,12 +83,17 @@ pub(super) fn page(state: &Path, before: Option<u64>) -> Result<Vec<Value>> {
 
 pub(super) fn detail(state: &Path, id: u64) -> Result<Value> {
     let db = open(state)?;
-    let raw: String = db
-        .query_row("SELECT summary FROM runs WHERE id=?1", [id], |r| r.get(0))
+    let (raw, expired): (String, bool) = db
+        .query_row(
+            "SELECT summary,coalesce(expired,0) FROM runs LEFT JOIN completed USING(id) WHERE id=?1",
+            [id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
         .context("unknown run ID")?;
     let mut result: Value = serde_json::from_str(&raw)?;
     let phase = result["phase"].as_str().context("missing phase")?;
     result["jobs"] = Value::Array(super::jobs::detail(&db, id, phase)?);
+    result["data_expired"] = expired.into();
     Ok(result)
 }
 

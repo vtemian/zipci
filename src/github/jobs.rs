@@ -99,7 +99,8 @@ impl Recorder {
             .query_row(
                 "SELECT digest FROM snapshots JOIN jobs USING(run,name)
              WHERE run=?1 AND name=?2 AND recipe=?3 AND digest IS NOT NULL
-             AND status IN ('passed','cached')",
+             AND status IN ('passed','cached')
+             AND NOT EXISTS (SELECT 1 FROM completed WHERE id=?1 AND expired=1)",
                 (parent, name, key),
                 |row| row.get(0),
             )
@@ -229,7 +230,7 @@ mod tests {
         let dir = temp.path().join("unit");
         std::fs::create_dir(&dir)?;
         let digest = crate::wire::tree_digest(&dir)?;
-        for id in 1..=5 {
+        for id in 1..=6 {
             db.execute("INSERT INTO runs(id,summary) VALUES (?1,'{}')", [id])?;
         }
         db.execute(
@@ -253,6 +254,10 @@ mod tests {
         assert!(rec.prepare("unit", "recipe")?.is_none());
         rec.id = 5;
         rec.db.execute("UPDATE jobs SET status='passed'", [])?;
+        rec.db.execute("INSERT INTO completed VALUES(1,1,1)", [])?;
+        assert!(rec.prepare("unit", "recipe")?.is_none());
+        rec.db.execute("UPDATE completed SET expired=0", [])?;
+        rec.id = 6;
         std::fs::write(dir.join("data"), "changed")?;
         assert!(rec.prepare("unit", "recipe")?.is_none());
         Ok(())

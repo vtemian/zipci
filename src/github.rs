@@ -1114,6 +1114,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     if action == "logs" {
         let bytes = cfg.update(|q| {
             q.get(id)?;
+            if archive::detail(&cfg.state, id)?["data_expired"] == true {
+                return Ok(logs::EXPIRED.as_bytes().to_vec());
+            }
             let path = cfg.log(id);
             if path.exists() {
                 Ok(fs::read(path)?)

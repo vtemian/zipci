@@ -171,6 +171,16 @@ write=['studio']
             assert response.getheader("Content-Disposition") == "attachment"
             assert response.read() == data
             conn.close()
+            assert get(endpoint)["data_expired"] is False
+            # Even surviving files must become unavailable after expiration.
+            with sqlite3.connect(state / "history.sqlite3") as db:
+                db.execute("UPDATE runs SET summary=? WHERE id=1", (json.dumps({"phase":"success"}),))
+                db.execute("INSERT INTO completed(id,finished,expired) VALUES(1,1,1)")
+            assert get(endpoint)["data_expired"] is True
+            assert get(endpoint)["jobs"][0]["status"] == "passed"
+            assert "Log expired" in get(endpoint + "/logs?job=unit")["text"]
+            get(endpoint + "/artifacts?path=unit/junit.xml", 404)
+            get(endpoint + "/results", 404)
         finally:
             proc.terminate()
             assert key not in proc.communicate(timeout=5)[1]
