@@ -1,6 +1,6 @@
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     os::unix::fs::PermissionsExt,
     process::Command,
@@ -23,6 +23,14 @@ fn client(server: &str) -> anyhow::Result<(tempfile::TempDir, Command)> {
 }
 
 fn get(args: &[&str], pages: Vec<(&'static str, &'static str)>) -> anyhow::Result<String> {
+    requests(args, pages, None)
+}
+
+fn requests(
+    args: &[&str],
+    pages: Vec<(&'static str, &'static str)>,
+    post: Option<&'static str>,
+) -> anyhow::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let (_home, mut cmd) = client(&format!("http://{}/", listener.local_addr()?))?;
     let server = thread::spawn(move || {
@@ -33,7 +41,18 @@ fn get(args: &[&str], pages: Vec<(&'static str, &'static str)>) -> anyhow::Resul
             while !headers.ends_with("\r\n\r\n") {
                 assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
             }
-            assert!(headers.starts_with(&format!("GET /api/repos/demo/runs{path} HTTP/1.1\r\n")));
+            let method = if post.is_some() { "POST" } else { "GET" };
+            assert!(
+                headers.starts_with(&format!("{method} /api/repos/demo/runs{path} HTTP/1.1\r\n"))
+            );
+            if let Some(payload) = post {
+                assert!(headers.contains("\r\nContent-Type: application/json\r\n"));
+                assert!(headers.contains("\r\nX-ZipCI-Request: 1\r\n"));
+                assert!(headers.contains(&format!("\r\nContent-Length: {}\r\n", payload.len())));
+                let mut data = vec![0; payload.len()];
+                reader.read_exact(&mut data).unwrap();
+                assert_eq!(data, payload.as_bytes());
+            }
             assert!(headers.contains("\r\nAuthorization: Bearer client-token\r\n"));
             write!(
                 stream,
@@ -191,5 +210,49 @@ fn rejects_bad_log_requests_without_sending_credentials() -> anyhow::Result<()> 
         .output()?;
     assert!(!out.status.success());
     assert!(String::from_utf8(out.stderr)?.contains("invalid job name"));
+    Ok(())
+}
+
+#[test]
+fn posts_rerun_and_cancel_with_the_requested_scope() -> anyhow::Result<()> {
+    let next = r#"{"id":419,"phase":"queued","target":{"sha":"abc"},"rerun_of":418}"#;
+    let text = requests(
+        &["rerun", "418", "--failed"],
+        vec![("/418/rerun", next)],
+        Some(r#"{"failed":true}"#),
+    )?;
+    assert_eq!(text, "419  queued       abc\n");
+    let full = requests(
+        &["client", "rerun", "418", "--json"],
+        vec![("/418/rerun", next)],
+        Some(r#"{"failed":false}"#),
+    )?;
+    let run: serde_json::Value = serde_json::from_str(&full)?;
+    assert_eq!(run["id"], 419);
+    assert_eq!(run["rerun_of"], 418);
+    let cancel = requests(
+        &["cancel", "418", "--json"],
+        vec![("/418/cancel", r#"{"id":418,"phase":"cancelling"}"#)],
+        Some(r#"{"failed":false}"#),
+    )?;
+    let run: serde_json::Value = serde_json::from_str(&cancel)?;
+    assert_eq!(run["phase"], "cancelling");
+    Ok(())
+}
+
+#[test]
+fn rejects_missing_ids_and_mismatched_action_flags() -> anyhow::Result<()> {
+    for args in [
+        &["cancel", "418", "--failed"][..],
+        &["rerun", "--failed"],
+        &["rerun", "418", "--follow"],
+        &["cancel", "0"],
+        &["server", "cancel", "418"],
+    ] {
+        let (home, mut cmd) = client("https://ci.example.org")?;
+        let out = cmd.env("PATH", home.path()).args(args).output()?;
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("starting curl"));
+    }
     Ok(())
 }

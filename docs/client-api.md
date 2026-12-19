@@ -23,3 +23,15 @@ zipci client logs 418 --job django --json --offset 123
 By default, the command prints available runner diagnostics. Use `--job` for one job’s output. Add `--follow` to poll until that stream finishes. Plain text filters terminal controls except tabs and newlines.
 
 With `--json`, each line contains one page with `text`, `offset` and `done`. To resume the same stream, pass the last `offset` unchanged. The cursor refers to compressed blocks and can differ from the length of the displayed text.
+
+## Control a run
+
+```sh
+zipci rerun 418
+zipci rerun 418 --failed
+zipci cancel 418
+```
+
+A rerun requests a new attempt. Add `--failed` to request only failed work. Cancellation may return `cancelling` while the worker stops. Use `--json` for the returned run object. All commands also accept the `zipci client` prefix.
+
+The client sends each request once. If a timeout interrupts a write, check `zipci runs` before repeating it.

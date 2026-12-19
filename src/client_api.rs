@@ -16,6 +16,8 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
 const HELP: &str = "zipci runs [--before ID] [--config FILE] [--json]
 zipci logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
+zipci rerun ID [--failed] [--config FILE] [--json]
+zipci cancel ID [--config FILE] [--json]
 Default configuration is ~/.config/zipci/client.toml.";
 
 #[derive(Deserialize)]
@@ -99,7 +101,7 @@ impl Client {
         Ok(client)
     }
 
-    fn get(&self, path: &str) -> Result<Value> {
+    fn request(&self, path: &str, body: Option<&Value>) -> Result<Value> {
         let text = read(&self.token_file, true).context("reading client token")?;
         let token = text.trim_end_matches(['\r', '\n']);
         ensure!(
@@ -109,27 +111,38 @@ impl Client {
                     .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)),
             "invalid client token"
         );
-        let mut child = Command::new("curl")
-            .args([
-                "--disable",
-                "--silent",
-                "--globoff",
-                "--no-location",
-                "--noproxy",
-                "*",
-                "--proto",
-                "=https,http",
-                "--max-time",
-                "15",
-                "--max-filesize",
-                &MAX_BODY.to_string(),
+        let mut curl = Command::new("curl");
+        curl.args([
+            "--disable",
+            "--silent",
+            "--globoff",
+            "--no-location",
+            "--noproxy",
+            "*",
+            "--proto",
+            "=https,http",
+            "--max-time",
+            "15",
+            "--max-filesize",
+            &MAX_BODY.to_string(),
+            "--header",
+            "@-",
+            "--header",
+            "Accept: application/json",
+            "--write-out",
+            "\n%{http_code}",
+        ]);
+        if let Some(data) = body {
+            curl.args([
                 "--header",
-                "@-",
+                "Content-Type: application/json",
                 "--header",
-                "Accept: application/json",
-                "--write-out",
-                "\n%{http_code}",
-            ])
+                "X-ZipCI-Request: 1",
+                "--data-binary",
+                &data.to_string(),
+            ]);
+        }
+        let mut child = curl
             .arg(format!(
                 "{}/api/repos/{}/runs{path}",
                 self.server, self.repo
@@ -219,7 +232,7 @@ fn logs(
     ensure!(job == "@runner" || crate::name_ok(job), "invalid job name");
     let mut first = true;
     loop {
-        let page = client.get(&format!("/{id}/logs?job={job}&offset={offset}"))?;
+        let page = client.request(&format!("/{id}/logs?job={job}&offset={offset}"), None)?;
         let text = page["text"].as_str().context("missing log text")?;
         let next = page["offset"].as_u64().context("missing log offset")?;
         let done = page["done"].as_bool().context("missing log status")?;
@@ -258,6 +271,7 @@ fn run_id(text: &str) -> Result<u64> {
 }
 
 pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+    let mut failed = false;
     let (mut id, mut job, mut follow, mut offset) = (None, None, false, None);
     let (mut config, mut before, mut structured, mut help) = (None, None, false, false);
     while let Some(arg) = args.next() {
@@ -277,6 +291,7 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
                 offset = Some(args.next().context("--offset requires N")?.parse::<u64>()?)
             }
             "--follow" if action == "logs" && !follow => follow = true,
+            "--failed" if action == "rerun" && !failed => failed = true,
             _ if action != "runs" && id.is_none() && !arg.starts_with('-') => {
                 id = Some(run_id(&arg)?)
             }
@@ -304,8 +319,21 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             structured,
         );
     }
+    if matches!(action, "rerun" | "cancel") {
+        let id = id.context("expected a run ID")?;
+        let run = Client::load(config)?
+            .request(&format!("/{id}/{action}"), Some(&json!({"failed":failed})))?;
+        return if structured {
+            print_json(&run)
+        } else {
+            display(&run)
+        };
+    }
     let client = Client::load(config)?;
-    let page = client.get(&before.map(|id| format!("?before={id}")).unwrap_or_default())?;
+    let page = client.request(
+        &before.map(|id| format!("?before={id}")).unwrap_or_default(),
+        None,
+    )?;
     let runs = page["runs"].as_array().context("missing runs")?;
     if structured {
         print_json(&page)?;
