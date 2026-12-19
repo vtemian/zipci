@@ -219,7 +219,7 @@ function showHistory(repo) {
 
 const jobStates = {
   passed: states.success, failed: states.failure, cached: ["Cached", "↺"],
-  pending: ["Pending", "◷"], blocked: ["Blocked", "−"]
+  pending: ["Pending", "◷"], blocked: ["Blocked", "−"], skipped: ["Skipped", "−"]
 };
 const live = phase => ["running", "queued", "cancelling"].includes(phase);
 const jobPath = (repo, id, name) => runPath(repo, id) + "?job=" + encodeURIComponent(name);
@@ -234,9 +234,16 @@ function showRun(repo, id) {
   const content = el("div");
   const crumb = el("div", {class: "row muted"},
     el("a", {href: historyPath(repo.alias)}, "Runs"), "/", "Run #" + id, status);
+  const view = ["tests", "artifacts"].includes(query.get("view")) ? query.get("view") : "jobs";
+  const tabs = el("div", {role: "navigation", "aria-label": "Run sections", class: "tabs"});
+  for (const section of ["jobs", "tests", "artifacts"]) {
+    const href = runPath(repo, id) + (section === "jobs" ? "" : "?view=" + section);
+    tabs.append(el("a", {href, "aria-current": section === view ? "page" : null},
+      section[0].toUpperCase() + section.slice(1)));
+  }
   main.replaceChildren(crumb,
-    el("div", {class: "row spread heading"}, title, actions), meta, content);
-  const updateJobs = jobsPanel(repo, id, content);
+    el("div", {class: "row spread heading"}, title, actions), meta, tabs, content);
+  const updateJobs = view === "jobs" ? jobsPanel(repo, id, content) : null;
   let phase, pending = false, timer, version = 0;
   signal.addEventListener("abort", () => clearTimeout(timer));
 
@@ -286,7 +293,11 @@ function showRun(repo, id) {
       meta.replaceChildren(details);
     }
     meta.querySelector(".duration").textContent = elapsed(run);
-    updateJobs(run);
+    if (updateJobs) updateJobs(run);
+    else if (changed) {
+      if (live(phase)) content.replaceChildren(el("p", {class: "empty"}, "Results will appear after the run finishes."));
+      else showResults(repo, id, view, content);
+    }
   }
 
   async function refresh() {
@@ -388,7 +399,6 @@ function jobsPanel(repo, id, host) {
   };
 }
 
-start().catch(report);
 
 function jobLog(host, path, name) {
   const request = new AbortController();
@@ -551,3 +561,99 @@ function jobLog(host, path, name) {
     }
   };
 }
+
+async function showResults(repo, id, view, host) {
+  host.replaceChildren(el("p", {class: "empty", role: "status"}, "Loading results…"));
+  try {
+    const {tests, artifacts, warnings} = await api(endpoint(repo) + "/" + id + "/results");
+    host.replaceChildren();
+    if (warnings.length) {
+      host.append(el("details", {class: "card warning"},
+        el("summary", {}, "Report warnings (" + warnings.length + ")"),
+        el("ul", {}, ...warnings.map(text => el("li", {}, text)))));
+    }
+    const isTests = view === "tests";
+    const records = isTests ? tests.cases : artifacts;
+    if (!records.length) {
+      host.append(el("p", {class: "empty"}, isTests ? "No JUnit test cases were reported." : "No artifacts were saved."));
+      return;
+    }
+    if (isTests) {
+      host.append(el("div", {class: "row totals"},
+        el("strong", {}, tests.total + " tests"), badgeCount("passed", tests.passed),
+        badgeCount("failed", tests.failed), badgeCount("skipped", tests.skipped),
+        el("span", {class: "muted"}, tests.flaky + " flaky"),
+        el("span", {class: "muted"}, duration(tests.duration_ms) + " total test time")));
+      if (tests.flaky) host.append(el("p", {class: "muted"},
+        "Flaky tests have both passed and failed in recent runs. Code changes can also cause mixed results."));
+    }
+    const search = el("input", {type: "search", placeholder: "Search " + view, "aria-label": "Search " + view});
+    const filter = el("select", {"aria-label": "Filter tests"}, el("option", {value: ""}, "All outcomes"),
+      ...["failed", "passed", "skipped", "flaky"].map(key =>
+        el("option", {value: key}, key[0].toUpperCase() + key.slice(1))));
+    const count = el("span", {class: "muted", role: "status"});
+    const sort = el("select", {"aria-label": "Sort results"},
+      el("option", {value: "default"}, isTests ? "Failures first" : "By path"),
+      el("option", {value: "size"}, isTests ? "Slowest first" : "Largest first"));
+    const list = el("ul", {class: "card runs results"});
+    const more = button("Show more", () => render(true));
+    host.append(el("div", {class: "row filters"}, search, isTests ? filter : null, sort, count),
+      list, el("div", {class: "center"}, more));
+
+    function render(append) {
+      const term = search.value.toLowerCase().trim();
+      const matches = records.filter(record => {
+        if (filter.value === "flaky" ? !record.flaky : filter.value && record.status !== filter.value) return false;
+        return [record.job, record.path, record.name, record.class, record.suite].join(" ").toLowerCase().includes(term);
+      });
+      matches.sort((a, b) => {
+        if (sort.value === "size") return isTests ? b.duration_ms - a.duration_ms : b.bytes - a.bytes;
+        if (isTests) return Number(b.status === "failed") - Number(a.status === "failed");
+        return a.path.localeCompare(b.path);
+      });
+      if (!append) list.replaceChildren();
+      for (const record of matches.slice(list.childElementCount, list.childElementCount + 100)) {
+        const job = el("a", {href: jobPath(repo, id, record.job)}, record.job);
+        const row = isTests ? testRow(job, record) : artifactRow(repo, id, job, record);
+        list.append(row);
+      }
+      more.hidden = list.childElementCount >= matches.length;
+      count.textContent = list.childElementCount + " of " + matches.length;
+      if (!matches.length) list.append(el("li", {class: "empty"}, "No matching " + view + "."));
+    }
+    search.oninput = sort.onchange = filter.onchange = () => render(false);
+    render(false);
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    host.replaceChildren(el("div", {class: "row empty"}, error.message,
+      button("Reload results", () => showResults(repo, id, view, host))));
+  }
+}
+
+function badgeCount(state, number) {
+  return el("span", {class: "row"}, badge(state), String(number));
+}
+
+function testRow(job, record) {
+  const name = el("div", {}, el("strong", {}, record.name),
+    el("div", {class: "refs"}, job, [record.suite, record.class].filter(Boolean).join(" / ")));
+  const history = el("details", {class: "case-history"},
+    el("summary", {}, record.flaky ? "Flaky · History" : "History"),
+    el("div", {class: "row"}, "Newest first", ...record.history.map(badge)));
+  if (record.history.length) name.append(history);
+  name.append(el("small", {class: "muted"}, record.path));
+  return el("li", {class: "result"}, badge(record.status), name,
+    el("span", {class: "duration"}, duration(record.duration_ms)));
+}
+
+function artifactRow(repo, id, job, record) {
+  const href = endpoint(repo) + "/" + id + "/artifacts?path=" + encodeURIComponent(record.path);
+  const bytes = record.bytes.toLocaleString() + " bytes";
+  return el("li", {class: "result artifact"},
+    el("div", {}, el("strong", {class: "mono"}, record.path), el("div", {class: "refs"}, job, bytes)),
+    record.downloadable ?
+      el("a", {class: "button", href, download: "", "aria-label": "Download " + record.path}, "Download") :
+      el("span", {class: "muted"}, "Too large to download"));
+}
+
+start().catch(report);

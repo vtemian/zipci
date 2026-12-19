@@ -57,6 +57,19 @@
       }
       return ok({text: "", offset: 0, done: true});
     }
+    if (path === "/api/repos/app/runs/101/results") {
+      const file = {job: "unit", path: "unit/report #1.xml", bytes: 98, downloadable: true};
+      const cases = Array.from({length: 101}, (_, i) => ({
+        job: file.job, path: file.path, suite: "example", class: "Network", name: "test " + i,
+        status: i === 100 ? "failed" : "passed", duration_ms: 101 - i,
+        flaky: i === 100, history: i === 100 ? ["passed", "failed"] : []
+      }));
+      return ok({
+        tests: {total: 101, passed: 100, failed: 1, skipped: 0, flaky: 1, duration_ms: 5151, cases},
+        artifacts: [file, {...file, path: "unit/large.zip", bytes: 40000000, downloadable: false}],
+        warnings: ["<img src=x>"]
+      });
+    }
     if (path === "/api/repos/app/runs/101") {
       const phase = scenario === "cancel" ? (operation ? "cancelled" : "running") : "failure";
       return ok({...sample, phase, jobs});
@@ -68,7 +81,7 @@
     throw Error("Unexpected request " + path);
   };
   async function test() {
-    await until(() => $("#token") || $(".run-link") || $(".pane h2"));
+    await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result"));
     if (scenario === "auth") {
       check($(".signin a").getAttribute("href") === "/auth/github?next=%2F%3Ftest%3Dauth", "return URL");
       $("#token").value = "bad";
@@ -117,6 +130,27 @@
       check(operation?.path.endsWith("/cancel") && !$("button.cancel"), "cancel");
     } else if (scenario === "reader") {
       check($(".pane h2").textContent === "Runner diagnostics" && !$(".actions button"), "reader");
+    } else if (scenario === "tests") {
+      check($(".tabs [aria-current]").textContent === "Tests" && !$(".warning img"), "active view and warnings");
+      check($(".result strong").textContent === "test 100", "failure first");
+      check($(".case-history .badge").dataset.state === "passed", "prior outcome");
+      check(document.querySelectorAll(".result").length === 100, "page limit");
+      $(".center button").click();
+      check(document.querySelectorAll(".result").length === 101 && $(".center button").hidden, "more cases");
+      const sort = $(".filters select:last-of-type");
+      sort.value = "size";
+      sort.dispatchEvent(new Event("change"));
+      check($(".result strong").textContent === "test 0", "longest first");
+      $(".filters select").value = "flaky";
+      $(".filters select").dispatchEvent(new Event("change"));
+      check(document.querySelectorAll(".result").length === 1 && $(".case-history"), "flaky filter");
+      check($(".result a").getAttribute("href") === "/runs/app/101?job=unit", "test log link");
+    } else if (scenario === "artifacts") {
+      check(document.querySelectorAll("a[download]").length === 1 && $(".result").textContent.includes("Too large"), "limited downloads");
+      check($("a[download]").getAttribute("href") === "/api/repos/app/runs/101/artifacts?path=unit%2Freport%20%231.xml", "download");
+      $(".filters input").value = "report";
+      $(".filters input").dispatchEvent(new Event("input"));
+      check(document.querySelectorAll(".artifact").length === 1 && $("a[download]"), "artifact search");
     } else if (scenario === "logs") {
       await until(() => $(".line.error"));
       check($(".line.error").textContent.includes("ERROR") && !$(".line img"), "failure context escaped");

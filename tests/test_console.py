@@ -85,6 +85,10 @@ class Console(unittest.TestCase):
         self.check_page("/runs/app/101?test=logs", 375)
         self.check_page("/runs/app/101?test=live")
 
+    def test_results(self):
+        self.check_page("/runs/app/101?test=tests&view=tests", 375)
+        self.check_page("/runs/app/101?test=artifacts&view=artifacts", 375)
+
     def test_auth(self):
         self.check_page("/?test=auth", 390)
 
