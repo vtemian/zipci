@@ -11,6 +11,7 @@ name = "zipci"
 path = "src/main.rs"
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1"
 hmac = "0.12"
 httparse = "1.10"

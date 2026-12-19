@@ -23,6 +23,8 @@ mod proof;
 mod provision;
 mod remote;
 mod requirements;
+#[cfg(any(target_os = "linux", test))]
+mod secrets;
 mod setup_server;
 mod skill;
 mod source_disk;

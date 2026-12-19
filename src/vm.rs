@@ -572,10 +572,16 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         live,
         failed_outputs,
     } = wire::recv(s)?;
-    ensure!(
-        request.version == wire::VERSION,
-        "guest protocol version mismatch"
-    );
+    use crate::secrets;
+    let credentials = match request.version {
+        wire::VERSION => None,
+        secrets::VERSION if live == Some(1) => {
+            s.write_all(secrets::READY)?;
+            s.flush()?;
+            Some(secrets::Values::receive(s)?)
+        }
+        _ => bail!("guest protocol version mismatch"),
+    };
     let tmp = tempfile::Builder::new().prefix("zipci-job-").tempdir()?;
     let src = tmp.path().join("src");
     let deps = tmp.path().join("deps");
@@ -620,6 +626,10 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         }
         _ => bail!("invalid guest log count"),
     }
+    if let Some(keys) = &credentials {
+        keys.inject(&mut command);
+        command.stdout(Stdio::null()).stderr(Stdio::null());
+    }
     let start = Instant::now();
     let mut child = command.spawn()?;
     let status = if readers.is_empty() {
@@ -631,15 +641,20 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         t.command = start.elapsed();
     }
     let code = status.code().unwrap_or(1);
+    let blocked = credentials
+        .as_ref()
+        .is_some_and(|keys| !keys.safe_outputs(&out));
     let diagnostics =
-        code != 0 && failed_outputs && live == Some(1) && wire::diagnostic_files(&out);
+        !blocked && code != 0 && failed_outputs && live == Some(1) && wire::diagnostic_files(&out);
     wire::send(
         s,
         &VmReply {
             reply: Reply {
-                code,
+                code: if blocked && code == 0 { 1 } else { code },
                 failed_outputs: diagnostics,
-                log: if live == Some(1) {
+                log: if blocked {
+                    "Protected job outputs were rejected".into()
+                } else if live == Some(1) {
                     String::new()
                 } else {
                     wire::limit_log(log_path)?
@@ -648,7 +663,7 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
             timings,
         },
     )?;
-    if code == 0 || diagnostics {
+    if !blocked && (code == 0 || diagnostics) {
         wire::send_files(s, &out)?;
     }
     Ok(())
@@ -780,6 +795,45 @@ mod tests {
             } else {
                 assert!(wire::scan(out.path())?.is_empty());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guest_injects_only_with_ack_and_blocks_sensitive_outputs() -> Result<()> {
+        use crate::secrets;
+        let keys = secrets::Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        for (command, code, file) in [
+            (
+                r#"test -n "$TOKEN"; printf ok > "$ZIPCI_OUT/data""#,
+                0,
+                true,
+            ),
+            (r#"printf %s "$TOKEN" > "$ZIPCI_OUT/data""#, 1, false),
+            (r#"touch "$ZIPCI_OUT/$TOKEN"; exit 7"#, 7, false),
+            (r#"printf ok > "$ZIPCI_OUT/data"; exit 7"#, 7, true),
+        ] {
+            let (mut host, mut guest) = UnixStream::pair()?;
+            let worker = thread::spawn(move || guest_request(&mut guest));
+            wire::send(
+                &mut host,
+                &json!({
+                    "version":secrets::VERSION,"command":command,"live":1,"failed_outputs":true
+                }),
+            )?;
+            let mut ack = vec![0; secrets::READY.len()];
+            host.read_exact(&mut ack)?;
+            assert_eq!(ack, secrets::READY);
+            keys.send(&mut host)?;
+            let out = tempfile::tempdir()?;
+            wire::send_files(&mut host, out.path())?;
+            let reply: VmReply = wire::recv(&mut host)?;
+            assert_eq!(reply.reply.code, code);
+            assert!(!reply.reply.log.contains("fixture"));
+            reply.reply.receive_outputs(&mut host, out.path(), true)?;
+            assert_eq!(out.path().join("data").exists(), file);
+            worker.join().unwrap()?;
+            assert_eq!(host.read(&mut [0])?, 0);
         }
         Ok(())
     }
