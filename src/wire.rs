@@ -30,6 +30,32 @@ pub struct Request {
 pub struct Reply {
     pub code: i32,
     pub log: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed_outputs: bool,
+}
+
+impl Reply {
+    pub fn receive_outputs(
+        &self,
+        input: &mut impl Read,
+        out: &Path,
+        requested: bool,
+    ) -> Result<()> {
+        ensure!(
+            !self.failed_outputs || (requested && self.code != 0),
+            "unexpected failed outputs"
+        );
+        if self.code == 0 || self.failed_outputs {
+            receive_files(input, out)?;
+        }
+        Ok(())
+    }
+}
+
+// Diagnostics are best effort. Unsafe or oversized files must not replace
+// the command's original failure with a transfer error.
+pub fn diagnostic_files(out: &Path) -> bool {
+    scan(out).is_ok_and(|entries| !entries.is_empty() && send(&mut io::sink(), &entries).is_ok())
 }
 
 pub fn send<W: Write + ?Sized, T: Serialize>(out: &mut W, value: &T) -> Result<()> {

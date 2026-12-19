@@ -11,6 +11,7 @@ use std::{
 const LOG: u32 = 1 << 31;
 const CHUNK: usize = 8192;
 pub const BATCH_LOGS: &str = "ZIPCI_BATCH_LOGS";
+pub const FAILED_OUTPUTS: &str = "ZIPCI_FAILED_OUTPUTS";
 
 pub(crate) fn emit(job: &str, chunk: &[u8]) -> Result<()> {
     let text = String::from_utf8_lossy(chunk);
@@ -59,7 +60,11 @@ pub fn fallback(job: &str, log: &str) -> Result<()> {
 pub enum Output<'a> {
     Off,
     Local(&'a [&'a str]),
-    Relay(usize, &'a mut dyn Write),
+    Relay {
+        members: usize,
+        failed_outputs: bool,
+        output: &'a mut dyn Write,
+    },
 }
 
 impl<'a> Output<'a> {
@@ -71,11 +76,30 @@ impl<'a> Output<'a> {
         }
     }
 
+    pub fn relay(members: usize, failed_outputs: bool, output: &'a mut dyn Write) -> Self {
+        Self::Relay {
+            members,
+            failed_outputs,
+            output,
+        }
+    }
+
+    pub fn failed_outputs(&self) -> bool {
+        match self {
+            Self::Off => false,
+            Self::Local(_) => {
+                std::env::var("ZIPCI_LIVE").as_deref() == Ok("1")
+                    && std::env::var(FAILED_OUTPUTS).as_deref() == Ok("1")
+            }
+            Self::Relay { failed_outputs, .. } => *failed_outputs,
+        }
+    }
+
     pub fn count(&self) -> usize {
         match self {
             Self::Off => 0,
             Self::Local(jobs) => jobs.len(),
-            Self::Relay(count, _) => *count,
+            Self::Relay { members, .. } => *members,
         }
     }
 
@@ -111,7 +135,7 @@ impl<'a> Output<'a> {
             let chunk = &mut buf[..len];
             input.read_exact(chunk)?;
             match self {
-                Self::Relay(_, output) => send(output, member, chunk)?,
+                Self::Relay { output, .. } => send(output, member, chunk)?,
                 Self::Local(jobs) => {
                     let text = clean(&mut tails[member], chunk, false);
                     if !text.is_empty() {
@@ -190,7 +214,7 @@ mod tests {
         bytes.extend_from_slice(b"files");
         let mut reader = &bytes[..];
         let mut forwarded = vec![];
-        let result: i32 = Output::Relay(2, &mut forwarded).receive(&mut reader)?;
+        let result: i32 = Output::relay(2, false, &mut forwarded).receive(&mut reader)?;
         assert_eq!(result, 42);
         assert_eq!(forwarded, frames);
         assert_eq!(reader, b"files");

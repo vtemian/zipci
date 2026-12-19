@@ -26,6 +26,8 @@ struct VmRequest {
     benchmark: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     live: Option<usize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    failed_outputs: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -392,6 +394,7 @@ impl Executor for Profile {
                         },
                         benchmark: crate::benchmark::enabled(),
                         live: (logs.count() > 0).then_some(logs.count()),
+                        failed_outputs: logs.failed_outputs(),
                     },
                 )?;
                 send_inputs(&mut s)?;
@@ -399,9 +402,7 @@ impl Executor for Profile {
                 if let Some(t) = timings {
                     crate::benchmark::record_guest(t);
                 }
-                if reply.code == 0 {
-                    wire::receive_files(&mut s, out)?;
-                }
+                reply.receive_outputs(&mut s, out, logs.failed_outputs() && logs.count() == 1)?;
                 Ok(reply)
             })();
             drop(vm);
@@ -569,6 +570,7 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         request,
         benchmark,
         live,
+        failed_outputs,
     } = wire::recv(s)?;
     ensure!(
         request.version == wire::VERSION,
@@ -612,6 +614,9 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
                 readers.push(File::create_new(dir.join(i.to_string()))?);
             }
             command.env(live::BATCH_LOGS, dir);
+            if failed_outputs {
+                command.env(live::FAILED_OUTPUTS, "1");
+            }
         }
         _ => bail!("invalid guest log count"),
     }
@@ -626,11 +631,14 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         t.command = start.elapsed();
     }
     let code = status.code().unwrap_or(1);
+    let diagnostics =
+        code != 0 && failed_outputs && live == Some(1) && wire::diagnostic_files(&out);
     wire::send(
         s,
         &VmReply {
             reply: Reply {
                 code,
+                failed_outputs: diagnostics,
                 log: if live == Some(1) {
                     String::new()
                 } else {
@@ -640,7 +648,7 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
             timings,
         },
     )?;
-    if code == 0 {
+    if code == 0 || diagnostics {
         wire::send_files(s, &out)?;
     }
     Ok(())
@@ -695,6 +703,7 @@ mod tests {
                 request,
                 benchmark: true,
                 live: None,
+                failed_outputs: false,
             },
         )?;
         let inputs = tempfile::tempdir()?;
@@ -741,6 +750,41 @@ mod tests {
     }
 
     #[test]
+    fn only_explicitly_requested_safe_failure_outputs_are_transferred() -> Result<()> {
+        let write = r#"printf diagnostic > "$ZIPCI_OUT/report"; exit 7"#;
+        for (request, command, expected) in [
+            (false, write, false),
+            (true, write, true),
+            (true, r#"ln -s / "$ZIPCI_OUT/link"; exit 7"#, false),
+        ] {
+            let (mut host, mut guest) = UnixStream::pair()?;
+            let worker = thread::spawn(move || guest_request(&mut guest));
+            wire::send(
+                &mut host,
+                &json!({
+                    "version":wire::VERSION,"command":command,"live":1,"failed_outputs":request
+                }),
+            )?;
+            let out = tempfile::tempdir()?;
+            wire::send_files(&mut host, out.path())?;
+            let reply: VmReply = wire::recv(&mut host)?;
+            assert_eq!(reply.reply.code, 7);
+            assert_eq!(reply.reply.failed_outputs, expected);
+            reply
+                .reply
+                .receive_outputs(&mut host, out.path(), request)?;
+            worker.join().unwrap()?;
+            assert_eq!(host.read(&mut [0])?, 0);
+            if expected {
+                assert_eq!(fs::read(out.path().join("report"))?, b"diagnostic");
+            } else {
+                assert!(wire::scan(out.path())?.is_empty());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn guest_batch_streams_member_logs() -> Result<()> {
         // Re-enter this test as the real batch helper in a dedicated process.
         // This keeps Linux's subreaper policy out of the parent test harness.
@@ -757,14 +801,17 @@ mod tests {
         let signal = inputs.path().join("release");
         let jobs = [
             json!({"command":format!("printf ready; until test -f {signal:?}; do sleep 0.02; done"),"omit":[],"timeout_secs":5}),
-            json!({"command":"test -z \"$ZIPCI_BATCH_LOGS\"; printf failed >&2; exit 7","omit":[],"timeout_secs":5}),
+            json!({"command":r#"test -z "$ZIPCI_BATCH_LOGS$ZIPCI_FAILED_OUTPUTS"
+                printf details > "$ZIPCI_OUT/report"
+                printf failed >&2
+                exit 7"#,"omit":[],"timeout_secs":5}),
         ];
         fs::write(deps.join("batch.json"), serde_json::to_vec(&jobs)?)?;
         let (mut host, mut guest) = UnixStream::pair()?;
         let worker = thread::spawn(move || guest_request(&mut guest));
         wire::send(
             &mut host,
-            &json!({"version":wire::VERSION,"command":command,"live":2}),
+            &json!({"version":wire::VERSION,"command":command,"live":2,"failed_outputs":true}),
         )?;
         wire::send_files(&mut host, inputs.path())?;
         let mut frame = [0; 9];
@@ -772,11 +819,12 @@ mod tests {
         assert_eq!(&frame, b"\x80\0\0\x05ready");
         fs::write(signal, "")?;
         let mut forwarded = vec![];
-        let reply: VmReply = live::Output::Relay(2, &mut forwarded).receive(&mut host)?;
+        let reply: VmReply = live::Output::relay(2, true, &mut forwarded).receive(&mut host)?;
         assert_eq!(reply.reply.code, 0, "{}", reply.reply.log);
         assert_eq!(forwarded, b"\x81\0\0\x06failed");
         let out = tempfile::tempdir()?;
         wire::receive_files(&mut host, out.path())?;
+        assert_eq!(fs::read(out.path().join("1/outputs/report"))?, b"details");
         for (i, code) in [0, 7].iter().enumerate() {
             let path = out.path().join(format!("{i}/result.json"));
             let result: crate::batch_guest::Outcome = serde_json::from_slice(&fs::read(path)?)?;

@@ -1868,6 +1868,7 @@ mod tests {
             };
             fs::write(out.join("result"), data)?;
             Ok(wire::Reply {
+                failed_outputs: false,
                 code: 0,
                 log: String::new(),
             })
@@ -2339,6 +2340,7 @@ auto_inputs=true",
                 fs::write(out.join(".zipci-reads-v1"), r#"["src/a"]"#)?;
             }
             Ok(wire::Reply {
+                failed_outputs: false,
                 code: i32::from(command == "fail"),
                 log: String::new(),
             })
