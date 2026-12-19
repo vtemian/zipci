@@ -1,6 +1,10 @@
 //! Terminal GitHub publication relies on the run and its saved check identity.
-use super::{HISTORY, Ledger};
+use super::{HISTORY, Ledger, Phase, Run, archive, checks};
 use anyhow::{Context, Result};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 impl Ledger {
     pub(super) fn retire(&mut self) -> Result<Vec<u64>> {
@@ -19,10 +23,57 @@ impl Ledger {
     }
 }
 
+/// Alternate queued builds and outstanding deliveries whenever both are ready.
+/// Only scheduling hints are in memory. Restarting retries the recorded result.
+#[derive(Default)]
+pub(super) struct Schedule {
+    delayed: BTreeMap<u64, Instant>,
+    before: Option<u64>,
+    last_was_retry: bool,
+}
+
+impl Schedule {
+    pub(super) fn defer(&mut self, id: u64) {
+        self.delayed
+            .insert(id, Instant::now() + Duration::from_secs(60));
+    }
+
+    pub(super) fn pick(&mut self, q: &mut Ledger, app: Option<u64>) -> Result<Option<Run>> {
+        let now = Instant::now();
+        self.delayed.retain(|_, until| now < *until);
+        let queued = q.runs.iter().position(|r| r.phase == Phase::Queued);
+        if queued.is_none() || !self.last_was_retry {
+            // Rotate newest to oldest, wrapping once. A slow build can outlast
+            // the retry delay so picking the newest every time is unfair.
+            let due = q
+                .runs
+                .iter()
+                .filter(|r| {
+                    !r.phase.active() && r.status_pending && !self.delayed.contains_key(&r.id)
+                })
+                .max_by_key(|r| (self.before.is_none_or(|id| r.id < id), r.id));
+            if let Some(run) = due {
+                self.before = Some(run.id);
+                self.last_was_retry = true;
+                return Ok(Some(run.clone()));
+            }
+        }
+        let Some(index) = queued else {
+            return Ok(None);
+        };
+        let run = &mut q.runs[index];
+        run.phase = Phase::Running;
+        run.started = Some(archive::now()?);
+        run.check = app.map(|id| checks::Check::new(run.id, id)).transpose()?;
+        self.last_was_retry = false;
+        Ok(Some(run.clone()))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::{Config, Phase, Target, archive, checks};
+    use crate::github::{Config, Target};
     use std::fs;
 
     fn target(id: u64) -> Target {
@@ -30,6 +81,47 @@ mod tests {
             sha: format!("{id:040x}"),
             review: None,
         }
+    }
+
+    #[test]
+    fn busy_queue_and_repeated_failures_do_not_starve_other_deliveries() -> Result<()> {
+        let mut q = Ledger {
+            repo: "demo/app".into(),
+            branch: "main".into(),
+            runs: vec![],
+        };
+        for id in 1..=7 {
+            q.add(target(id), None, None, None)?;
+            if id <= 3 {
+                let run = q.get(id)?;
+                run.phase = Phase::Failure;
+                run.status_pending = true;
+            }
+        }
+        let mut schedule = Schedule::default();
+        for expected in [3, 4, 2, 5, 1, 6, 3, 7] {
+            let item = schedule.pick(&mut q, Some(42))?.unwrap();
+            assert_eq!(item.id, expected);
+            if expected <= 3 {
+                // All publications are eligible again by the next build.
+                assert_eq!(item.phase, Phase::Failure);
+                assert!(item.status_pending && item.started.is_none() && item.check.is_none());
+            } else {
+                assert_eq!(item.phase, Phase::Running);
+                assert!(item.started.is_some() && item.check.is_some());
+                q.get(expected)?.phase = Phase::Stale;
+            }
+        }
+        for expected in [2, 1, 3] {
+            assert_eq!(schedule.pick(&mut q, None)?.unwrap().id, expected);
+            schedule.defer(expected);
+        }
+        assert!(schedule.pick(&mut q, None)?.is_none());
+        // A restart forgets retry delays but never reopens a completed build.
+        let recovered = Schedule::default().pick(&mut q, None)?.unwrap();
+        assert_eq!(recovered.phase, Phase::Failure);
+        assert!(recovered.status_pending && recovered.started.is_none());
+        Ok(())
     }
 
     #[test]
