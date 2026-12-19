@@ -7,6 +7,7 @@ mod delivery;
 mod execution;
 pub(crate) mod jobs;
 pub(crate) mod logs;
+mod record;
 mod retention;
 pub(crate) mod web;
 use crate::hook;
@@ -36,7 +37,9 @@ use std::{
 
 const HELP: &str =
     "zipci server github <serve|list|history|logs|cancel|rerun> --config FILE [--id ID] [--json]
-Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
+zipci server github record --config FILE (--recover | --sha SHA -- COMMAND [ARG...])
+Use a private TOML file with repo, branch, listen and state. For local recording set
+record_only=true. For dispatch add secret_file and token_file.
 For App authentication replace token_file with checks_app_id, installation_id and app_private_key_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
 the configured branch. PRs require same-repo code and a trusted review or explicit trusted_pr_authors opt-in.
@@ -913,11 +916,7 @@ impl Config {
             .as_ref()
             .map_or_else(|| "push".into(), |pr| format!("pr-{}", pr.number));
         let mut cmd = command(env::current_exe()?);
-        cmd.env("ZIPCI_LIVE", "1")
-            .env("ZIPCI_FAILED_OUTPUTS", "1")
-            .env("ZIPCI_RUN_STATE", &self.state)
-            .env("ZIPCI_RUN_ID", run.id.to_string())
-            .arg("run")
+        cmd.arg("run")
             .arg("--repo")
             .arg(&repo)
             .arg("--rev")
@@ -934,17 +933,31 @@ impl Config {
         if let Some(p) = &self.pipeline {
             cmd.arg("--pipeline").arg(p);
         }
+        self.capture(run.id, cmd, |cmd| {
+            self.supervise(run.id, cmd, Duration::from_secs(24 * 3600))
+        })
+    }
+
+    fn capture<T>(
+        &self,
+        run_id: u64,
+        mut cmd: Command,
+        execute: impl FnOnce(&mut Command) -> Result<T>,
+    ) -> Result<T> {
+        cmd.env("ZIPCI_LIVE", "1")
+            .env("ZIPCI_FAILED_OUTPUTS", "1")
+            .env("ZIPCI_RUN_STATE", &self.state)
+            .env("ZIPCI_RUN_ID", run_id.to_string());
         let mut log = File::options()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(self.log(run.id))?;
+            .open(self.log(run_id))?;
         let (mut output, writer) = std::os::unix::net::UnixStream::pair()?;
         let fd: std::os::fd::OwnedFd = writer.into();
         cmd.stdout(Stdio::from(fd.try_clone()?))
             .stderr(Stdio::from(fd));
         let state = self.state.clone();
-        let run_id = run.id;
         let capture = thread::spawn(move || -> Result<()> {
             let mut buffer = [0; 16384];
             let mut left = MAX_LOG;
@@ -966,7 +979,7 @@ impl Config {
             }
             Ok(())
         });
-        let result = self.supervise(run.id, &mut cmd, Duration::from_secs(24 * 3600));
+        let result = execute(&mut cmd);
         drop(cmd);
         capture
             .join()
@@ -1114,6 +1127,9 @@ impl Config {
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let action = args.next().unwrap_or_default();
+    if action == "record" {
+        return record::run(args);
+    }
     let mut config = None;
     let mut id = None;
     let mut before = None;

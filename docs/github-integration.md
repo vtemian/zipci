@@ -106,3 +106,27 @@ secrets_dir = "/etc/zipci/app-secrets"
 Without a pool the server runs locally with two slots. A pool defaults to its total capacity, up to 64 slots. Set top-level `jobs` to override this per repository. Use dedicated trusted hosts and account for simultaneous builds when assigning slots to different repositories. The coordinator can use the service account’s SSH agent to connect to the configured workers.
 
 Only pushes to the protected branch and their retries can resolve [job credentials](pipelines.md#give-a-trusted-job-access-to-secrets). An approved PR still lacks the secrets directory. Keep it separate from webhook keys, API tokens, repository state and worker configuration. Jobs that require credentials always execute again on a failed-only retry.
+
+## Record a local poller
+
+Keep an existing trusted scheduler in charge of fetching, validating the branch tip and generating the pipeline. Create a private repository config with a new state directory separate from GitHub dispatch and the runner cache. Omit GitHub credentials.
+
+```toml
+record_only = true
+repo = "example/app"
+branch = "main"
+listen = "127.0.0.1:0"
+state = "/var/lib/zipci/recordings"
+retention_attempts = 20
+```
+
+Wrap the foreground build once per actual launch. The scheduler supplies a verified full lowercase commit SHA and trusted executable. The recorder inherits the working directory and environment and passes arguments directly. It does not open a listener or contact GitHub.
+
+```sh
+zipci server github record --config /etc/zipci/local.toml --sha "$sha" -- /opt/ci/build "$sha"
+zipci server github record --config /etc/zipci/local.toml --recover
+```
+
+The first command prints a run ID to stderr, archives combined output as runner diagnostics and returns the command's exit code on successful recording. A nested `zipci run` at that SHA also records job logs and artifacts. Use one run per invocation and keep secrets out of the output. The next recording or `--recover` marks interrupted attempts as errors and performs incremental retention without replaying them. A surviving foreground command holds the recording lock until it exits.
+
+For a read-only [dashboard](server.md), set `dispatch = false` and map a repository alias to the same config. The recorder leaves status publication to your scheduler. Dashboard reruns, cancellation and deployment are disabled for recordings.
