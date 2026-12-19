@@ -15,10 +15,11 @@
   const denied = () => new Response(null, {status: 401});
   let signed = scenario !== "auth";
   const jobs = [
-    {name: "build", status: "cached", source_run: 88, needs: []},
+    {name: "build", status: "cached", source_run: 88, needs: [], reason: "previous attempt"},
     {name: "unit", status: "failed", elapsed_ms: 1150, needs: ["build"], worker: "worker-1", reason: "Tests failed"},
     {name: "release", status: "blocked", needs: ["unit"], reason: "Dependency failed"}
   ];
+  if (scenario === "detail") jobs[1].reason = "inputs_changed, upstream_changed";
   if (scenario === "many") jobs.unshift(...Array.from({length: 60}, (_, i) =>
     ({name: "setup-" + i, status: "passed", needs: []})));
   let issue = "", operation, stream, polls = 0;
@@ -77,6 +78,7 @@
       issue = "requested expired data";
     }
     if (path.includes("/logs?")) {
+      if (scenario === "detail") return ok({text: "job unit: guest exited with 1", offset: 44, done: true});
       if (scenario === "parts") {
         if (path.endsWith("offset=200")) return ok({text: "last", offset: 211, done: true});
         check(path.endsWith("offset=0"), "part cursor");
@@ -230,12 +232,15 @@
       }
     } else if (scenario === "detail") {
       const choose = name => [...document.querySelectorAll(".job")].find(n => n.querySelector("strong").textContent === name).click();
-      check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Tests failed", "failure selected");
+      check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Input files changed · Dependency outputs changed", "cache reasons");
+      await until(() => $(".line.error"));
+      check($(".line.error").textContent.includes("guest exited with 1"), "guest exit marker");
       choose("release");
       check($(".reason").textContent === "Dependency failed", "blocked");
       $(".needs button").click();
       check(location.search === "?job=unit", "parent job");
       choose("build");
+      check($(".reason").textContent.includes("Reused verified outputs"), "retry origin");
       check($(".reason a").getAttribute("href") === "/runs/app/88?job=build", "source");
       $(".actions .primary").click();
       await tick();

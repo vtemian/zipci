@@ -354,6 +354,28 @@ function showRun(repo, id) {
   refresh();
 }
 
+function jobReason(job) {
+  const sources = new Map([
+    ["local", "Reused a local cache entry"], ["shared", "Reused a shared cache entry"],
+    ["observed", "Reused a result with unchanged observed inputs"],
+    ["observed-content", "Reused a result with unchanged input contents"],
+    ["previous attempt", "Reused verified outputs"]
+  ]);
+  if (job.status === "cached") return sources.get(job.reason) || "Reused a cached result";
+  if (!job.reason) return "";
+  const decisions = new Map([
+    ["disabled", "Caching is off for this job"], ["retry_failed_job", "Retrying a failed job with the cache bypassed"],
+    ["first_run", "First run of this job"], ["history_unavailable", "No previous run available for comparison"],
+    ["result_missing", "The previous cache entry is missing"], ["runtime_changed", "Runtime changed"],
+    ["command_changed", "Command changed"], ["timeout_changed", "Timeout changed"],
+    ["bundles_changed", "Bundle versions changed"], ["fixture_changed", "Fixture changed"],
+    ["observer_changed", "Input observer changed"], ["inputs_changed", "Input files changed"],
+    ["selection_changed", "Input selection changed"], ["upstream_changed", "Dependency outputs changed"],
+    ["key_changed", "Cache key changed"]
+  ]);
+  return job.reason.split(", ").map(reason => decisions.get(reason) || reason).join(" · ");
+}
+
 function jobsPanel(repo, id, host) {
   const jobs = el("div", {class: "job-list"});
   const count = el("span", {class: "muted"});
@@ -428,10 +450,10 @@ function jobsPanel(repo, id, host) {
       }
       stream.update(job.status);
     }
-    if (job.reason) heading.append(el("p", {class: "reason"}, job.reason));
-    if (job.status === "cached") {
-      heading.append(el("p", {class: "reason"}, "Reused a cached result",
-        job.source_run ? el("a", {href: jobPath(repo, job.source_run, job.name)}, " from run #" + job.source_run) : null));
+    const reason = jobReason(job);
+    if (reason) {
+      heading.append(el("p", {class: "reason"}, reason,
+        job.status === "cached" && job.source_run ? el("a", {href: jobPath(repo, job.source_run, job.name)}, " from run #" + job.source_run) : null));
     }
     if (job.needs?.length) {
       const needs = el("div", {class: "row needs"}, "Depends on");
@@ -597,7 +619,7 @@ function logPart(host, path, name, index, part, previous, advance, following) {
   };
 
   function showFailure() {
-    errorLine = lines.findIndex(line => /^\s*(error\b|fail(?:ed|ure)?\b|fatal\b|panic\b|traceback\b|not ok\b)|\bpanicked at\b/i.test(line));
+    errorLine = lines.findIndex(line => /^\s*(error\b|fail(?:ed|ure)?\b|fatal\b|panic\b|traceback\b|not ok\b|job [\w-]+: guest exited with -?[1-9]\d*\b)|\bpanicked at\b/i.test(line));
     render(following && failed && !search.value ? errorLine : -1);
   }
   function receive(data) {
