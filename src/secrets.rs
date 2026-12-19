@@ -4,10 +4,7 @@ use aho_corasick::AhoCorasick;
 use anyhow::{Result, anyhow, ensure};
 use std::{
     collections::BTreeSet,
-    fs::File,
     io::{Read, Write},
-    path::Path,
-    process::Command,
 };
 
 pub const VERSION: u32 = 2;
@@ -76,11 +73,18 @@ impl Values {
         Ok(Self { pairs, matcher })
     }
 
-    pub fn inject(&self, command: &mut Command) {
+    #[cfg(any(target_os = "linux", test))]
+    pub fn inject(&self, command: &mut std::process::Command) {
         command.envs(self.pairs.iter().map(|(key, value)| (key, value)));
     }
 
-    #[cfg(test)]
+    pub fn handshake(&self, stream: &mut (impl Read + Write)) -> Result<()> {
+        let mut ack = [0; READY.len()];
+        stream.read_exact(&mut ack)?;
+        ensure!(ack == READY, "guest does not support protected jobs");
+        self.send(stream)
+    }
+
     pub fn send(&self, output: &mut impl Write) -> Result<()> {
         output.write_all(&[self.pairs.len() as u8])?;
         for (key, value) in &self.pairs {
@@ -119,11 +123,46 @@ impl Values {
         Self::new(pairs)
     }
 
-    pub fn safe_outputs(&self, root: &Path) -> bool {
+    // Independently validate the receiver's byte stream before each write.
+    // The guest may have changed a file after its own preflight.
+    pub fn allows(&self, path: &str) -> bool {
+        !self.matcher.is_match(path.as_bytes())
+    }
+
+    pub fn checked<'a>(&'a self, input: &'a mut impl Read) -> impl Read + 'a {
+        struct Guard<'a, R> {
+            matcher: &'a AhoCorasick,
+            tail: Vec<u8>,
+            reader: R,
+        }
+        impl<R: Read> Read for Guard<'_, R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.reader.read(buf)?;
+                self.tail.extend_from_slice(&buf[..n]);
+                if self.matcher.is_match(&self.tail) {
+                    return Err(std::io::Error::other("protected artifact rejected"));
+                }
+                let used = self
+                    .tail
+                    .len()
+                    .saturating_sub(self.matcher.max_pattern_len() - 1);
+                self.tail.drain(..used);
+                Ok(n)
+            }
+        }
+        Guard {
+            matcher: &self.matcher,
+            tail: vec![],
+            reader: input,
+        }
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub fn safe_outputs(&self, root: &std::path::Path) -> bool {
         crate::wire::scan(root).is_ok_and(|entries| {
             entries.iter().all(|e| {
                 !self.matcher.is_match(e.path.as_bytes())
-                    && File::open(root.join(&e.path))
+                    && std::fs::File::open(root.join(&e.path))
                         .is_ok_and(|f| self.matcher.stream_find_iter(f).next().is_none())
             })
         })
@@ -202,6 +241,30 @@ mod tests {
             out.extend(r.push(&[], true));
             assert_eq!(out, b"before *** after ***");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_guests_never_receive_values() -> Result<()> {
+        use std::{net::Shutdown, os::unix::net::UnixStream};
+        let (mut client, mut guest) = UnixStream::pair()?;
+        guest.write_all(b"old guest")?;
+        guest.shutdown(Shutdown::Write)?;
+        let v = Values::new(vec![("KEY".into(), "fixture".into())])?;
+        assert!(v.handshake(&mut client).is_err());
+        drop(client);
+        assert_eq!(guest.read(&mut [0])?, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn receive_filter_stops_a_split_secret_before_writing_it() -> Result<()> {
+        let v = Values::new(vec![("KEY".into(), "fixture".into())])?;
+        let mut bytes = &b"fixture"[..];
+        let mut checked = v.checked(&mut bytes);
+        checked.read_exact(&mut [0; 3])?;
+        assert!(checked.read_exact(&mut [0; 4]).is_err());
+        assert!(!v.allows("name-fixture.xml"));
         Ok(())
     }
 

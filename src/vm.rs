@@ -291,6 +291,11 @@ impl Executor for Profile {
     ) -> Result<Reply> {
         let start = Instant::now();
         let setup_started = start;
+        let credentials = logs.keys();
+        ensure!(
+            credentials.is_none() || logs.count() == 1,
+            "protected jobs cannot share a guest"
+        );
         // KVM allocation and vsock setup can fail before the handshake.
         // Never retry after beginning to send a request.
         let mut delays = [0, 250, 1000, 3000].into_iter().peekable();
@@ -338,7 +343,11 @@ impl Executor for Profile {
                 &self.firecracker,
                 &api_sock,
                 remaining,
-                File::create(&log_path)?,
+                if credentials.is_some() {
+                    File::options().write(true).open("/dev/null")?
+                } else {
+                    File::create(&log_path)?
+                },
             )?;
             crate::benchmark::vm_launched();
             let mut phase = RestorePhase::Startup;
@@ -389,7 +398,11 @@ impl Executor for Profile {
                     &mut s,
                     &VmRequest {
                         request: Request {
-                            version: wire::VERSION,
+                            version: if credentials.is_some() {
+                                crate::secrets::VERSION
+                            } else {
+                                wire::VERSION
+                            },
                             command: command.into(),
                         },
                         benchmark: crate::benchmark::enabled(),
@@ -397,17 +410,29 @@ impl Executor for Profile {
                         failed_outputs: logs.failed_outputs(),
                     },
                 )?;
+                if let Some(keys) = credentials {
+                    keys.handshake(&mut s)?;
+                }
                 send_inputs(&mut s)?;
-                let VmReply { reply, timings } = logs.receive(&mut s)?;
+                let VmReply { mut reply, timings } = logs.receive(&mut s)?;
+                logs.mask_reply(&mut reply);
                 if let Some(t) = timings {
                     crate::benchmark::record_guest(t);
                 }
-                reply.receive_outputs(&mut s, out, logs.failed_outputs() && logs.count() == 1)?;
+                reply.receive_outputs(
+                    &mut s,
+                    out,
+                    logs.failed_outputs() && logs.count() == 1,
+                    credentials,
+                )?;
                 Ok(reply)
             })();
             drop(vm);
             if result.is_ok() {
                 return result;
+            }
+            if credentials.is_some() && phase == RestorePhase::Submitted {
+                bail!("protected VM execution failed, check guest support and artifact policy");
             }
             let log = wire::limit_log(log_path).unwrap_or_default();
             let kind = result
@@ -757,7 +782,7 @@ mod tests {
         host.read_exact(&mut frame)?;
         assert_eq!(&frame, b"\x80\0\0\x06before");
         fs::write(path, "")?;
-        let reply: VmReply = live::Output::Local(&["one"]).receive(&mut host)?;
+        let reply: VmReply = live::Output::Local(&["one"], None).receive(&mut host)?;
         assert_eq!(reply.reply.code, 42);
         assert!(reply.reply.log.is_empty());
         worker.join().unwrap()
@@ -786,7 +811,7 @@ mod tests {
             assert_eq!(reply.reply.failed_outputs, expected);
             reply
                 .reply
-                .receive_outputs(&mut host, out.path(), request)?;
+                .receive_outputs(&mut host, out.path(), request, None)?;
             worker.join().unwrap()?;
             assert_eq!(host.read(&mut [0])?, 0);
             if expected {
@@ -829,7 +854,9 @@ mod tests {
             let reply: VmReply = wire::recv(&mut host)?;
             assert_eq!(reply.reply.code, code);
             assert!(!reply.reply.log.contains("fixture"));
-            reply.reply.receive_outputs(&mut host, out.path(), true)?;
+            reply
+                .reply
+                .receive_outputs(&mut host, out.path(), true, Some(&keys))?;
             assert_eq!(out.path().join("data").exists(), file);
             worker.join().unwrap()?;
             assert_eq!(host.read(&mut [0])?, 0);

@@ -340,12 +340,18 @@ impl Remote<'_> {
         }
         output.flush()?;
         drop(output);
-        let reply = match logs.receive(input).context("missing worker reply")? {
+        let mut reply = match logs.receive(input).context("missing worker reply")? {
             Response::Reply(reply) => reply,
             Response::Error(e) => bail!("worker execution failed: {e}"),
             _ => bail!("expected worker reply"),
         };
-        reply.receive_outputs(input, out, logs.failed_outputs() && members == 1)?;
+        logs.mask_reply(&mut reply);
+        reply.receive_outputs(
+            input,
+            out,
+            logs.failed_outputs() && members == 1,
+            logs.keys(),
+        )?;
         ensure!(
             input.read(&mut [0])? == 0,
             "unexpected trailing worker data"

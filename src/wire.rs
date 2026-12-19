@@ -40,13 +40,14 @@ impl Reply {
         input: &mut impl Read,
         out: &Path,
         requested: bool,
+        keys: Option<&crate::secrets::Values>,
     ) -> Result<()> {
         ensure!(
             !self.failed_outputs || (requested && self.code != 0),
             "unexpected failed outputs"
         );
         if self.code == 0 || self.failed_outputs {
-            receive_files(input, out)?;
+            receive_checked(input, out, keys)?;
         }
         Ok(())
     }
@@ -120,12 +121,32 @@ pub fn reader_to_file<R: Read>(input: &mut R, path: &Path, e: &Entry) -> Result<
     }))?;
     Ok(())
 }
+#[cfg(test)]
 pub fn receive_files<R: Read>(input: &mut R, root: &Path) -> Result<()> {
+    receive_checked(input, root, None)
+}
+
+fn receive_checked(
+    input: &mut impl Read,
+    root: &Path,
+    keys: Option<&crate::secrets::Values>,
+) -> Result<()> {
     let entries: Vec<Entry> = recv(input)?;
+    if let Some(keys) = keys {
+        ensure!(
+            entries.iter().all(|e| keys.allows(&e.path)),
+            "protected artifact path rejected"
+        );
+    }
     validate_entries(&entries)?;
     crate::benchmark::received(&entries);
     for e in entries {
-        reader_to_file(input, &root.join(&e.path), &e)?;
+        let path = root.join(&e.path);
+        if let Some(keys) = keys {
+            reader_to_file(&mut keys.checked(input), &path, &e)?;
+        } else {
+            reader_to_file(input, &path, &e)?;
+        }
     }
     Ok(())
 }

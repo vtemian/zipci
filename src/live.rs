@@ -1,6 +1,9 @@
 //! Optional log frames precede the usual JSON reply. Its length is at most
 //! 8 MiB, so the high bit unambiguously distinguishes a binary log frame.
-use crate::wire;
+use crate::{
+    secrets::{Redactor, Values},
+    wire,
+};
 use anyhow::{Result, ensure};
 use serde::de::DeserializeOwned;
 use std::{
@@ -56,18 +59,19 @@ pub fn fallback(job: &str, log: &str) {
 
 pub enum Output<'a> {
     Off,
-    Local(&'a [&'a str]),
+    Local(&'a [&'a str], Option<&'a Values>),
     Relay {
         members: usize,
         failed_outputs: bool,
         output: &'a mut dyn Write,
+        keys: Option<&'a Values>,
     },
 }
 
 impl<'a> Output<'a> {
     pub fn local(jobs: &'a [&'a str]) -> Self {
         if std::env::var_os("ZIPCI_LIVE").map_or_else(|| io::stderr().is_terminal(), |s| s == "1") {
-            Self::Local(jobs)
+            Self::Local(jobs, None)
         } else {
             Self::Off
         }
@@ -78,13 +82,29 @@ impl<'a> Output<'a> {
             members,
             failed_outputs,
             output,
+            keys: None,
+        }
+    }
+
+    pub fn keys(&self) -> Option<&'a Values> {
+        match self {
+            Self::Local(_, keys) | Self::Relay { keys, .. } => *keys,
+            Self::Off => None,
+        }
+    }
+
+    pub fn mask_reply(&self, reply: &mut wire::Reply) {
+        if let Some(keys) = self.keys() {
+            let text = clean(&mut Vec::new(), reply.log.as_bytes(), true);
+            let safe = Redactor::new(keys).push(text.as_bytes(), true);
+            reply.log = String::from_utf8_lossy(&safe).into_owned();
         }
     }
 
     pub fn failed_outputs(&self) -> bool {
         match self {
             Self::Off => false,
-            Self::Local(_) => {
+            Self::Local(..) => {
                 std::env::var("ZIPCI_LIVE").as_deref() == Ok("1")
                     && std::env::var(FAILED_OUTPUTS).as_deref() == Ok("1")
             }
@@ -95,12 +115,20 @@ impl<'a> Output<'a> {
     pub fn count(&self) -> usize {
         match self {
             Self::Off => 0,
-            Self::Local(jobs) => jobs.len(),
+            Self::Local(jobs, _) => jobs.len(),
             Self::Relay { members, .. } => *members,
         }
     }
 
     pub fn receive<T: DeserializeOwned>(&mut self, input: &mut impl Read) -> Result<T> {
+        // Filter after UTF-8/control cleanup as well. Removing a control
+        // character can join two printable fragments into a sensitive value.
+        let mut mask = self.keys().map(Redactor::new);
+        ensure!(
+            mask.is_none() || self.count() == 1,
+            "protected jobs cannot share a guest"
+        );
+        let mut safe_tail = vec![];
         let mut used = vec![0; self.count()];
         let mut tails = vec![Vec::new(); self.count()];
         let mut buf = [0; CHUNK];
@@ -109,10 +137,14 @@ impl<'a> Output<'a> {
             input.read_exact(&mut prefix)?;
             let header = u32::from_be_bytes(prefix);
             if header & LOG == 0 {
-                if let Self::Local(jobs) = self {
-                    for (job, tail) in jobs.iter().zip(tails) {
-                        if !tail.is_empty() {
-                            emit(job, "�".as_bytes());
+                if let Self::Local(jobs, _) = self {
+                    for (job, mut tail) in jobs.iter().zip(tails) {
+                        let mut text = clean(&mut tail, &[], true);
+                        if let Some(filter) = &mut mask {
+                            text = clean(&mut safe_tail, &filter.push(text.as_bytes(), true), true);
+                        }
+                        if !text.is_empty() {
+                            emit(job, text.as_bytes());
                         }
                     }
                 }
@@ -133,8 +165,11 @@ impl<'a> Output<'a> {
             input.read_exact(chunk)?;
             match self {
                 Self::Relay { output, .. } => send(output, member, chunk)?,
-                Self::Local(jobs) => {
-                    let text = clean(&mut tails[member], chunk, false);
+                Self::Local(jobs, _) => {
+                    let mut text = clean(&mut tails[member], chunk, false);
+                    if let Some(filter) = &mut mask {
+                        text = clean(&mut safe_tail, &filter.push(text.as_bytes(), false), false);
+                    }
                     if !text.is_empty() {
                         emit(jobs[member], text.as_bytes());
                     }
@@ -312,11 +347,25 @@ mod tests {
     }
 
     #[test]
+    fn fallback_mask_runs_after_terminal_sanitization() -> Result<()> {
+        let keys = Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        let out = Output::Local(&["one"], Some(&keys));
+        let mut reply = wire::Reply {
+            code: 1,
+            log: "failed fix\u{1b}ture".into(),
+            failed_outputs: false,
+        };
+        out.mask_reply(&mut reply);
+        assert_eq!(reply.log, "failed ***");
+        Ok(())
+    }
+
+    #[test]
     fn reject_unsolicited_oversized_and_truncated_frames() -> Result<()> {
         let mut bytes = vec![];
         send(&mut bytes, 0, b"foo")?;
         assert!(Output::Off.receive::<wire::Reply>(&mut &bytes[..]).is_err());
-        let mut out = Output::Local(&["one"]);
+        let mut out = Output::Local(&["one"], None);
         for header in [LOG, LOG | 1 << 24 | 1, LOG | (CHUNK as u32 + 1)] {
             let error = out
                 .receive::<wire::Reply>(&mut &header.to_be_bytes()[..])
