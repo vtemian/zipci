@@ -19,7 +19,9 @@
     {name: "unit", status: "failed", elapsed_ms: 1150, needs: ["build"], worker: "worker-1", reason: "Tests failed"},
     {name: "release", status: "blocked", needs: ["unit"], reason: "Dependency failed"}
   ];
-  let issue = "", operation, stream;
+  if (scenario === "many") jobs.unshift(...Array.from({length: 60}, (_, i) =>
+    ({name: "setup-" + i, status: "passed", needs: []})));
+  let issue = "", operation, stream, polls = 0;
   window.EventSource = class {
     constructor(url) {
       this.url = url;
@@ -47,8 +49,13 @@
     if (path === "/api/repos/app/runs") return ok({runs: Array.from({length: 50}, (_, i) =>
       ({...sample, id: 101 - i, phase: i ? "success" : "failure"}))});
     if (path === "/api/repos/app/runs?before=52") return ok({runs: [
-      {...sample, id: 51, target: {sha: "98765432abcd"}, title: "Earlier run", phase: "running", finished: null}]});
+      {...sample, id: 51, target: {sha: "98765432abcd"}, title: null, phase: "success", finished: null}]});
     if (path.includes("/logs?")) {
+      if (scenario === "parts") {
+        if (path.endsWith("offset=200")) return ok({text: "last", offset: 211, done: true});
+        check(path.endsWith("offset=0"), "part cursor");
+        return ok({text: "first\n" + "\n".repeat(99999), offset: 100, done: false});
+      }
       if (scenario === "live") return ok({text: "π started\npar", offset: 122, done: false});
       if (scenario === "logs") {
         const lines = Array.from({length: 300}, (_, i) => "Line " + i);
@@ -70,7 +77,28 @@
         warnings: ["<img src=x>"]
       });
     }
+    if (path.startsWith("/api/repos/app/deployments")) {
+      const deployment = {id: 4, run_id: 100, environment: "production", sha: "01020304abcd", ref: "main",
+        status: "success", previous_id: 2, rollback_of: null, created: 1710000000, can_rollback: true};
+      if (opts.method === "POST") {
+        operation = {path, ...JSON.parse(opts.body)};
+        if (path.endsWith("approve")) return new Response(null, {status: 409});
+        return ok(deployment);
+      }
+      if (scenario === "deploy-pages") {
+        const deployments = path.endsWith("?before=51") ? [deployment] :
+          Array.from({length: 50}, (_, i) => ({...deployment, id: 100 - i, can_rollback: false}));
+        return ok({environments: [{name: "production", current: 4, approval: true}], deployments});
+      }
+      return ok({
+        environments: [{name: "production", current: 4, approval: true, can_deploy: true}],
+        deployments: [{...deployment, id: 5, can_approve: true, can_reject: true, can_rollback: false,
+          status: "pending"}, deployment]
+      });
+    }
     if (path === "/api/repos/app/runs/101") {
+      if (scenario === "title") return ok({...sample, phase: "running", title: polls++ ? "Fetched title" : null, jobs});
+      if (scenario === "deploy") return ok({...sample, phase: "success", target: {sha: "01020304abcd"}, jobs: []});
       const phase = scenario === "cancel" ? (operation ? "cancelled" : "running") : "failure";
       return ok({...sample, phase, jobs});
     }
@@ -81,7 +109,7 @@
     throw Error("Unexpected request " + path);
   };
   async function test() {
-    await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result"));
+    await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result") || $(".deployment"));
     if (scenario === "auth") {
       check($(".signin a").getAttribute("href") === "/auth/github?next=%2F%3Ftest%3Dauth", "return URL");
       $("#token").value = "bad";
@@ -109,6 +137,17 @@
       $(".filters input").value = "main";
       $(".filters input").dispatchEvent(new Event("input"));
       check($(".run-link").pathname === "/runs/app/51" && $(".center button").hidden, "search older runs");
+      check($(".run-link").textContent.includes("Push to main") && $(".duration").textContent === "—", "missing metadata");
+    } else if (scenario === "many") {
+      const list = $(".job-list");
+      const current = $(".job[aria-pressed=true]").getBoundingClientRect();
+      const bounds = list.getBoundingClientRect();
+      check(current.top >= bounds.top && current.bottom <= bounds.bottom && scrollY === 0, "selection visible");
+      $(".jobs input").value = "missing";
+      $(".jobs input").dispatchEvent(new Event("input"));
+      check($(".jobs p").textContent === "No matching jobs.", "empty search");
+      $(".needs button").click();
+      check(!$(".jobs input").value && document.activeElement === $(".job[aria-pressed=true]"), "reveal dependency");
     } else if (scenario === "detail") {
       const choose = name => [...document.querySelectorAll(".job")].find(n => n.querySelector("strong").textContent === name).click();
       check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Tests failed", "failure selected");
@@ -124,12 +163,45 @@
       $(".actions button").click();
       await tick();
       check(operation?.failed === false, "full rerun");
+    } else if (scenario === "title") {
+      check($("h1").textContent === "Review of PR #12", "fallback");
+      await new Promise(resolve => setTimeout(resolve, 3200));
+      check($("h1").textContent === "Fetched title", "title received during run");
     } else if (scenario === "cancel") {
       $(".cancel").click();
       await until(() => !$(".cancel"));
       check(operation?.path.endsWith("/cancel") && !$("button.cancel"), "cancel");
-    } else if (scenario === "reader") {
+    } else if (scenario === "reader" && !$(".deployment")) {
       check($(".pane h2").textContent === "Runner diagnostics" && !$(".actions button"), "reader");
+    } else if (scenario === "deploy-pages") {
+      check(document.querySelectorAll(".deployment").length === 50 && !$(".deployment button"), "latest deployments");
+      $(".paging button:last-child").click();
+      await until(() => $(".deployment button"));
+      check($(".deployment button").textContent === "Roll back to #2" && $(".paging button:last-child").hidden, "older page");
+      $(".paging button").click();
+      await until(() => $(".paging button").hidden);
+      check(document.querySelectorAll(".deployment").length === 50, "newer page");
+    } else if ($(".deployment")) {
+      check($(".environment").textContent.includes("#4") && $(".deployment .badge").dataset.state === "approval", "environment");
+      if (scenario === "reader") {
+        check(!$(".candidate") && !$(".environment button") && !$(".deployment button"), "reader");
+      } else if (scenario === "deploy") {
+        check($(".candidate") && $(".environment .primary").textContent === "Request approval", "eligible");
+        $(".environment .primary").click();
+        await until(() => !$(".candidate"));
+        check(operation.path.endsWith("/deployments") && operation.environment === "production" && operation.run_id === 101, "start");
+      } else {
+        check(!$(".candidate") && !$(".environment button"), "ineligible");
+        $(".deployment .primary").click();
+        await until(() => $("#notice").textContent);
+        check(operation.path.endsWith("/5/approve") && $("#notice").textContent.includes("busy"), "conflict");
+        $(".deployment .cancel").click();
+        await tick();
+        check(operation.path.endsWith("/5/reject"), "reject");
+        $(".deployment:last-child button").click();
+        await tick();
+        check(operation.path.endsWith("/4/rollback"), "rollback");
+      }
     } else if (scenario === "tests") {
       check($(".tabs [aria-current]").textContent === "Tests" && !$(".warning img"), "active view and warnings");
       check($(".result strong").textContent === "test 100", "failure first");
@@ -147,6 +219,7 @@
       check($(".result a").getAttribute("href") === "/runs/app/101?job=unit", "test log link");
     } else if (scenario === "artifacts") {
       check(document.querySelectorAll("a[download]").length === 1 && $(".result").textContent.includes("Too large"), "limited downloads");
+      check($("a[download]").download === "report #1.xml", "artifact basename");
       check($("a[download]").getAttribute("href") === "/api/repos/app/runs/101/artifacts?path=unit%2Freport%20%231.xml", "download");
       $(".filters input").value = "report";
       $(".filters input").dispatchEvent(new Event("input"));
@@ -160,6 +233,21 @@
       $(".log-tools input").value = "error";
       $(".log-tools input").dispatchEvent(new Event("input"));
       check($(".output mark").textContent === "ERROR" && document.querySelectorAll(".line").length === 1, "log search");
+    } else if (scenario === "parts") {
+      await until(() => stream);
+      const first = stream;
+      first.send("\n".repeat(100000), 200, false);
+      await until(() => $(".output").textContent.includes("last"));
+      check(first.closed && $(".number").textContent === "200001" && $(".log-parts").textContent.includes("Part 2"), "follow across parts");
+      $(".log-parts button").click();
+      await until(() => stream !== first);
+      stream.send("\n".repeat(100000) + "last", 211, true);
+      await until(() => $(".output").textContent.includes("first"));
+      $(".log-tools input").value = "last";
+      $(".log-tools input").dispatchEvent(new Event("input"));
+      check(!$(".line") && $(".output").textContent.includes("No matching"), "consistent replay boundary");
+      $(".log-parts button:last-child").click();
+      await until(() => $(".output").textContent.includes("last"));
     } else if (scenario === "live") {
       await until(() => stream);
       check(stream.url.endsWith("/events?job=unit&offset=122"), "server cursor");

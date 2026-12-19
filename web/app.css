@@ -132,6 +132,7 @@ h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
 }
 
 .log { margin-top: 16px }
+.log-parts { font-size: 13px; margin-bottom: 10px }
 .log-tools input { flex: 1 1 140px }
 .log button { min-height: 34px; padding: 6px 10px; font-size: 13px }
 .log button:disabled { cursor: default }
@@ -142,7 +143,7 @@ h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
   border-radius: 8px; overflow-anchor: none; scrollbar-color: #58667a #101b28;
 }
 .output .empty { color: #b6c8d6 }
-.line { display: grid; grid-template-columns: 61px 1fr; white-space: pre-wrap; padding-right: 12px }
+.line { display: grid; grid-template-columns: 10ch 1fr; white-space: pre-wrap; padding-right: 12px }
 .line span { min-width: 0 }
 .number { color: #96a9bc; text-align: right; padding-right: 14px; user-select: none }
 .line:hover { background-color: #1c2a3a }
@@ -150,7 +151,7 @@ h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
 .log-foot { font-size: 12px; font-variant-numeric: tabular-nums }
 .log-foot .row { gap: 5px }
 @media (max-width: 540px) {
-  .line { grid-template-columns: 44px 1fr }
+  .line { grid-template-columns: 9ch 1fr }
   .number { padding-right: 9px }
   .output { font-size: 12px }
 }
@@ -177,3 +178,14 @@ summary { cursor: pointer; color: var(--link); font-weight: 540 }
   .result.artifact { grid-template-columns: 1fr }
   .artifact .button { justify-self: start }
 }
+
+.environments { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(275px, 100%), 1fr)); gap: 14px; margin: 20px 0 28px }
+.environment, .candidate { display: grid; justify-items: start; align-content: start; gap: 7px; padding: 18px }
+.environment button { margin-top: 8px }
+.candidate { border-color: var(--action); margin-top: 20px }
+.deployment { padding: 16px 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px }
+.deployment + .deployment { border-top: 1px solid var(--border) }
+.deployment time { font-size: 13px }
+[data-state=deployed] { color: var(--action) }
+[data-state=interrupted], [data-state=rejected] { color: var(--danger) }
+[data-state=approval] { color: var(--link) }

@@ -41,6 +41,7 @@ async function api(path, body, signal = session.signal) {
     if (response.status === 401) throw Error("That token was rejected. Check it and try again.");
     if (response.status === 403) throw Error("You do not have access to this resource.");
     if (response.status === 404) throw Error("This resource could not be found.");
+    if (response.status === 409) throw Error("The resource is busy or its state has changed. Check its status and try again.");
     throw Error(`Request failed (HTTP ${response.status}). Please try again.`);
   }
   return response.status === 204 ? null : response.json();
@@ -112,12 +113,15 @@ async function start() {
   picker.value = repo.alias;
   picker.onchange = () => location.assign(historyPath(picker.value));
   nav.prepend(picker);
-  if (!route) showHistory(repo);
-  else if (alias === repo.alias) showRun(repo, route[2]);
-  else main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
+  if (alias && alias !== repo.alias || !alias && query.get("view") === "deployments") {
+    main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
+  } else if (route) showRun(repo, route[2]);
+  else if (query.get("view") === "deployments") showDeployments(repo);
+  else showHistory(repo);
 }
 
 const historyPath = alias => "/?repo=" + encodeURIComponent(alias);
+const deploymentsPath = repo => historyPath(repo.alias) + "&view=deployments";
 const runPath = (repo, id) => `/runs/${encodeURIComponent(repo.alias)}/${id}`;
 const endpoint = repo => `/api/repos/${encodeURIComponent(repo.alias)}/runs`;
 const states = {
@@ -127,7 +131,7 @@ const states = {
 };
 
 function badge(state) {
-  const [text, icon] = states[state] || jobStates[state] || [state, "·"];
+  const [text, icon] = states[state] || jobStates[state] || deploymentStates[state] || [state, "·"];
   return el("span", {class: "badge", "data-state": state},
     el("span", {"aria-hidden": "true"}, icon), text);
 }
@@ -143,6 +147,7 @@ function duration(ms) {
 
 function elapsed(run) {
   if (!run.started) return run.phase === "queued" ? "Waiting" : "—";
+  if (!run.finished && !live(run.phase)) return "—";
   return duration(Math.round(((run.finished || Date.now() / 1000) - run.started) * 1000));
 }
 
@@ -150,6 +155,14 @@ function timestamp(seconds) {
   const d = new Date(seconds * 1000);
   return el("time", {datetime: d.toISOString(), title: d.toLocaleString()},
     d.toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}));
+}
+
+function runTitle(repo, run) {
+  if (run.title) return run.title;
+  const target = run.target.review ? "PR #" + run.target.review.number : repo.branch;
+  if (run.failed_only) return "Retry failed jobs on " + target;
+  if (run.rerun_of) return "Rerun #" + run.rerun_of + " on " + target;
+  return run.target.review ? "Review of " + target : "Push to " + target;
 }
 
 function refs(repo, run) {
@@ -176,7 +189,7 @@ function showHistory(repo) {
     const term = search.value.toLowerCase().trim();
     const matches = runs.filter(r => {
       const pr = r.target.review?.number;
-      const fields = [r.title, "#" + r.id, r.target.sha, pr ? "PR #" + pr : repo.branch];
+      const fields = [runTitle(repo, r), "#" + r.id, r.target.sha, pr ? "PR #" + pr : repo.branch];
       return (!filter.value || r.phase === filter.value) && fields.join(" ").toLowerCase().includes(term);
     });
     count.textContent = matches.length === runs.length ? runs.length + " loaded" :
@@ -185,7 +198,7 @@ function showHistory(repo) {
       badge(run.phase),
       el("div", {},
         el("a", {href: runPath(repo, run.id), class: "run-link"},
-          el("span", {class: "mono"}, "#" + run.id), " ", run.title || "Untitled run"),
+          el("span", {class: "mono"}, "#" + run.id), " ", runTitle(repo, run)),
         refs(repo, run)),
       el("span", {class: "duration", title: "Run duration"}, elapsed(run)),
       timestamp(run.created))));
@@ -211,7 +224,8 @@ function showHistory(repo) {
   more.hidden = true;
   search.oninput = filter.onchange = render;
   main.replaceChildren(
-    el("div", {class: "row spread"}, el("h1", {}, "Runs"), refresh),
+    el("div", {class: "row spread"}, el("h1", {}, "Runs"),
+      el("div", {class: "row"}, el("a", {class: "button", href: deploymentsPath(repo)}, "Deployments"), refresh)),
     el("div", {class: "filters row"}, search, filter, count), list,
     el("div", {class: "center"}, more));
   load(false);
@@ -233,7 +247,7 @@ function showRun(repo, id) {
   const meta = el("div");
   const content = el("div");
   const crumb = el("div", {class: "row muted"},
-    el("a", {href: historyPath(repo.alias)}, "Runs"), "/", "Run #" + id, status);
+    el("a", {href: historyPath(repo.alias)}, "Runs"), "/", el("span", {}, "Run #" + id), status);
   const view = ["tests", "artifacts"].includes(query.get("view")) ? query.get("view") : "jobs";
   const tabs = el("div", {role: "navigation", "aria-label": "Run sections", class: "tabs"});
   for (const section of ["jobs", "tests", "artifacts"]) {
@@ -271,10 +285,11 @@ function showRun(repo, id) {
 
   function draw(run) {
     const changed = phase !== run.phase;
+    const label = runTitle(repo, run);
+    if (title.textContent !== label) title.textContent = label;
     if (changed) {
       phase = run.phase;
       document.title = "#" + id + " · " + repo.repo + " · ZipCI";
-      title.textContent = run.title || "Untitled run";
       status.replaceChildren(badge(phase));
       actions.replaceChildren();
       if (repo.write) {
@@ -290,6 +305,9 @@ function showRun(repo, id) {
       const details = refs(repo, run);
       details.append(timestamp(run.created), el("span", {class: "duration"}));
       if (run.rerun_of) details.append(el("a", {href: runPath(repo, run.rerun_of)}, "From #" + run.rerun_of));
+      if (repo.write && phase === "success" && !run.target.review) {
+        details.append(el("a", {href: deploymentsPath(repo) + "&run=" + id}, "View deployment options"));
+      }
       meta.replaceChildren(details);
     }
     meta.querySelector(".duration").textContent = elapsed(run);
@@ -322,9 +340,10 @@ function showRun(repo, id) {
 function jobsPanel(repo, id, host) {
   const jobs = el("div", {class: "job-list"});
   const count = el("span", {class: "muted"});
-  const search = el("input", {type: "search", placeholder: "Find a job", "aria-label": "Find a job"});
+  const search = el("input", {type: "search", placeholder: "Find a job or status", "aria-label": "Find a job or status"});
+  const empty = el("p", {class: "muted", role: "status"});
   const sidebar = el("section", {class: "jobs", "aria-label": "Jobs"},
-    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), search, jobs);
+    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), search, empty, jobs);
   const heading = el("div");
   const log = el("div", {class: "log"});
   const pane = el("section", {class: "pane", "aria-label": "Job details"}, heading, log);
@@ -332,20 +351,49 @@ function jobsPanel(repo, id, host) {
   session.signal.addEventListener("abort", () => stream?.close());
   host.append(el("div", {class: "card workspace"}, sidebar, pane));
   let selected = query.get("job");
+  let visible, headingKey;
+  // Avoid replacing a log that someone is reading when a different job starts.
+  for (const event of ["pointerdown", "focusin", "wheel"]) {
+    log.addEventListener(event, () => { selected = visible; }, {passive: true});
+  }
   let all = [];
   const controls = new Map();
   function filter() {
     const term = search.value.trim().toLowerCase();
-    for (const [name, node] of controls) node.hidden = !node.textContent.toLowerCase().includes(term);
+    let any = false;
+    for (const node of controls.values()) {
+      node.hidden = !node.textContent.toLowerCase().includes(term);
+      if (!node.hidden) any = true;
+    }
+    empty.textContent = any ? "" : "No matching jobs.";
   }
   search.oninput = filter;
   function select(name) {
     selected = name;
+    const target = controls.get(name);
+    if (target.hidden) {
+      search.value = "";
+      filter();
+    }
     history.replaceState(null, "", jobPath(repo, id, name));
     show(all.find(j => j.name === name));
+    target.focus({preventScroll: true});
   }
   function show(job) {
-    for (const [name, node] of controls) node.setAttribute("aria-pressed", String(job.name === name));
+    const target = controls.get(job.name);
+    const changed = visible !== job.name;
+    visible = job.name;
+    for (const [name, node] of controls) node.setAttribute("aria-pressed", String(visible === name));
+    if (changed && !target.hidden) {
+      const area = jobs.getBoundingClientRect();
+      const bounds = target.getBoundingClientRect();
+      if (bounds.top < area.top || bounds.bottom > area.bottom) {
+        jobs.scrollTop += bounds.top - area.top - (area.height - bounds.height) / 2;
+      }
+    }
+    const key = JSON.stringify(job);
+    if (headingKey === key) return;
+    headingKey = key;
     const label = job.name === "@runner" ? "Runner diagnostics" : job.name;
     const info = el("div", {class: "row"}, el("h2", {}, label), badge(job.status),
       job.worker ? el("span", {class: "muted"}, job.worker) : null,
@@ -390,8 +438,12 @@ function jobsPanel(repo, id, host) {
       }
       const node = controls.get(job.name);
       const label = job === runner ? "Runner diagnostics" : job.name;
-      node.replaceChildren(el("strong", {}, label), badge(job.status),
-        job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : "");
+      const key = JSON.stringify([job.status, job.elapsed_ms]);
+      if (node.dataset.summary !== key) {
+        node.dataset.summary = key;
+        node.replaceChildren(el("strong", {}, label), badge(job.status),
+          job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : "");
+      }
     }
     filter();
     show(all.find(j => j.name === selected) || all.find(j => j.status === "failed") ||
@@ -399,10 +451,44 @@ function jobsPanel(repo, id, host) {
   };
 }
 
-
+// Compressed output can expand far beyond the size stored by the runner.
+// Retain one part in memory. Keep only the server cursors for earlier parts.
 function jobLog(host, path, name) {
+  const parts = [{offset: 0, line: 1}];
+  let active, state;
+  function open(index, follow) {
+    active?.close();
+    const previous = index ? () => open(index - 1, false) : null;
+    const advance = (cursor, length, following) => {
+      if (!parts[index + 1]) {
+        parts[index].length = length;
+        parts.push(cursor);
+      }
+      open(index + 1, following);
+    };
+    active = logPart(host, path, name, index, parts[index], previous, advance, follow);
+    active.update(state);
+  }
+  open(0, true);
+  return {
+    name,
+    update(status) {
+      state = status;
+      active.update(status);
+    },
+    close: () => active.close()
+  };
+}
+
+function logPart(host, path, name, index, part, previous, advance, following) {
   const request = new AbortController();
   const search = el("input", {type: "search", placeholder: "Search log", "aria-label": "Search log"});
+  const section = el("span", {class: "muted"}, "Part " + (index + 1) + " · Lines can span parts");
+  const next = button("Next part", () => advance(cursor(), received, false));
+  const parts = el("div", {class: "row log-parts"}, section,
+    previous ? button("Previous part", previous) : null, next);
+  parts.hidden = !index && !part.length;
+  next.hidden = true;
   const viewport = el("div", {class: "output", role: "region", "aria-label": "Log output", tabindex: "0"});
   const state = el("span", {role: "status", class: "muted"}, "Loading log…");
   const count = el("span", {class: "muted"});
@@ -421,10 +507,12 @@ function jobLog(host, path, name) {
     connect();
   });
   const size = 200;
-  let lines = [], offset = 0, first = 0, errorLine = -1;
-  let source, timer, failures = 0, done = false, following = true, failed = false;
+  let lines = [], offset = part.offset, received = 0, first = 0, errorLine = -1;
+  let source, timer, failures = 0, done = false, failed = false;
+  const cursor = () => ({offset, line: part.line + Math.max(0, lines.length - 1)});
   jump.hidden = retry.hidden = true;
-  host.replaceChildren(
+  follow.hidden = !!part.length;
+  host.replaceChildren(parts,
     el("div", {class: "row log-tools"}, search, jump, follow),
     viewport,
     el("div", {class: "row spread log-foot"}, state, retry, count, el("div", {class: "row"}, earlier, later)));
@@ -453,7 +541,7 @@ function jobLog(host, path, name) {
     const scroll = viewport.scrollTop;
     viewport.replaceChildren(...visible.map(i => {
       const row = el("div", {class: i === errorLine && failed ? "line error" : "line"},
-        el("span", {class: "number", "aria-hidden": "true"}, String(i + 1)));
+        el("span", {class: "number", "aria-hidden": "true"}, String(part.line + i)));
       const text = lines[i];
       if (!term) row.append(el("span", {}, text));
       else {
@@ -468,7 +556,11 @@ function jobLog(host, path, name) {
     count.textContent = total ? `${first + 1}–${first + visible.length} of ${total} ${term ? "matches" : "lines"}` : "";
     earlier.disabled = first === 0;
     later.disabled = first + size >= total;
-    follow.hidden = done;
+    follow.hidden = done || !!part.length;
+    if (!parts.hidden) {
+      search.placeholder = "Search this part";
+      search.setAttribute("aria-label", search.placeholder);
+    }
     follow.setAttribute("aria-pressed", String(following));
     jump.hidden = !failed || errorLine === -1;
     viewport.scrollTop = following ? viewport.scrollHeight : focus !== -1 ? 0 : scroll;
@@ -488,22 +580,32 @@ function jobLog(host, path, name) {
 
   function showFailure() {
     errorLine = lines.findIndex(line => /^\s*(error\b|fail(?:ed|ure)?\b|fatal\b|panic\b|traceback\b|not ok\b)|\bpanicked at\b/i.test(line));
-    render(following && failed ? errorLine : -1);
+    render(following && failed && !search.value ? errorLine : -1);
   }
   function receive(data) {
-    if (request.signal.aborted) return;
+    if (request.signal.aborted || done) return;
     if (data.offset < offset) throw Error("Log cursor moved backwards");
     if (data.offset > offset) failures = 0;
     offset = data.offset;
-    if (data.text) {
-      const next = ((lines.pop() || "") + data.text).split(/\r?\n/);
-      for (const line of next) lines.push(line.replace(/\x1b\[[0-9;]*m/g, ""));
+    // A replay can receive a larger final page if new output was appended.
+    const text = part.length ? data.text.slice(0, part.length - received) : data.text;
+    received += text.length;
+    if (text) {
+      const rows = ((lines.pop() || "") + text).split(/\r?\n/);
+      for (const line of rows) lines.push(line.replace(/\x1b\[[0-9;]*m/g, ""));
     }
-    done = data.done;
+    const more = part.length ? received === part.length :
+      !data.done && (received >= 8 * 1024 * 1024 || lines.length >= 200000);
+    done = more || data.done;
     if (done) {
       source?.close();
       clearTimeout(timer);
-      state.textContent = "Log complete";
+      if (more && following && !search.value) {
+        advance(cursor(), received, true);
+        return;
+      }
+      if (more) parts.hidden = next.hidden = false;
+      state.textContent = more ? "End of part" : "Log complete";
       showFailure();
     } else {
       state.textContent = "Live";
@@ -548,7 +650,6 @@ function jobLog(host, path, name) {
   }
   connect();
   return {
-    name,
     update(status) {
       const previous = failed;
       failed = ["failed", "failure", "error"].includes(status);
@@ -652,8 +753,180 @@ function artifactRow(repo, id, job, record) {
   return el("li", {class: "result artifact"},
     el("div", {}, el("strong", {class: "mono"}, record.path), el("div", {class: "refs"}, job, bytes)),
     record.downloadable ?
-      el("a", {class: "button", href, download: "", "aria-label": "Download " + record.path}, "Download") :
+      el("a", {class: "button", href, download: record.path.split("/").at(-1), "aria-label": "Download " + record.path}, "Download") :
       el("span", {class: "muted"}, "Too large to download"));
+}
+
+const deploymentStates = {
+  rejected: ["Rejected", "−"], interrupted: ["Interrupted", "!"],
+  approval: ["Awaiting approval", "◷"], deployed: ["Deployed", "✓"]
+};
+
+function showDeployments(repo) {
+  const signal = session.signal;
+  const path = `/api/repos/${encodeURIComponent(repo.alias)}/deployments`;
+  const runID = query.get("run");
+  const refresh = button("Refresh", () => load());
+  const selection = el("div");
+  const content = el("div");
+  const message = el("p", {role: "status", class: "muted"}, "Loading environments…");
+  const back = el("a", {href: historyPath(repo.alias)}, "Runs");
+  document.title = repo.repo + " · Deployments · ZipCI";
+  main.replaceChildren(back,
+    el("div", {class: "row spread heading"}, el("h1", {}, "Deployments"), refresh), message, selection, content);
+
+  let timer, busy = false, snapshot, candidate, revision = 0;
+  let pages = [], lastID;
+  const newer = button("Newer", () => load(false, false, pages.slice(0, -1)));
+  const older = button("Older", () => load(false, false, [...pages, lastID]));
+  const page = el("span", {role: "status", class: "muted"});
+  const paging = el("div", {class: "row paging"}, page, newer, older);
+  signal.addEventListener("abort", () => clearTimeout(timer));
+  function lock(value) {
+    busy = value;
+    refresh.disabled = value;
+    for (const control of content.querySelectorAll("button")) control.disabled = value;
+  }
+
+  async function submit(prompt, suffix, values) {
+    if (busy || !confirm(prompt)) return;
+    clearTimeout(timer);
+    revision++;
+    lock(true);
+    notice.textContent = "";
+    try {
+      const result = await api(path + suffix, values);
+      message.textContent = "Deployment #" + result.id + " updated.";
+      if (candidate && !suffix) {
+        candidate = null;
+        selection.replaceChildren();
+        history.replaceState(null, "", deploymentsPath(repo));
+      }
+      snapshot = null;
+      pages = [];
+    } catch (error) {
+      report(error);
+    } finally {
+      lock(false);
+      load(true);
+    }
+  }
+
+  function draw({environments, deployments}) {
+    const cards = el("div", {class: "environments"});
+    const available = repo.write && environments.some(e => e.can_deploy);
+    selection.replaceChildren();
+    if (candidate) {
+      selection.replaceChildren(el("div", {class: "card candidate"},
+        el("h2", {}, "Selected run #" + candidate.id),
+        el("a", {href: runPath(repo, candidate.id)}, runTitle(repo, candidate)),
+        refs(repo, candidate), el("p", {class: "mono"}, candidate.target.sha),
+        available ? null : "No deployment targets are available to you for this run.",
+        el("a", {href: deploymentsPath(repo)}, "Clear selection")));
+    } else if (available) {
+      selection.replaceChildren(el("p", {class: "muted"},
+        "To start a deployment, open a successful branch run and select “View deployment options”."));
+    }
+    for (const env of environments) {
+      const active = deployments.find(d => d.id === env.current);
+      const card = el("section", {class: "card environment"},
+        el("h2", {}, env.name),
+        el("p", {class: "muted"}, env.approval ? "Requires a second person’s approval" : "No approval required"),
+        el("p", {}, env.current ? "Current deployment #" + env.current : "No current deployment"));
+      if (active) card.append(source(active));
+      if (repo.write && env.can_deploy && candidate) {
+        const label = env.approval ? "Request approval" : "Deploy";
+        const prompt = label + " for run #" + candidate.id + " (" + candidate.target.sha + ") to " + env.name + "?";
+        card.append(button(label, () => submit(prompt, "", {environment: env.name, run_id: candidate.id}), "primary"));
+      }
+      cards.append(card);
+    }
+    if (!environments.length) cards.append(el("p", {class: "muted"}, "No environments are configured."));
+    const list = el("ol", {class: "card runs"});
+    for (const item of deployments) {
+      const actions = el("div", {class: "row"});
+      const control = (key, label, cls) => {
+        if (!repo.write || !item["can_" + key]) return;
+        const prompt = key === "rollback" ?
+          "Roll back " + item.environment + " from deployment #" + item.id + " to #" + item.previous_id + "?" :
+          label + " deployment #" + item.id + " on " + item.environment + " (run #" + item.run_id + ", " + item.sha + ")?";
+        const action = button(label, () => submit(prompt, "/" + item.id + "/" + key, {}), cls);
+        action.setAttribute("aria-label", label + " · " + item.environment + " #" + item.id);
+        actions.append(action);
+      };
+      control("approve", "Approve", "primary");
+      control("reject", "Reject", "cancel");
+      control("rollback", "Roll back to #" + item.previous_id);
+      const state = {pending: "approval", success: "deployed"}[item.status] || item.status;
+      list.append(el("li", {class: "deployment"},
+        el("div", {}, el("div", {class: "row"},
+          badge(state), el("strong", {}, "#" + item.id + " · " + item.environment),
+          item.rollback_of ? "Rollback of #" + item.rollback_of : null),
+        source(item), timestamp(item.created)), actions));
+    }
+    if (!deployments.length) list.append(el("li", {class: "empty"},
+      pages.length ? "No older deployments." : "No deployments yet."));
+    page.textContent = "Page " + (pages.length + 1);
+    lastID = deployments.at(-1)?.id;
+    newer.hidden = !pages.length;
+    older.hidden = deployments.length < 50;
+    paging.hidden = newer.hidden && older.hidden;
+    const history = el("div", {class: "row heading spread"}, el("h2", {}, "Deployment history"), paging);
+    content.replaceChildren(cards, history, list);
+  }
+
+  function source(item) {
+    return el("div", {class: "refs"},
+      el("a", {href: runPath(repo, item.run_id)}, "Run #" + item.run_id), item.ref,
+      el("span", {class: "mono", title: item.sha}, item.sha.slice(0, 8)));
+  }
+
+  async function load(keepMessage = false, background = false, cursors = pages) {
+    if (signal.aborted || busy) return;
+    clearTimeout(timer);
+    const ticket = ++revision;
+    if (!background) lock(true);
+    if (!keepMessage) {
+      notice.textContent = "";
+      message.textContent = "";
+    }
+    try {
+      const suffix = cursors.length ? "?before=" + cursors.at(-1) : "";
+      const data = await api(path + suffix);
+      if (ticket !== revision) return;
+      const key = JSON.stringify(data);
+      if (key !== snapshot || cursors !== pages) {
+        pages = cursors;
+        draw(data);
+        snapshot = key;
+      }
+      if (data.deployments.some(d => ["pending", "running"].includes(d.status))) {
+        timer = setTimeout(() => load(true, true), 5000);
+      }
+    } catch (error) {
+      if (ticket === revision) report(error);
+    } finally {
+      if (!background) lock(false);
+    }
+  }
+
+  async function init() {
+    lock(true);
+    let hint = "";
+    try {
+      if (repo.write && /^\d+$/.test(runID)) {
+        const run = await api(endpoint(repo) + "/" + runID);
+        if (run.phase === "success" && !run.target.review) candidate = run;
+        else hint = "Only successful branch runs can be deployed.";
+      }
+    } catch (error) {
+      report(error);
+    }
+    message.textContent = hint;
+    lock(false);
+    load(true);
+  }
+  init();
 }
 
 start().catch(report);

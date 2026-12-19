@@ -80,14 +80,22 @@ class Console(unittest.TestCase):
         self.check_page("/runs/app/101?test=detail", 375)
         self.check_page("/runs/app/101?test=reader&job=%40runner")
         self.check_page("/runs/app/101?test=cancel")
+        self.check_page("/runs/app/101?test=title")
+        self.check_page("/runs/app/101?test=many", 375)
 
     def test_logs(self):
         self.check_page("/runs/app/101?test=logs", 375)
         self.check_page("/runs/app/101?test=live")
+        self.check_page("/runs/app/101?test=parts", 375)
 
     def test_results(self):
         self.check_page("/runs/app/101?test=tests&view=tests", 375)
         self.check_page("/runs/app/101?test=artifacts&view=artifacts", 375)
+
+    def test_deployments(self):
+        for scenario in ("deploy", "reader", "ineligible", "deploy-pages"):
+            with self.subTest(scenario=scenario):
+                self.check_page("/?repo=app&view=deployments&run=101&test=" + scenario, 375)
 
     def test_auth(self):
         self.check_page("/?test=auth", 390)
