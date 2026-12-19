@@ -4,6 +4,7 @@ mod archive;
 mod execution;
 pub(crate) mod jobs;
 pub(crate) mod logs;
+mod retention;
 pub(crate) mod web;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
