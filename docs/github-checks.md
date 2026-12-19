@@ -4,9 +4,9 @@ ZipCI reports commit statuses by default. To publish [GitHub check runs](https:/
 
 ## Setup
 
-1. Install the App on the trusted repository. Grant **Checks** read and write, **Contents** read for pushes, and **Pull requests** read if approved PRs are enabled. Set `https_fetch = true` to check out code with the same installation credential, or use a read-only SSH deploy key.
+1. Install the App on the trusted repository. Grant **Checks** read and write, **Contents** read for pushes, and **Pull requests** read if PRs are enabled. Set `https_fetch = true` to check out code with the same installation credential, or use a read-only SSH deploy key.
 2. Configure installation credentials in the private [repository configuration](github-integration.md). Choose one of the methods below. Use the numeric App ID for `checks_app_id`. The installation ID and OAuth client ID are separate identifiers.
-3. Configure the App’s webhook secret to match `secret_file`. Forward the signed JSON payload to `/github/{alias}` for the integrated server or `/github` for the standalone repository listener. Subscribe to pushes and, if enabled, PR reviews. GitHub sends [check rerun requests](https://docs.github.com/en/webhooks/webhook-events-and-payloads#check_run) to the App with Checks write access. A repository webhook alone cannot deliver that action. Use one delivery source per event.
+3. Configure the App’s webhook secret to match `secret_file`. Forward the signed JSON payload to `/github/{alias}` for the integrated server or `/github` for the standalone repository listener. Subscribe to pushes and, if enabled, PRs or PR reviews. GitHub sends [check rerun requests](https://docs.github.com/en/webhooks/webhook-events-and-payloads#check_run) to the App with Checks write access. A repository webhook alone cannot deliver that action. Use one delivery source per event.
 4. Restart the listener and verify a push check before changing required branch checks. Set the integrated server’s `public_url` to an HTTPS origin for links to authenticated ZipCI details.
 
 ### Automatic token renewal
@@ -21,7 +21,7 @@ app_private_key_file = "/etc/zipci/github-app.pem"
 
 Store the PEM in a protected directory outside checkouts and guest filesystems. It must be a regular file owned by the listener account, mode `0400` or `0600`, without links. Limit access carefully because the App key can authorize requests for other installations of the same App.
 
-ZipCI [signs a short-lived JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/obtaining-a-json-web-token-jwt-for-a-github-app) with OpenSSL. It [requests an installation token](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app) scoped to the configured repository with Checks write, Contents read and, when PR approvers are configured, Pull requests read. The token stays in memory. The next request within five minutes of expiry triggers renewal. Rotate the key atomically and restart the listener to force a fresh exchange.
+ZipCI [signs a short-lived JWT](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/obtaining-a-json-web-token-jwt-for-a-github-app) with OpenSSL. It [requests an installation token](https://docs.github.com/en/rest/apps/apps#create-an-installation-access-token-for-an-app) scoped to the configured repository with Checks write, Contents read and, when either PR policy is configured, Pull requests read. The token stays in memory. The next request within five minutes of expiry triggers renewal. Rotate the key atomically and restart the listener to force a fresh exchange.
 
 ### Externally managed installation token
 

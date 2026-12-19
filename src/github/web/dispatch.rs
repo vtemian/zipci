@@ -35,7 +35,10 @@ pub(super) async fn receive(
     let event = header("x-github-event")
         .ok_or(Code::BAD_REQUEST)?
         .to_owned();
-    if !matches!(event.as_str(), "push" | "pull_request_review" | "check_run") {
+    if !matches!(
+        event.as_str(),
+        "push" | "pull_request" | "pull_request_review" | "check_run"
+    ) {
         return Ok(Code::NO_CONTENT);
     }
     if !header("content-type").is_some_and(|s| {

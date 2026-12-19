@@ -159,7 +159,7 @@ impl Config {
         let (_, repo) = self.repo.split_once('/').context("missing repository")?;
         let mut body =
             json!({"repositories":[repo],"permissions":{"checks":"write","contents":"read"}});
-        if !self.approvers.is_empty() {
+        if !self.approvers.is_empty() || !self.trusted_pr_authors.is_empty() {
             body["permissions"]["pull_requests"] = "read".into()
         }
         let result = Self::request(

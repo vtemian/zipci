@@ -25,6 +25,7 @@ jobs = 2
 # profile = "/srv/zipci/bundle/profile.toml"
 # pipeline = "/etc/zipci/pipeline.toml"
 # approvers = [123456]
+# trusted_pr_authors = [789012]
 ```
 
 State is created with mode `0700`. Use distinct directories for different listeners. By default the runner reads the pipeline at the verified commit. Set `pipeline` to pin an administrator-managed file instead. All paths in the configuration must be absolute. The profile and optional pipeline must be regular files without group or other write access. Protect their owners and parent directories against replacement. Follow the [snapshot trust model](snapshots.md#trust-model) for the other bundle files.
@@ -39,9 +40,11 @@ Run this foreground command under a supervisor that terminates the whole service
 
 Forward only HTTPS `POST /github` through a TLS reverse proxy to the loopback address. Buffer requests, preserve the original bytes and signature headers, and supply one `Content-Length`. Limit bodies to 25 MiB. Chunked requests are rejected. Select JSON and **Pushes** in GitHub webhook settings.
 
-To allow PRs, set `approvers` to trusted numeric GitHub user IDs and also select [Pull request reviews](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request_review). Look up IDs with `gh api users/LOGIN --jq .id`. An approval authorizes **the entire reviewed commit**, including workflow changes. A submitted approval must name the current head of an open, non-draft, same-repository PR targeting the configured branch. Reviewers must trust all submitted code. Forks, ordinary PR events and reviews of earlier commits never start runs.
+To allow PRs, set `approvers` to trusted numeric GitHub user IDs and also select [Pull request reviews](https://docs.github.com/en/webhooks/webhook-events-and-payloads#pull_request_review). Look up IDs with `gh api users/LOGIN --jq .id`. An approval authorizes **the entire reviewed commit**, including workflow changes. A submitted approval must name the current head of an open, non-draft, same-repository PR targeting the configured branch. Reviewers must trust all submitted code. Forks and reviews of earlier commits never start runs.
 
-Each accepted delivery enters a local queue. ZipCI fetches only the configured branch or PR head from the configured repository and compares its tip with the signed SHA. For PRs it checks the live head and exact approval through GitHub before and after the fetch, then again after GitHub accepts the pending status. A failed check or inability to publish pending status prevents execution. If approval changes during publication, the runner closes the pending status with an error. Revocation after the final check requires manual cancellation.
+For automatic runs on trusted same-repository PRs, set `trusted_pr_authors` to numeric user IDs and subscribe to **Pull requests**. Only open, non-draft PRs targeting the configured branch qualify. ZipCI accepts `opened` and `synchronize` when the signed sender is also the allowlisted author. Each eligible head SHA starts once while retained. Use explicit review for other contributors and draft-to-ready transitions. Only grant automatic access to people you trust to run code on this worker. PRs cannot access push secrets or deployments.
+
+Each accepted delivery enters a local queue. ZipCI fetches only the configured branch or PR head from the configured repository and compares its tip with the signed SHA. For PRs it checks the live head and applicable author or approval through GitHub before and after the fetch, then again after GitHub accepts the pending status. A failed check or inability to publish pending status prevents execution. If approval changes during publication, the runner closes the pending status with an error. Revocation after the final check requires manual cancellation.
 
 ## Operate runs
 

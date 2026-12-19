@@ -37,7 +37,7 @@ const HELP: &str =
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 For App authentication replace token_file with checks_app_id, installation_id and app_private_key_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
-the configured branch. PRs require same-repo code and explicit approval of the SHA.
+the configured branch. PRs require same-repo code and a trusted review or explicit trusted_pr_authors opt-in.
 Logs accept --job NAME and --follow. History accepts --before ID or --id ID. Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again. Use rerun --failed to reuse verified successes.";
 const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
@@ -68,6 +68,8 @@ struct Config {
     jobs: Option<usize>,
     #[serde(default)]
     approvers: Vec<u64>,
+    #[serde(default)]
+    trusted_pr_authors: Vec<u64>,
 }
 
 fn private_meta(path: &Path) -> Result<fs::Metadata> {
@@ -121,8 +123,11 @@ impl Config {
             "jobs must be 1..64"
         );
         ensure!(
-            cfg.approvers.iter().all(|&id| id > 0),
-            "invalid approver ID"
+            cfg.approvers
+                .iter()
+                .chain(&cfg.trusted_pr_authors)
+                .all(|&id| id > 0),
+            "invalid trusted GitHub user ID"
         );
         cfg.validate_auth()?;
         for file in [&cfg.state, &cfg.secret_file]
@@ -182,6 +187,35 @@ impl Config {
                     review: None,
                 }
             }
+            "pull_request"
+                if !self.trusted_pr_authors.is_empty()
+                    && matches!(v["action"].as_str(), Some("opened" | "synchronize")) =>
+            {
+                let pr = &v["pull_request"];
+                let Some(author) = pr["user"]["id"].as_u64() else {
+                    return Ok(None);
+                };
+                let Some(number) = pr["number"].as_u64() else {
+                    return Ok(None);
+                };
+                let sha = pr["head"]["sha"].as_str().context("missing head")?;
+                if number == 0
+                    || !self.trusted_pr_authors.contains(&author)
+                    || v["sender"]["id"] != author
+                    || !self.pr_matches(pr, number, sha)
+                    || (v["action"] == "synchronize" && v["after"] != sha)
+                {
+                    return Ok(None);
+                }
+                Target {
+                    sha: sha.into(),
+                    review: Some(Review {
+                        number,
+                        id: None,
+                        author: Some(author),
+                    }),
+                }
+            }
             "pull_request_review" if v["action"] == "submitted" && !self.approvers.is_empty() => {
                 let pr = &v["pull_request"];
                 let n = pr["number"]
@@ -198,7 +232,11 @@ impl Config {
                 }
                 Target {
                     sha: sha.into(),
-                    review: Some(Review { number: n, id }),
+                    review: Some(Review {
+                        number: n,
+                        id: Some(id),
+                        author: None,
+                    }),
                 }
             }
             _ => return Ok(None),
@@ -219,7 +257,10 @@ impl Config {
 #[derive(Clone, Serialize, Deserialize)]
 struct Review {
     number: u64,
-    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<u64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Target {
@@ -480,7 +521,18 @@ impl Config {
             Err(_) => return 400,
         };
         self.update(|q| {
-            if q.seen(id, &digest) {
+            // The same PR head can arrive via multiple webhook deliveries.
+            // Retrying that revision requires an explicit control action.
+            let repeat = target.review.as_ref().is_some_and(|pr| {
+                pr.author.is_some()
+                    && q.runs.iter().any(|r| {
+                        r.target.sha == target.sha
+                            && r.target.review.as_ref().is_some_and(|prior| {
+                                prior.number == pr.number && prior.author == pr.author
+                            })
+                    })
+            });
+            if repeat || q.seen(id, &digest) {
                 return Ok(204);
             }
             q.add(target, Some(id.into()), Some(digest), None)?;
@@ -639,8 +691,16 @@ impl Config {
         if !self.pr_matches(&current, pr.number, &target.sha) {
             return Ok(false);
         }
-        let review = self.api(&format!("pulls/{}/reviews/{}", pr.number, pr.id), None)?;
-        Ok(self.approved(&review, pr.id, &target.sha))
+        match (pr.id, pr.author) {
+            (Some(id), None) => {
+                let review = self.api(&format!("pulls/{}/reviews/{id}", pr.number), None)?;
+                Ok(self.approved(&review, id, &target.sha))
+            }
+            (None, Some(author)) => {
+                Ok(self.trusted_pr_authors.contains(&author) && current["user"]["id"] == author)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn cancelled(&self, id: u64) -> Result<bool> {
@@ -1024,7 +1084,7 @@ impl Config {
             .spawn(move || runner.worker())?;
         let wake = worker.thread().clone();
         let rx = hook::Receiver::new(
-            &["push", "pull_request_review", "check_run"],
+            &["push", "pull_request", "pull_request_review", "check_run"],
             secret,
             move |event, id, tag, body| {
                 let code = cfg.enqueue(event, id, tag, body);

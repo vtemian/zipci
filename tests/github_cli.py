@@ -433,6 +433,7 @@ write=["demo"]
         assert statuses[before:] == [("zipci/push", "error")]
         assert (root / "fetches").read_bytes() == fetches
 
+        base_config = config.read_text()
         # Change only a throwaway policy file. A real KVM profile is immutable.
         if not kvm_profile:
             with listener() as port:
@@ -509,6 +510,28 @@ write=["demo"]
                 # A nearly expired token refreshes and the new token is reused.
                 assert len(issued) == 2
                 assert all(secret not in ledger.read_text() for secret in issued)
+        # Automatic PRs require the signed sender and the current author to agree.
+        issued.clear()
+        (root / "minted").unlink(missing_ok=True)
+        config.write_text(base_config + "trusted_pr_authors=[88]\n")
+        pr["user"] = {"id": 88}
+        auto = dict(action="opened", repository=identity, pull_request=pr, sender={"id": 88})
+        next_id = len(cli("list")["runs"]) + 1
+        with listener(web=True) as port:
+            send(dict(auto, sender={"id": 42}), 204, "pull_request")
+            for bad in [dict(pr, user={"id": 89}), dict(pr, draft=True),
+                        dict(pr, head=dict(sha=sha, repo={"full_name": "fork/app"}))]:
+                send(dict(auto, pull_request=bad), 204, "pull_request")
+            send(dict(auto, action="synchronize", after="b"*40), 204, "pull_request")
+            send(auto, 202, "pull_request")
+            send(dict(auto, action="synchronize", after=sha), 204, "pull_request")
+            phase(next_id, "success" if kvm_profile else "failure")
+            assert cli("history", "--id", next_id)["target"]["review"]["author"] == 88
+        config.write_text(base_config)
+        with listener() as port:
+            cli("rerun", "--id", next_id)
+            phase(next_id + 1, "stale", sent=False)
+            send(auto, 204, "pull_request")
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
     for path in [state / "runs.json", *state.glob("run-*.log")]:
