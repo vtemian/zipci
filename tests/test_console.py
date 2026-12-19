@@ -6,11 +6,16 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-CHROME = os.getenv("CHROME") or shutil.which("chromium") or shutil.which("google-chrome") or (
-    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+CHROME = (
+    os.getenv("CHROME")
+    or shutil.which("google-chrome")
+    or shutil.which("google-chrome-stable")
+    or shutil.which("chromium")
+    or "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
 )
 
 
@@ -52,15 +57,22 @@ class Console(unittest.TestCase):
             server.done = threading.Event()
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
-                with subprocess.Popen([
+                with tempfile.TemporaryFile() as errors, subprocess.Popen([
                     CHROME, "--headless", "--no-first-run", "--disable-background-networking",
                     "--disable-gpu", "--disable-component-update",
                     "--disable-extensions", "--user-data-dir=" + profile,
                     "--window-size=%d,900" % width,
                     "http://127.0.0.1:%s%s" % (server.server_port, path)
-                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as browser:
+                ], stdout=subprocess.DEVNULL, stderr=errors) as browser:
                     try:
-                        self.assertTrue(server.done.wait(15), "No browser verdict for " + path)
+                        deadline = time.monotonic() + 15
+                        while not server.done.wait(0.1):
+                            code = browser.poll()
+                            if code is not None or time.monotonic() >= deadline:
+                                reason = "timed out" if code is None else f"exited with {code}"
+                                errors.seek(max(0, errors.tell() - 2048))
+                                detail = errors.read(2048).decode(errors="replace")
+                                self.fail(f"{CHROME} {reason} before a verdict for {path}\n{detail}")
                         self.assertEqual(server.verdict, "passed")
                     finally:
                         if browser.poll() is None:
