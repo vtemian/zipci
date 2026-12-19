@@ -2,6 +2,8 @@
 
 Run the Rust and Python tests from a clean checkout at the intended commit. Keep the Cargo version, release tag, package versions and client/worker versions aligned. Review all release inputs, including the files in the release script's allowlist.
 
+The server embeds the HTML, JavaScript and CSS from `web/` at compile time. Rebuild binaries after changing the console. The release archives and static Debian packages include the console, client API, results and deployment guides under `docs/`.
+
 ## Build binaries
 
 The following Bash example uses a macOS build host, Xcode command line tools, rustup, Zig and cargo-zigbuild. Install the four targets with rustup. Seed Cargo's cache with `cargo fetch --locked` before building offline. Use the same toolchain for both roles. The release script packages existing executables deterministically. Compiler and linker versions can affect the binaries.

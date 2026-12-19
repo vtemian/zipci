@@ -15,8 +15,9 @@ MAC = "aarch64-apple-darwin"
 LINUX = "x86_64-unknown-linux-musl"
 FILES = {
     "LICENSE", "THIRD-PARTY-NOTICES", "README.md", "Cargo.toml", "zipci.toml",
-    "docs/benchmarks.md", "docs/caching.md", "docs/first-worker.md", "docs/github.md", "docs/install.md",
-    "docs/pipelines.md", "docs/releases.md", "docs/snapshots.md", "docs/workers.md",
+    "docs/benchmarks.md", "docs/caching.md", "docs/client-api.md", "docs/console.md",
+    "docs/deployments.md", "docs/first-worker.md", "docs/github.md", "docs/github-integration.md",
+    "docs/install.md", "docs/pipelines.md", "docs/releases.md", "docs/results.md", "docs/snapshots.md", "docs/workers.md",
     "skills/zipci/SKILL.md",
     "examples/shared-fixtures/zipci.toml",
     "scripts/init", "scripts/snapshot.py", "scripts/dependency_snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",
@@ -76,6 +77,12 @@ class ReleaseTest(unittest.TestCase):
         else:
             self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout
+
+    def test_allowlisted_release_inputs_exist(self):
+        for name in FILES - {"THIRD-PARTY-NOTICES"}:
+            with self.subTest(name=name):
+                path = TOOL.parents[1] / name
+                self.assertTrue(path.is_file() and not path.is_symlink())
 
     def test_exact_contents_determinism_and_checksums(self):
         specs = [f"{name}={name}" for name in self.sources]
