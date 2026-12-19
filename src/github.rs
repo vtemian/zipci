@@ -3,6 +3,7 @@
 mod archive;
 mod auth;
 mod checks;
+mod delivery;
 mod execution;
 pub(crate) mod jobs;
 pub(crate) mod logs;
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env,
     fs::{self, File},
     io::{Read, Write},
@@ -484,20 +485,12 @@ impl Config {
             .map(|r| r.id)
             .collect();
         let result = change(&mut ledger)?;
-        let mut retired = vec![];
         for r in &mut ledger.runs {
             if !r.phase.active() && active.contains(&r.id) {
                 r.finished = Some(archive::now()?);
             }
         }
-        while ledger.runs.len() > HISTORY {
-            let i = ledger
-                .runs
-                .iter()
-                .position(|r| !r.phase.active())
-                .context("queue full")?;
-            retired.push(ledger.runs.remove(i).id);
-        }
+        let retired = ledger.retire()?;
         let bytes = serde_json::to_vec(&ledger)?;
         if before != bytes || !file.exists() {
             let mut tmp = tempfile::NamedTempFile::new_in(&self.state)?;
@@ -978,31 +971,13 @@ impl Config {
             q.discard_superseded();
             Ok(())
         })?;
-        let mut delayed = BTreeMap::new();
+        let mut schedule = delivery::Schedule::default();
         let mut maintenance = Instant::now() + Duration::from_secs(5);
         while !STOP.load(Ordering::Relaxed) {
             if Instant::now() >= maintenance {
                 maintenance = retention::tick(self);
             }
-            let now = Instant::now();
-            delayed.retain(|_, until| now < *until);
-            let item = self.update(|q| {
-                if let Some(r) = q.runs.iter_mut().find(|r| r.phase == Phase::Queued) {
-                    r.phase = Phase::Running;
-                    r.started = Some(archive::now()?);
-                    r.check = self
-                        .checks_app_id
-                        .map(|app| checks::Check::new(r.id, app))
-                        .transpose()?;
-                    return Ok(Some(r.clone()));
-                }
-                // Prefer queued work. Retry only statuses, never the job.
-                Ok(q.runs
-                    .iter()
-                    .rev()
-                    .find(|r| r.status_pending && !delayed.contains_key(&r.id))
-                    .cloned())
-            })?;
+            let item = self.update(|q| schedule.pick(q, self.checks_app_id))?;
             let Some(mut r) = item else {
                 // Webhook acceptance unparks this thread immediately. Local
                 // reruns arrive through the ledger from a separate process.
@@ -1036,16 +1011,13 @@ impl Config {
             }
             if self.post(&r) {
                 self.update(|q| {
-                    // Local rerun/cancel traffic can retire terminal records
-                    // while a request is in flight.
-                    if let Some(stored) = q.runs.iter_mut().find(|run| run.id == r.id) {
-                        stored.status_sent = true;
-                        stored.status_pending = false;
-                    }
+                    let stored = q.get(r.id)?;
+                    stored.status_sent = true;
+                    stored.status_pending = false;
                     Ok(())
                 })?;
             } else {
-                delayed.insert(r.id, Instant::now() + Duration::from_secs(60));
+                schedule.defer(r.id);
             }
         }
         Ok(())
