@@ -34,6 +34,10 @@ struct User {
     read: BTreeSet<String>,
     #[serde(default)]
     write: BTreeSet<String>,
+    #[serde(default)]
+    deploy: BTreeSet<String>,
+    #[serde(default)]
+    approve: BTreeSet<String>,
 }
 struct Pending {
     expires: Instant,
@@ -60,13 +64,21 @@ pub(super) fn configure(cfg: Settings, base: Option<&str>, aliases: &[&String]) 
     let mut users = BTreeMap::new();
     for u in cfg.users {
         ensure!(
-            u.id > 0 && u.read.iter().chain(&u.write).all(|a| aliases.contains(&a)),
+            u.id > 0
+                && u.read
+                    .iter()
+                    .chain(&u.write)
+                    .chain(&u.deploy)
+                    .chain(&u.approve)
+                    .all(|a| aliases.contains(&a)),
             "invalid GitHub user grant"
         );
         let grant = Grant {
             file: format!("github:{}", u.id).into(),
             read: u.read,
             write: u.write,
+            deploy: u.deploy,
+            approve: u.approve,
         };
         ensure!(users.insert(u.id, grant).is_none(), "duplicate GitHub user");
     }

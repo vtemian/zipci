@@ -1,0 +1,62 @@
+# Deploy a successful push
+
+Deployments are opt-in. The server selects a revision from a successful push run on the repository’s configured branch. Pull request runs are ineligible. A deployment request names an environment and run ID. The operator controls the executable, and the server supplies the recorded SHA and ref.
+
+## Configure an environment
+
+Add entries to the private config used by `zipci server start`. This example uses the repository alias `app` from the server’s `[repos]` table and two separate API credentials.
+
+```toml
+[[environments]]
+repo = "app"
+name = "production"
+command = "/opt/zipci/bin/release"
+timeout_secs = 600
+
+[[tokens]]
+file = "/etc/zipci/requester.token"
+write = ["app"]
+deploy = ["app"]
+
+[[tokens]]
+file = "/etc/zipci/reviewer.token"
+write = ["app"]
+approve = ["app"]
+```
+
+The same permission lists also work on each `[[github.users]]` entry. Each numeric GitHub ID or token file identifies one principal. Assign the credentials to different people. Requests and rollbacks require repository write access and `deploy`. Approvals and rejections require write access and `approve`. The requester cannot approve or reject their own request, including from another session using that credential.
+
+Approval is required by default. Only an environment named `test` permits `approval = false` for immediate execution on request. Environments serialize pending and running work independently within each repository.
+
+## Implement the command
+
+Use an absolute path in a trusted, operator-managed directory outside all checkouts. The executable must be a regular file owned by root or the service account, with no group or public write permission and no setuid or setgid bits. Install a dedicated foreground program that accepts these arguments.
+
+```text
+--repo example/app --environment production --deployment-id 17 --run-id 418
+--sha 94635dac12ffaf810f16278e9033b0157bf5e9d2 --ref refs/heads/main
+```
+
+ZipCI invokes the program directly from `/` with only `PATH=/usr/bin:/bin` in the environment. Standard input, output and error point to the null device. Keep any credentials and operational logs in protected, operator-managed locations. Select the release by its immutable SHA and verify its provenance. Avoid executing repository code or loading job-provided scripts in the privileged command.
+
+Return zero after confirming the rollout. A nonzero exit, spawn error or timeout records failure. The default timeout is 600 seconds, configurable from 1 to 3,600. ZipCI kills the command’s process group on timeout. Keep all work in that group, wait for children, and preserve the inherited lock descriptor. Make the command idempotent for a given repository and deployment ID.
+
+## Request, approve and roll back
+
+All endpoints are relative to `/api/repos/{alias}/deployments`. Use an authenticated session or bearer token. POST requests require `Content-Type: application/json` and `X-ZipCI-Request: 1`.
+
+| Request | JSON body | Result |
+| --- | --- | --- |
+| GET the collection | — | Configured environments and the latest 50 deployments. Use `?before=17` for earlier records. |
+| POST to the collection | `{"environment":"production","run_id":418}` | A pending request, or a running deployment for an automatically approved test environment. |
+| POST `/{id}/approve` | `{}` | Start the approved command. |
+| POST `/{id}/reject` | `{}` | Close the request without running the command. |
+| POST `/{id}/rollback` | `{}` | Request the previous successful revision of the current deployment, subject to the same approval policy. |
+
+The response to each POST is a deployment record. Poll the collection for completion. An environment’s `current` is the latest successful deployment ID. The current record’s `previous_id` identifies the rollback target. The new record’s `rollback_of` identifies the deployment being reversed. A stale rollback request or a conflicting change returns HTTP 409.
+
+## Recovery
+
+History is stored in each repository’s private `history.sqlite3`. One deployment-enabled service can hold that repository’s `deploy.lock` at a time. If the service dies while a foreground command is still running, that command retains the lock until it exits. Check for remaining commands before restarting. Never remove the lock file to bypass a live lock.
+
+A restart marks pending and running records `interrupted` and preserves the last recorded success. The external rollout may have completed before ZipCI could save its result. Check the actual environment and reconcile any change before submitting another request. ZipCI never automatically replays interrupted work.

@@ -1,4 +1,5 @@
 //! Loopback API. Repository aliases are operator-defined, never filesystem paths.
+mod deploy;
 mod dispatch;
 mod oauth;
 mod results;
@@ -32,6 +33,10 @@ struct Grant {
     read: BTreeSet<String>,
     #[serde(default)]
     write: BTreeSet<String>,
+    #[serde(default)]
+    deploy: BTreeSet<String>,
+    #[serde(default)]
+    approve: BTreeSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -44,11 +49,14 @@ struct Settings {
     #[serde(default)]
     tokens: Vec<Grant>,
     github: Option<oauth::Settings>,
+    #[serde(default)]
+    environments: Vec<deploy::Environment>,
 }
 
 struct Server {
     oauth: Option<Arc<oauth::OAuth>>,
     secrets: BTreeMap<String, Vec<u8>>,
+    deployments: BTreeMap<String, Arc<deploy::Project>>,
     sessions: session::Sessions,
     public_url: Option<String>,
     repos: BTreeMap<String, Arc<Config>>,
@@ -101,6 +109,8 @@ impl Server {
                     .read
                     .iter()
                     .chain(&grant.write)
+                    .chain(&grant.deploy)
+                    .chain(&grant.approve)
                     .all(|a| repos.contains_key(a)),
                 "unknown repository in token permissions"
             );
@@ -150,6 +160,7 @@ impl Server {
         Ok(Self {
             oauth,
             secrets,
+            deployments: deploy::load(cfg.environments, &repos)?,
             repos,
             tokens,
             public_url: cfg.public_url,
@@ -348,6 +359,14 @@ async fn index() -> axum::response::Html<&'static str> {
 fn routes(app: App) -> Router {
     Router::new()
         .route("/api/repos", get(projects))
+        .route(
+            "/api/repos/{alias}/deployments",
+            get(deploy::history).post(deploy::request),
+        )
+        .route(
+            "/api/repos/{alias}/deployments/{id}/{action}",
+            post(deploy::action),
+        )
         .route("/api/repos/{alias}/runs", get(history))
         .route("/api/repos/{alias}/runs/{id}", get(detail))
         .route("/api/repos/{alias}/runs/{id}/{action}", post(control))
