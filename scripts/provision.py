@@ -16,7 +16,7 @@ import tempfile
 ROOT = Path("/srv/zipci")
 FC = "https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz"
 KERNEL = "https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.14/x86_64/vmlinux-6.1.155"
-# Pin a compatible static v1 guest independently of the host release.
+# Legacy pin used only by the separate project environment builder.
 GUEST = "https://github.com/vtemian/zipci/releases/download/v0.1.0/zipci-0.1.0-x86_64-unknown-linux-musl.tar.gz"
 FC_SHA = "b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba"
 KERNEL_SHA = "e41c7048bd2475e7e788153823fcb9166a7e0b78c4c443bd6446d015fa735f53"
@@ -48,7 +48,8 @@ def host_tools():
     tools = {"git": "/usr/bin/git", "curl": "/usr/bin/curl", "ca-certificates": "/etc/ssl/certs/ca-certificates.crt",
              "busybox-static": "/usr/bin/busybox", "e2fsprogs": "/usr/sbin/debugfs",
              "passwd": "/usr/sbin/usermod", "bash": "/bin/bash",
-             "libtinfo6": "/lib/x86_64-linux-gnu/libtinfo.so.6"}
+             "libtinfo6": "/lib/x86_64-linux-gnu/libtinfo.so.6",
+             "libgcc-s1": "/lib/x86_64-linux-gnu/libgcc_s.so.1"}
     missing = {pkg for pkg, path in tools.items() if not Path(path).is_file()}
     if not Path("/usr/sbin/mkfs.ext4").is_file():
         missing.add("e2fsprogs")
@@ -119,12 +120,10 @@ def extract(archive, member, output, sha):
 
 
 def inputs(user, path):
-    announce("Verifying Firecracker, Linux and the static guest")
+    announce("Verifying Firecracker and Linux")
     download(user, FC, path / "fc.tgz", "1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd")
     download(user, KERNEL, path / "kernel", KERNEL_SHA)
-    download(user, GUEST, path / "guest.tgz", "e9d55493e4224798940912aab8d02680556418093bdf498e4fae02c7084ca0df")
     extract(path / "fc.tgz", "release-v1.18.0-x86_64/firecracker-v1.18.0-x86_64", path / "fc", FC_SHA)
-    extract(path / "guest.tgz", "zipci-0.1.0-x86_64-unknown-linux-musl/zipci", path / "guest", GUEST_SHA)
 
 
 def secure_dir(path):
@@ -167,6 +166,13 @@ def seal(path, uid, directory=False, executable=False):
         os.close(fd)
 
 
+def verify_inputs(bundle, guest_sha):
+    require(digest(bundle / "binary") == FC_SHA and digest(bundle / "kernel") == KERNEL_SHA,
+            "snapshot inputs changed during setup")
+    recorded = json.loads((bundle / "inputs.json").read_bytes())
+    require(recorded.get("guest") == guest_sha, "snapshot guest does not match the setup executable")
+
+
 def build(user, dest):
     # A v1.18 snapshot refers to its permanent, absolute read-only disk.
     # Only the small bundle directory is renamed during publication.
@@ -179,12 +185,14 @@ def build(user, dest):
             inputs(user, files)
             files.chmod(0o711)
             busybox = Path("/usr/bin/busybox")
+            # setup-server defaults to its own executable. Pin its bytes before
+            # launching the worker and check the sealed input record afterwards.
+            guest_sha = digest(Path(sys.argv[1]))
             announce("Creating the snapshot as " + user.pw_name)
             os.chown(stage, user.pw_uid, user.pw_gid)
             report = cli(user, "setup-server", "--output", base, "--fixed-root", "--ubuntu-bash",
                          "--firecracker", files / "fc", "--firecracker-sha256", FC_SHA,
                          "--kernel", files / "kernel", "--kernel-sha256", KERNEL_SHA,
-                         "--guest", files / "guest", "--guest-sha256", GUEST_SHA,
                          "--busybox", busybox, "--busybox-sha256", digest(busybox))
         for path in (stage, base, bundle):
             seal(path, user.pw_uid, directory=True)
@@ -198,8 +206,7 @@ def build(user, dest):
         seal(base / "rootfs", user.pw_uid)
         for name in members:
             seal(bundle / name, user.pw_uid, executable=name == "binary")
-        require(digest(bundle / "binary") == FC_SHA and digest(bundle / "kernel") == KERNEL_SHA,
-                "snapshot inputs changed during setup")
+        verify_inputs(bundle, guest_sha)
         identity = report["id"]
         require(len(identity) == 64 and all(c in "0123456789abcdef" for c in identity), "invalid snapshot ID")
         expected = (f'id = "{identity}"\nfirecracker = "binary"\nsnapshot = "state"\n'
