@@ -1,4 +1,5 @@
 //! Loopback API. Repository aliases are operator-defined, never filesystem paths.
+mod session;
 use super::{Config, archive, logs, private_meta};
 use crate::hook;
 use anyhow::{Result, ensure};
@@ -8,7 +9,7 @@ use axum::{
     http::StatusCode as Code,
     middleware::{self, Next},
     response::Response,
-    routing::get,
+    routing::{get, post},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -33,12 +34,15 @@ struct Grant {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Settings {
+    public_url: Option<String>,
     listen: String,
     repos: BTreeMap<String, PathBuf>,
     tokens: Vec<Grant>,
 }
 
 struct Server {
+    sessions: session::Sessions,
+    public_url: Option<String>,
     repos: BTreeMap<String, Arc<Config>>,
     tokens: BTreeMap<Vec<u8>, Grant>,
 }
@@ -99,22 +103,48 @@ impl Server {
             !tokens.is_empty() && !repos.is_empty(),
             "configure repositories and access"
         );
-        Ok(Self { repos, tokens })
+        if let Some(url) = &cfg.public_url {
+            let uri = url.parse::<axum::http::Uri>()?;
+            ensure!(
+                uri.scheme_str() == Some("https")
+                    && uri.authority().is_some_and(|a| !a.as_str().contains('@'))
+                    && uri.path() == "/"
+                    && uri.query().is_none()
+                    && !url.ends_with('/')
+                    && !url.contains(['#', '\\']),
+                "public_url must be an HTTPS origin without a trailing slash"
+            );
+        }
+        Ok(Self {
+            repos,
+            tokens,
+            public_url: cfg.public_url,
+            sessions: session::Sessions::default(),
+        })
     }
 }
 
 async fn require(State(app): State<App>, mut req: Request, next: Next) -> Http<Response> {
-    let token = req
-        .headers()
-        .get("authorization")
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .ok_or(Code::UNAUTHORIZED)?;
-    let user = app
-        .tokens
-        .get(Sha256::digest(token).as_slice())
-        .ok_or(Code::UNAUTHORIZED)?;
-    req.extensions_mut().insert(user.clone());
+    let user = app.authenticate(req.headers())?;
+    req.extensions_mut().insert(user);
+    Ok(next.run(req).await)
+}
+
+// Require a non-simple request header on all mutations. No cross-origin
+// preflights are served, even on the unauthenticated sign-in endpoint.
+async fn browser(req: Request, next: Next) -> Http<Response> {
+    if req.method() == "POST"
+        && (req
+            .headers()
+            .get("x-zipci-request")
+            .is_none_or(|v| v != "1")
+            || req
+                .headers()
+                .get("sec-fetch-site")
+                .is_some_and(|v| v != "same-origin" && v != "none"))
+    {
+        return Err(Code::FORBIDDEN);
+    }
     let mut res = next.run(req).await;
     res.headers_mut()
         .insert("cache-control", "private, no-store".parse().unwrap());
@@ -189,6 +219,11 @@ fn routes(app: App) -> Router {
         .route("/api/repos/{alias}/runs/{id}", get(detail))
         .route("/api/repos/{alias}/runs/{id}/logs", get(output))
         .route_layer(middleware::from_fn_with_state(app.clone(), require))
+        .route("/auth/providers", get(session::providers))
+        .route("/auth/token", post(session::token))
+        .route("/auth/logout", post(session::logout))
+        .layer(axum::extract::DefaultBodyLimit::max(16384))
+        .layer(middleware::from_fn(browser))
         .with_state(app)
 }
 
