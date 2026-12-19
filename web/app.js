@@ -770,7 +770,8 @@ function artifactRow(repo, id, job, record) {
 }
 
 const deploymentStates = {
-  rejected: ["Rejected", "−"], interrupted: ["Interrupted", "!"],
+  rejected: ["Rejected", "−"], interrupted: ["Never started", "−"],
+  uncertain: ["Needs verification", "!"], unchanged: ["Unchanged", "−"],
   approval: ["Awaiting approval", "◷"], deployed: ["Deployed", "✓"]
 };
 
@@ -824,6 +825,30 @@ function showDeployments(repo) {
     }
   }
 
+  function recovery(card, env) {
+    const item = env.uncertain;
+    card.append(badge("uncertain"),
+      el("strong", {}, "Current deployment unknown"),
+      el("p", {}, "Deployments and rollbacks are paused. Check deployment #" + item.id +
+        " against the live environment and release history."),
+      source(item, true),
+      el("p", {class: "muted"}, item.previous_id ?
+        "Previous confirmed deployment #" + item.previous_id : "No earlier confirmed deployment"));
+    if (!repo.write || !item.can_reconcile) {
+      card.append(el("p", {}, "An approver other than the requester must confirm the outcome."));
+      return;
+    }
+    function decision(applied) {
+      const outcome = applied ? "took effect" : "left the environment unchanged";
+      const prompt = "Have you verified that deployment #" + item.id + " (" + item.sha + ") on " +
+        env.name + " " + outcome + "? This records your decision without running a command.";
+      const suffix = "/" + item.id + (applied ? "/confirm-applied" : "/confirm-unchanged");
+      return button(applied ? "Confirm applied" : "Confirm unchanged", () => submit(prompt, suffix, {}));
+    }
+    card.append(el("p", {}, "Confirm only a verified outcome. If in doubt, leave the environment paused."),
+      el("div", {class: "row"}, decision(true), decision(false)));
+  }
+
   function draw({environments, deployments}) {
     const cards = el("div", {class: "environments"});
     const available = repo.write && environments.some(e => e.can_deploy);
@@ -841,8 +866,13 @@ function showDeployments(repo) {
     }
     for (const env of environments) {
       const active = deployments.find(d => d.id === env.current);
-      const card = el("section", {class: "card environment"},
-        el("h2", {}, env.name),
+      const card = el("section", {class: "card environment"}, el("h2", {}, env.name));
+      cards.append(card);
+      if (env.uncertain) {
+        recovery(card, env);
+        continue;
+      }
+      card.append(
         el("p", {class: "muted"}, env.approval ? "Requires a second person’s approval" : "No approval required"),
         el("p", {}, env.current ? "Current deployment #" + env.current : "No current deployment"));
       if (active) card.append(source(active));
@@ -851,7 +881,6 @@ function showDeployments(repo) {
         const prompt = label + " for run #" + candidate.id + " (" + candidate.target.sha + ") to " + env.name + "?";
         card.append(button(label, () => submit(prompt, "", {environment: env.name, run_id: candidate.id}), "primary"));
       }
-      cards.append(card);
     }
     if (!environments.length) cards.append(el("p", {class: "muted"}, "No environments are configured."));
     const list = el("ol", {class: "card runs"});
@@ -874,7 +903,9 @@ function showDeployments(repo) {
         el("div", {}, el("div", {class: "row"},
           badge(state), el("strong", {}, "#" + item.id + " · " + item.environment),
           item.rollback_of ? "Rollback of #" + item.rollback_of : null),
-        source(item), timestamp(item.created)), actions));
+        source(item), timestamp(item.created),
+        item.reconciled ? el("div", {class: "refs"}, "Outcome confirmed", timestamp(item.reconciled)) : null),
+      actions));
     }
     if (!deployments.length) list.append(el("li", {class: "empty"},
       pages.length ? "No older deployments." : "No deployments yet."));
@@ -887,10 +918,10 @@ function showDeployments(repo) {
     content.replaceChildren(cards, history, list);
   }
 
-  function source(item) {
+  function source(item, full = false) {
     return el("div", {class: "refs"},
       el("a", {href: runPath(repo, item.run_id)}, "Run #" + item.run_id), item.ref,
-      el("span", {class: "mono", title: item.sha}, item.sha.slice(0, 8)));
+      el("span", {class: "mono", title: item.sha}, full ? item.sha : item.sha.slice(0, 8)));
   }
 
   async function load(keepMessage = false, background = false, cursors = pages) {

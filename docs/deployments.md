@@ -65,8 +65,8 @@ A restart closes an unapproved request as `interrupted`. No command ran, so the 
 
 While any release is uncertain, the environment returns `current` as `null` and blocks new releases and rollbacks. The `uncertain` field includes the deployment to check, even on older history pages. Other environments remain available.
 
-1. Check the live revision and the release system’s audit trail against the deployment ID, run ID and full SHA. If the result is partial or ambiguous, keep the environment blocked until you can establish a known state.
-2. A person other than the requester with repository `write` and `approve` must confirm the outcome, even for an automatic test deployment. Use `confirm-applied` for a verified rollout or `confirm-unchanged` if the previous state remained in place. Neither action runs the command.
+1. Open **Deployments** in the console and find **Needs verification**. Check the live revision and the release system’s audit trail against the deployment ID, run ID and full SHA. If the result is partial or ambiguous, keep the environment blocked until you can establish a known state.
+2. A person other than the requester with repository `write` and `approve` must confirm the outcome, even for an automatic test deployment. Choose **Confirm applied** for a verified rollout or **Confirm unchanged** if the previous state remained in place. Neither action runs the command.
 3. Refresh the collection. ZipCI records the approver’s principal, outcome and reconciliation time. The deployment shows `reconciled` in Unix seconds and status `success` or `unchanged`. A second confirmation returns HTTP 409.
 
 On upgrade, older interrupted releases with a start time also require reconciliation. Verify those in chronological order using the release history. ZipCI rebuilds the rollback target from confirmed successes, including any recovered deployment that took effect before a later recorded success.

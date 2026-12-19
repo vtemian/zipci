@@ -187,7 +187,7 @@ summary { cursor: pointer; color: var(--link); font-weight: 540 }
 .deployment + .deployment { border-top: 1px solid var(--border) }
 .deployment time { font-size: 13px }
 [data-state=deployed] { color: var(--action) }
-[data-state=interrupted], [data-state=rejected] { color: var(--danger) }
+[data-state=uncertain], [data-state=interrupted], [data-state=rejected] { color: var(--danger) }
 [data-state=approval] { color: var(--link) }
 
 .setup { max-width: 760px; display: grid; gap: 12px; margin: 24px auto; padding: clamp(16px, 3vw, 28px) }
