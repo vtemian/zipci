@@ -324,7 +324,13 @@ impl Run<'_> {
             Some(w) => w
                 .bind(first.job.profile.as_deref(), executor.identity())
                 .execute(cmd, timeout, out, &mut send)?,
-            None => executor.execute(cmd, timeout, out, &mut |s| send(s))?,
+            None => executor.execute(
+                cmd,
+                timeout,
+                out,
+                &mut |s| send(s),
+                &mut crate::live::Output::Off,
+            )?,
         };
         ensure!(
             reply.code == 0,

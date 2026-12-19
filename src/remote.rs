@@ -153,6 +153,7 @@ fn serve(
             Some(batch) => batch.relay(guest),
             None => relay(input, guest),
         },
+        &mut crate::live::Output::Off,
     )?;
     let success = reply.code == 0;
     wire::send(output, &Response::Reply(reply))?;

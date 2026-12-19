@@ -1,4 +1,7 @@
-use crate::wire::{self, Reply, Request};
+use crate::{
+    live,
+    wire::{self, Reply, Request},
+};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -21,6 +24,8 @@ struct VmRequest {
     request: Request,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     benchmark: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,6 +107,7 @@ pub trait Executor: Sync {
         timeout: Duration,
         out: &Path,
         send_inputs: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
+        logs: &mut live::Output,
     ) -> Result<Reply>;
 }
 
@@ -279,6 +285,7 @@ impl Executor for Profile {
         timeout: Duration,
         out: &Path,
         send_inputs: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
+        logs: &mut live::Output,
     ) -> Result<Reply> {
         let start = Instant::now();
         let setup_started = start;
@@ -384,10 +391,11 @@ impl Executor for Profile {
                             command: command.into(),
                         },
                         benchmark: crate::benchmark::enabled(),
+                        live: (logs.count() > 0).then_some(logs.count()),
                     },
                 )?;
                 send_inputs(&mut s)?;
-                let VmReply { reply, timings } = wire::recv(&mut s)?;
+                let VmReply { reply, timings } = logs.receive(&mut s)?;
                 if let Some(t) = timings {
                     crate::benchmark::record_guest(t);
                 }
@@ -557,7 +565,11 @@ fn source_drive() -> Result<File> {
 
 #[cfg(any(target_os = "linux", test))]
 fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
-    let VmRequest { request, benchmark } = wire::recv(s)?;
+    let VmRequest {
+        request,
+        benchmark,
+        live,
+    } = wire::recv(s)?;
     ensure!(
         request.version == wire::VERSION,
         "guest protocol version mismatch"
@@ -573,8 +585,10 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     crate::source_disk::receive(s, tmp.path(), source_drive, timings.as_mut())?;
     let log_path = tmp.path().join("job.log");
     let log = File::create(&log_path)?;
+    let streaming = live == Some(1);
+    let reader = streaming.then(|| File::open(&log_path)).transpose()?;
     let start = Instant::now();
-    let status = Command::new("/bin/sh")
+    let mut child = Command::new("/bin/sh")
         .arg("-ec")
         .arg(request.command)
         .env_clear()
@@ -587,7 +601,12 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log)
-        .status()?;
+        .spawn()?;
+    let status = if let Some(reader) = reader {
+        live::follow(&mut child, &[reader], s)?
+    } else {
+        child.wait()?
+    };
     if let Some(t) = timings.as_mut() {
         t.command = start.elapsed();
     }
@@ -597,7 +616,11 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         &VmReply {
             reply: Reply {
                 code,
-                log: wire::limit_log(log_path)?,
+                log: if streaming {
+                    String::new()
+                } else {
+                    wire::limit_log(log_path)?
+                },
             },
             timings,
         },
@@ -656,6 +679,7 @@ mod tests {
             &VmRequest {
                 request,
                 benchmark: true,
+                live: None,
             },
         )?;
         let inputs = tempfile::tempdir()?;
@@ -667,6 +691,37 @@ mod tests {
         assert!(t.command > Duration::ZERO && t.materialize > Duration::ZERO);
         assert_eq!(t.verify, Duration::ZERO);
         wire::receive_files(&mut host, tempfile::tempdir()?.path())?;
+        worker.join().unwrap()
+    }
+
+    #[test]
+    fn guest_streams_before_exit_without_replaying_failure_logs() -> Result<()> {
+        let signal = tempfile::tempdir()?;
+        let path = signal.path().join("release");
+        let command = format!(
+            r#"printf before >&2
+            i=0
+            until test -f {path:?}; do
+                i=$((i + 1))
+                test "$i" -lt 250 || exit 99
+                sleep 0.02
+            done
+            exit 42"#
+        );
+        let (mut host, mut guest) = UnixStream::pair()?;
+        let worker = thread::spawn(move || guest_request(&mut guest));
+        wire::send(
+            &mut host,
+            &json!({"version":wire::VERSION,"command":command,"live":1}),
+        )?;
+        wire::send_files(&mut host, signal.path())?;
+        let mut frame = [0; 10];
+        host.read_exact(&mut frame)?;
+        assert_eq!(&frame, b"\x80\0\0\x06before");
+        fs::write(path, "")?;
+        let reply: VmReply = live::Output::Local(&["one"]).receive(&mut host)?;
+        assert_eq!(reply.reply.code, 42);
+        assert!(reply.reply.log.is_empty());
         worker.join().unwrap()
     }
 
