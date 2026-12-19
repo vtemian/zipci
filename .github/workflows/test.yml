@@ -19,6 +19,9 @@ jobs:
           CARGO_HOME="$RUNNER_TEMP/zipci-offline" cargo check --tests --frozen
       - run: python3 tests/test_compare_inputs.py
       - run: python3 tests/test_dependency_snapshot.py
+      - run: python3 tests/test_provision.py
+      - run: python3 tests/test_package_release.py
+      - run: python3 tests/test_console.py
       - run: cargo run --locked -- check
       - run: python3 scripts/onboard-smoke.py --host ci --zipci target/debug/zipci --preview
   benchmark-tests:
