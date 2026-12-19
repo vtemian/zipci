@@ -1,4 +1,5 @@
 """Run a real loopback server with a synthetic ledger and temporary operator command."""
+import fcntl
 import http.client
 import json
 import os
@@ -175,7 +176,54 @@ timeout_secs=1
             api(suffix="/5/rollback", body={}, status=409)
             assert api()["environments"][0]["current"] == 6
             assert api(suffix="?before=5")["deployments"][0]["id"] == 4
+
+            # Crash with one pending request and another environment in flight.
+            assert api(body=dict(create, run_id=4))["status"] == "pending"
+            before = (root / "ran").read_text()
+            hold = root / "hold"
+            hold.touch()
+            assert api(body=dict(auto, run_id=4))["status"] == "running"
+            deadline = time.monotonic() + 5
+            while (root / "ran").read_text() == before:
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            proc.kill()
+            proc.wait(timeout=5)
+            with (state / "deploy.lock").open("a") as lease:
+                try:
+                    fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise AssertionError("running command lost its lease")
+                hold.unlink()
+                while True:
+                    try:
+                        fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        assert time.monotonic() < deadline
+                        time.sleep(0.05)
+            completed = (root / "ran").read_text()
+            with subprocess.Popen([binary, "server", "start", "--config", config],
+                                  stderr=subprocess.PIPE, text=True) as restarted:
+                try:
+                    assert select.select([restarted.stderr], [], [], 10)[0]
+                    line = restarted.stderr.readline()
+                    assert line.startswith("ZipCI listening on 127.0.0.1:"), line
+                    port = int(line.rsplit(":", 1)[1])
+                    restored = api()
+                    assert restored["environments"][0]["current"] == 6
+                    assert [d["status"] for d in restored["deployments"][:2]] == [
+                        "interrupted", "interrupted",
+                    ]
+                    api("reviewer", "/7/approve", {}, 409)
+                    assert (root / "ran").read_text() == completed
+                finally:
+                    restarted.terminate()
+                    restarted.communicate(timeout=5)
         finally:
+            (root / "hold").unlink(missing_ok=True)
             proc.terminate()
             assert "private-output" not in proc.communicate(timeout=5)[1]
 
