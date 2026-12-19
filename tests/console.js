@@ -19,7 +19,7 @@
     {name: "unit", status: "failed", elapsed_ms: 1150, needs: ["build"], worker: "worker-1", reason: "Tests failed"},
     {name: "release", status: "blocked", needs: ["unit"], reason: "Dependency failed"}
   ];
-  let issue = "", operation, stream;
+  let issue = "", operation, stream, polls = 0;
   window.EventSource = class {
     constructor(url) {
       this.url = url;
@@ -47,7 +47,7 @@
     if (path === "/api/repos/app/runs") return ok({runs: Array.from({length: 50}, (_, i) =>
       ({...sample, id: 101 - i, phase: i ? "success" : "failure"}))});
     if (path === "/api/repos/app/runs?before=52") return ok({runs: [
-      {...sample, id: 51, target: {sha: "98765432abcd"}, title: "Earlier run", phase: "running", finished: null}]});
+      {...sample, id: 51, target: {sha: "98765432abcd"}, title: null, phase: "success", finished: null}]});
     if (path.includes("/logs?")) {
       if (scenario === "live") return ok({text: "π started\npar", offset: 122, done: false});
       if (scenario === "logs") {
@@ -85,6 +85,7 @@
       });
     }
     if (path === "/api/repos/app/runs/101") {
+      if (scenario === "title") return ok({...sample, phase: "running", title: polls++ ? "Fetched title" : null, jobs});
       if (scenario === "deploy") return ok({...sample, phase: "success", target: {sha: "01020304abcd"}, jobs: []});
       const phase = scenario === "cancel" ? (operation ? "cancelled" : "running") : "failure";
       return ok({...sample, phase, jobs});
@@ -124,6 +125,7 @@
       $(".filters input").value = "main";
       $(".filters input").dispatchEvent(new Event("input"));
       check($(".run-link").pathname === "/runs/app/51" && $(".center button").hidden, "search older runs");
+      check($(".run-link").textContent.includes("Push to main") && $(".duration").textContent === "—", "missing metadata");
     } else if (scenario === "detail") {
       const choose = name => [...document.querySelectorAll(".job")].find(n => n.querySelector("strong").textContent === name).click();
       check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Tests failed", "failure selected");
@@ -139,6 +141,10 @@
       $(".actions button").click();
       await tick();
       check(operation?.failed === false, "full rerun");
+    } else if (scenario === "title") {
+      check($("h1").textContent === "Review of PR #12", "fallback");
+      await new Promise(resolve => setTimeout(resolve, 3200));
+      check($("h1").textContent === "Fetched title", "title received during run");
     } else if (scenario === "cancel") {
       $(".cancel").click();
       await until(() => !$(".cancel"));
@@ -183,6 +189,7 @@
       check($(".result a").getAttribute("href") === "/runs/app/101?job=unit", "test log link");
     } else if (scenario === "artifacts") {
       check(document.querySelectorAll("a[download]").length === 1 && $(".result").textContent.includes("Too large"), "limited downloads");
+      check($("a[download]").download === "report #1.xml", "artifact basename");
       check($("a[download]").getAttribute("href") === "/api/repos/app/runs/101/artifacts?path=unit%2Freport%20%231.xml", "download");
       $(".filters input").value = "report";
       $(".filters input").dispatchEvent(new Event("input"));

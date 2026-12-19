@@ -147,6 +147,7 @@ function duration(ms) {
 
 function elapsed(run) {
   if (!run.started) return run.phase === "queued" ? "Waiting" : "—";
+  if (!run.finished && !live(run.phase)) return "—";
   return duration(Math.round(((run.finished || Date.now() / 1000) - run.started) * 1000));
 }
 
@@ -154,6 +155,14 @@ function timestamp(seconds) {
   const d = new Date(seconds * 1000);
   return el("time", {datetime: d.toISOString(), title: d.toLocaleString()},
     d.toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}));
+}
+
+function runTitle(repo, run) {
+  if (run.title) return run.title;
+  const target = run.target.review ? "PR #" + run.target.review.number : repo.branch;
+  if (run.failed_only) return "Retry failed jobs on " + target;
+  if (run.rerun_of) return "Rerun #" + run.rerun_of + " on " + target;
+  return run.target.review ? "Review of " + target : "Push to " + target;
 }
 
 function refs(repo, run) {
@@ -180,7 +189,7 @@ function showHistory(repo) {
     const term = search.value.toLowerCase().trim();
     const matches = runs.filter(r => {
       const pr = r.target.review?.number;
-      const fields = [r.title, "#" + r.id, r.target.sha, pr ? "PR #" + pr : repo.branch];
+      const fields = [runTitle(repo, r), "#" + r.id, r.target.sha, pr ? "PR #" + pr : repo.branch];
       return (!filter.value || r.phase === filter.value) && fields.join(" ").toLowerCase().includes(term);
     });
     count.textContent = matches.length === runs.length ? runs.length + " loaded" :
@@ -189,7 +198,7 @@ function showHistory(repo) {
       badge(run.phase),
       el("div", {},
         el("a", {href: runPath(repo, run.id), class: "run-link"},
-          el("span", {class: "mono"}, "#" + run.id), " ", run.title || "Untitled run"),
+          el("span", {class: "mono"}, "#" + run.id), " ", runTitle(repo, run)),
         refs(repo, run)),
       el("span", {class: "duration", title: "Run duration"}, elapsed(run)),
       timestamp(run.created))));
@@ -276,10 +285,11 @@ function showRun(repo, id) {
 
   function draw(run) {
     const changed = phase !== run.phase;
+    const label = runTitle(repo, run);
+    if (title.textContent !== label) title.textContent = label;
     if (changed) {
       phase = run.phase;
       document.title = "#" + id + " · " + repo.repo + " · ZipCI";
-      title.textContent = run.title || "Untitled run";
       status.replaceChildren(badge(phase));
       actions.replaceChildren();
       if (repo.write) {
@@ -660,7 +670,7 @@ function artifactRow(repo, id, job, record) {
   return el("li", {class: "result artifact"},
     el("div", {}, el("strong", {class: "mono"}, record.path), el("div", {class: "refs"}, job, bytes)),
     record.downloadable ?
-      el("a", {class: "button", href, download: "", "aria-label": "Download " + record.path}, "Download") :
+      el("a", {class: "button", href, download: record.path.split("/").at(-1), "aria-label": "Download " + record.path}, "Download") :
       el("span", {class: "muted"}, "Too large to download"));
 }
 
@@ -720,7 +730,7 @@ function showDeployments(repo) {
     if (candidate) {
       selection.replaceChildren(el("div", {class: "card candidate"},
         el("h2", {}, "Selected run #" + candidate.id),
-        el("a", {href: runPath(repo, candidate.id)}, candidate.title || "Untitled run"),
+        el("a", {href: runPath(repo, candidate.id)}, runTitle(repo, candidate)),
         refs(repo, candidate), el("p", {class: "mono"}, candidate.target.sha),
         available ? null : "No deployment targets are available to you for this run.",
         el("a", {href: deploymentsPath(repo)}, "Clear selection")));
