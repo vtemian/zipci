@@ -378,6 +378,7 @@ fn routes(app: App) -> Router {
         .route("/api/repos", get(projects))
         .route("/api/setup", get(setup::status).post(setup::connect))
         .route("/api/setup/repos", get(setup::list))
+        .route("/api/setup/preview", post(setup::preview))
         .route(
             "/api/repos/{alias}/deployments",
             get(deploy::history).post(deploy::request),

@@ -31,7 +31,7 @@ admin=true
 file="{root}/guest"
 """)
     private(root / "curl", f"""#!{sys.executable} -I
-import json,sys
+import json,sys,base64
 from pathlib import Path
 root = Path({str(root)!r})
 assert all("mock_github" not in a for a in sys.argv)
@@ -42,6 +42,15 @@ if path == 'user':
     print(json.dumps(dict(id=23)))
 elif path == 'user/repos?per_page=30&sort=full_name&page=1':
     print(json.dumps([item,dict(item, archived=True)]))
+elif path == 'repos/demo/app':
+    print(json.dumps(item))
+elif path == 'repos/demo/app/contents?ref=main':
+    print(json.dumps([dict(name='.github',type='dir')]))
+elif path == 'repos/demo/app/contents/.github/workflows?ref=main':
+    print(json.dumps([dict(name='ci.yml',type='file')]))
+elif path == 'repos/demo/app/contents/.github/workflows/ci.yml?ref=main':
+    data = base64.b64encode((root / 'workflow').read_bytes()).decode()
+    print(json.dumps(dict(type='file',encoding='base64',content=data)))
 else:
     sys.exit(1)
 """).chmod(0o700)
@@ -85,6 +94,20 @@ else:
         assert api("setup")["connected"]
         api("setup/repos?page=1", status=403, key=guest)
         assert api("setup/repos?page=1") == {"repos": [{"repo": "demo/app", "branch": "main"}], "more": False}
+
+        target = dict(repo="demo/app", branch="main")
+        api("setup/preview", target, 403, guest)
+        api("setup/preview", dict(target, repo="demo/.."), 400)
+        api("setup/preview", dict(target, branch="other"), 409)
+        private(root / "workflow", "jobs: invalid")
+        api("setup/preview", target, 422)
+        workflow = "jobs: {build: {runs-on: ubuntu-latest, steps: [{uses: actions/checkout@v4, with: {persist-credentials: false}}, {run: make}]}}"
+        private(root / "workflow", workflow)
+        preview = api("setup/preview", target)
+        assert preview["source"] == ".github/workflows/ci.yml"
+        assert "make" in preview["pipeline"] and len(preview["digest"]) == 64
+        private(root / "workflow", workflow.replace("make", "test"))
+        assert api("setup/preview", target)["digest"] != preview["digest"]
 
 
 with tempfile.TemporaryDirectory() as tmp:

@@ -109,3 +109,120 @@ pub(super) async fn list(
     })
     .await
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Target {
+    repo: String,
+    branch: String,
+}
+
+struct Preview {
+    source: String,
+    pipeline: String,
+    digest: String,
+}
+
+impl Target {
+    fn preview(&self, auth: &str) -> Http<Preview> {
+        use crate::{Pipeline, github::Config, workflow};
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        use sha2::{Digest, Sha256};
+
+        Config::validate_target(&self.repo, &self.branch).map_err(|_| Code::BAD_REQUEST)?;
+        let base = format!("repos/{}", self.repo);
+        let info = get(auth, &base)?;
+        if info["full_name"] != self.repo
+            || info["default_branch"] != self.branch
+            || info["archived"] == true
+            || info["disabled"] == true
+        {
+            return Err(Code::CONFLICT);
+        }
+        let contents =
+            |path: &str| get(auth, &format!("{base}/contents{path}?ref={}", self.branch));
+        let root = contents("")?;
+        let root = root.as_array().ok_or(Code::BAD_GATEWAY)?;
+        let native: Vec<_> = root
+            .iter()
+            .filter_map(|f| f["name"].as_str())
+            .filter(|s| matches!(*s, "zipci.toml" | "zipci.yml" | "zipci.yaml"))
+            .collect();
+        let mut files = match native.as_slice() {
+            [file] => vec![file.to_string()],
+            [] if root
+                .iter()
+                .any(|f| f["name"] == ".github" && f["type"] == "dir") =>
+            {
+                let listing =
+                    contents("/.github/workflows").map_err(|_| Code::UNPROCESSABLE_ENTITY)?;
+                listing
+                    .as_array()
+                    .ok_or(Code::BAD_GATEWAY)?
+                    .iter()
+                    .filter(|f| f["type"] == "file")
+                    .filter_map(|f| f["name"].as_str())
+                    .filter(|s| {
+                        (s.ends_with(".yml") || s.ends_with(".yaml"))
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                    })
+                    .map(|s| format!(".github/workflows/{s}"))
+                    .collect()
+            }
+            _ => return Err(Code::UNPROCESSABLE_ENTITY),
+        };
+        files.sort();
+        // Keep the preview bounded. Never execute repository code during discovery.
+        for source in files.into_iter().take(6) {
+            let item = contents(&format!("/{source}"))?;
+            if item["type"] != "file" || item["encoding"] != "base64" {
+                continue;
+            }
+            let encoded = item["content"]
+                .as_str()
+                .ok_or(Code::BAD_GATEWAY)?
+                .replace(['\r', '\n'], "");
+            let raw = STANDARD.decode(encoded).map_err(|_| Code::BAD_GATEWAY)?;
+            if raw.len() > 256 * 1024 {
+                continue;
+            }
+            let Ok(body) = String::from_utf8(raw) else {
+                continue;
+            };
+            let converted = if source == "zipci.toml" {
+                Ok(body)
+            } else if source.starts_with(".github/") {
+                workflow::import(&body, false, false)
+            } else {
+                workflow::yaml(&body)
+            };
+            let Ok(pipeline) = converted else { continue };
+            if Pipeline::parse(&pipeline).is_err() {
+                continue;
+            }
+            let bytes = serde_json::to_vec(&(&self.repo, &self.branch, &source, &pipeline))
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
+            return Ok(Preview {
+                source,
+                pipeline,
+                digest: format!("{:x}", Sha256::digest(bytes)),
+            });
+        }
+        Err(Code::UNPROCESSABLE_ENTITY)
+    }
+}
+
+pub(super) async fn preview(
+    State(app): State<App>,
+    Extension(user): Extension<Grant>,
+    Json(target): Json<Target>,
+) -> Http<Json<Value>> {
+    let path = directory(&app, &user)?.join(TOKEN);
+    blocking(move || {
+        let auth = token(&path).map_err(|_| Code::CONFLICT)?;
+        let p = target.preview(&auth)?;
+        Ok(json!({"source":p.source,"digest":p.digest,"pipeline":p.pipeline}))
+    })
+    .await
+}

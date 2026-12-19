@@ -74,13 +74,7 @@ fn private_meta(path: &Path) -> Result<fs::Metadata> {
 }
 
 impl Config {
-    fn load(path: &Path) -> Result<Self> {
-        ensure!(
-            private_meta(path)?.is_file(),
-            "expected a regular config file"
-        );
-        let cfg: Self = toml::from_str(&fs::read_to_string(path)?)
-            .map_err(|_| anyhow::anyhow!("invalid GitHub config"))?;
+    fn validate_target(repo: &str, branch: &str) -> Result<()> {
         let valid = |s: &str| {
             !matches!(s, "" | "." | "..")
                 && s.len() <= 100
@@ -88,20 +82,30 @@ impl Config {
                     .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
         };
         ensure!(
-            cfg.repo
-                .split_once('/')
+            repo.split_once('/')
                 .is_some_and(|(o, r)| valid(o) && valid(r)),
             "expected OWNER/REPO"
         );
         ensure!(
-            !cfg.branch.starts_with('-')
-                && cfg.branch.split('/').all(valid)
+            !branch.starts_with('-')
+                && branch.split('/').all(valid)
                 && git()
-                    .args(["check-ref-format", &format!("refs/heads/{}", cfg.branch)])
+                    .args(["check-ref-format", &format!("refs/heads/{branch}")])
                     .status()?
                     .success(),
             "invalid branch"
         );
+        Ok(())
+    }
+
+    fn load(path: &Path) -> Result<Self> {
+        ensure!(
+            private_meta(path)?.is_file(),
+            "expected a regular config file"
+        );
+        let cfg: Self = toml::from_str(&fs::read_to_string(path)?)
+            .map_err(|_| anyhow::anyhow!("invalid GitHub config"))?;
+        Self::validate_target(&cfg.repo, &cfg.branch)?;
         hook::loopback(&cfg.listen)?;
         ensure!(
             (1..=64).contains(&cfg.jobs.unwrap_or(2)),
