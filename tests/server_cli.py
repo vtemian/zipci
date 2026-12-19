@@ -70,6 +70,16 @@ write=['studio']
                 result = request(*args, **kwargs)
                 return result[0] if result else None
 
+            for path, mime in (("/", "text/html"), ("/runs/studio/1", "text/html"),
+                               ("/app.css", "text/css"), ("/app.js", "text/javascript")):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", path)
+                response = conn.getresponse()
+                assert response.getheader("Content-Type").startswith(mime)
+                assert "frame-ancestors 'none'" in response.getheader("Content-Security-Policy")
+                page = response.read()
+                assert page and key.encode() not in page
+                conn.close()
             get("/api/repos", 401, "bad")
             assert get("/auth/providers", token=None)["token"]
             headers = {"X-ZipCI-Request": "1"}

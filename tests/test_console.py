@@ -1,0 +1,97 @@
+"""Offline DOM checks in an isolated Chromium profile. Run with python3 tests/test_console.py."""
+import http.server
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import threading
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+CHROME = os.getenv("CHROME") or shutil.which("chromium") or shutil.which("google-chrome") or (
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+)
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/app.css", "/app.js", "/fixture.js"):
+            file = ROOT / ("tests/console.js" if path == "/fixture.js" else "web" + path)
+            mime = "text/css" if path.endswith("css") else "text/javascript"
+            body = file.read_bytes()
+        else:
+            body = (ROOT / "web/index.html").read_bytes().replace(
+                b"<script defer", b'<script src="/fixture.js"></script><script defer'
+            )
+            mime = "text/html"
+        self.send_response(200)
+        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'")
+        self.send_header("Content-Type", mime + ";charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        if self.path != "/verdict":
+            self.send_error(404)
+            return
+        self.server.verdict = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        self.send_response(204)
+        self.end_headers()
+        self.server.done.set()
+
+    def log_message(self, *_):
+        pass
+
+
+class Console(unittest.TestCase):
+    def check_page(self, path, width=1100):
+        with tempfile.TemporaryDirectory() as profile, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.done = threading.Event()
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                with subprocess.Popen([
+                    CHROME, "--headless", "--no-first-run", "--disable-background-networking",
+                    "--disable-gpu", "--disable-component-update",
+                    "--disable-extensions", "--user-data-dir=" + profile,
+                    "--window-size=%d,900" % width,
+                    "http://127.0.0.1:%s%s" % (server.server_port, path)
+                ], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as browser:
+                    try:
+                        self.assertTrue(server.done.wait(15), "No browser verdict for " + path)
+                        self.assertEqual(server.verdict, "passed")
+                    finally:
+                        if browser.poll() is None:
+                            browser.terminate()
+                            try:
+                                browser.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                browser.kill()
+            finally:
+                server.shutdown()
+
+    def test_history(self):
+        self.check_page("/?test=history")
+        self.check_page("/?test=history", 375)
+
+    def test_detail(self):
+        self.check_page("/runs/app/101?test=detail", 375)
+        self.check_page("/runs/app/101?test=reader&job=%40runner")
+        self.check_page("/runs/app/101?test=cancel")
+
+    def test_logs(self):
+        self.check_page("/runs/app/101?test=logs", 375)
+        self.check_page("/runs/app/101?test=live")
+
+    def test_results(self):
+        self.check_page("/runs/app/101?test=tests&view=tests", 375)
+        self.check_page("/runs/app/101?test=artifacts&view=artifacts", 375)
+
+    def test_auth(self):
+        self.check_page("/?test=auth", 390)
+
+
+if __name__ == "__main__":
+    unittest.main()

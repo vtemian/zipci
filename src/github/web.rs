@@ -149,6 +149,11 @@ async fn browser(req: Request, next: Next) -> Http<Response> {
     let mut res = next.run(req).await;
     res.headers_mut()
         .insert("cache-control", "private, no-store".parse().unwrap());
+    let headers = res.headers_mut();
+    headers.insert("x-content-type-options", "nosniff".parse().unwrap());
+    headers.insert("referrer-policy", "no-referrer".parse().unwrap());
+    headers.entry("content-security-policy").or_insert(
+        "default-src 'self'; frame-ancestors 'none'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'".parse().unwrap());
     Ok(res)
 }
 
@@ -303,6 +308,10 @@ async fn control(
         .map_err(|_| Code::CONFLICT)
 }
 
+async fn index() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("../../web/index.html"))
+}
+
 fn routes(app: App) -> Router {
     Router::new()
         .route("/api/repos", get(projects))
@@ -317,6 +326,26 @@ fn routes(app: App) -> Router {
             get(results::download),
         )
         .route_layer(middleware::from_fn_with_state(app.clone(), require))
+        .route("/", get(index))
+        .route("/runs/{alias}/{id}", get(index))
+        .route(
+            "/app.js",
+            get(|| async {
+                (
+                    [("content-type", "text/javascript; charset=utf-8")],
+                    include_str!("../../web/app.js"),
+                )
+            }),
+        )
+        .route(
+            "/app.css",
+            get(|| async {
+                (
+                    [("content-type", "text/css; charset=utf-8")],
+                    include_str!("../../web/app.css"),
+                )
+            }),
+        )
         .route("/auth/providers", get(session::providers))
         .route("/auth/token", post(session::token))
         .route("/auth/logout", post(session::logout))

@@ -1,0 +1,659 @@
+"use strict";
+
+const main = document.querySelector("main");
+const nav = document.querySelector("nav");
+const notice = document.querySelector("#notice");
+const query = new URLSearchParams(location.search);
+let session = new AbortController();
+
+// The server returns untrusted repository content, including test names and log text.
+function el(tag, attrs, ...items) {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(attrs || {})) {
+    if (value != null) node.setAttribute(key, value);
+  }
+  node.append(...items.filter(x => x != null));
+  return node;
+}
+
+function button(label, click, cls) {
+  const node = el("button", {type: "button", class: cls}, label);
+  node.addEventListener("click", click);
+  return node;
+}
+
+function report(error) {
+  if (error.name !== "AbortError") notice.textContent = error.message;
+}
+
+async function api(path, body, signal = session.signal) {
+  const options = {signal, credentials: "same-origin", mode: "same-origin", cache: "no-store"};
+  if (body) Object.assign(options, {
+    method: "POST", body: JSON.stringify(body),
+    headers: {"Content-Type": "application/json", "X-ZipCI-Request": "1"}
+  });
+  const response = await fetch(path, options);
+  if (response.status === 401 && path.startsWith("/api/")) {
+    if (!signal.aborted) signIn().catch(report);
+    throw new DOMException("Signed out", "AbortError");
+  }
+  if (!response.ok) {
+    if (response.status === 401) throw Error("That token was rejected. Check it and try again.");
+    if (response.status === 403) throw Error("You do not have access to this resource.");
+    if (response.status === 404) throw Error("This resource could not be found.");
+    throw Error(`Request failed (HTTP ${response.status}). Please try again.`);
+  }
+  return response.status === 204 ? null : response.json();
+}
+
+async function signIn() {
+  session.abort();
+  session = new AbortController();
+  nav.replaceChildren();
+  main.replaceChildren();
+  notice.textContent = "";
+  document.title = "Sign in · ZipCI";
+  const {github, token} = await api("/auth/providers");
+  const box = el("section", {class: "signin card"}, el("h1", {}, "Sign in to ZipCI"));
+  if (github) {
+    const next = location.pathname + location.search + location.hash;
+    box.append(el("a", {class: "button primary", href: "/auth/github?next=" + encodeURIComponent(next)}, "Continue with GitHub"));
+  }
+  if (github && token) box.append(el("span", {class: "divider"}, "or"));
+  if (token) {
+    const input = el("input", {id: "token", type: "password", required: "", autocomplete: "current-password"});
+    const submit = el("button", {type: "submit", class: github ? "" : "primary"}, "Sign in with token");
+    const form = el("form", {}, el("label", {for: "token"}, "Access token"), input, submit);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      if (submit.disabled) return;
+      submit.disabled = true;
+      notice.textContent = "";
+      try {
+        await api("/auth/token", {token: input.value});
+        await start();
+      } catch (error) {
+        report(error);
+        input.focus();
+      } finally {
+        input.value = "";
+        submit.disabled = false;
+      }
+    };
+    box.append(form);
+  }
+  if (!token && !github) box.append("Ask your administrator to configure a sign-in method.");
+  main.append(box);
+}
+
+async function start() {
+  const {repos} = await api("/api/repos");
+  const logout = button("Sign out", async () => {
+    logout.disabled = true;
+    try {
+      await api("/auth/logout", {});
+      await signIn();
+    } catch (error) {
+      report(error);
+      logout.disabled = false;
+    }
+  });
+  nav.replaceChildren(logout);
+  main.replaceChildren(el("h1", {}, "Runs"));
+  if (!repos.length) {
+    main.append(el("p", {}, "No repositories are available to this account."));
+    return;
+  }
+  const picker = el("select", {"aria-label": "Repository"},
+    ...repos.map(repo => el("option", {value: repo.alias}, repo.repo)));
+  const route = /^\/runs\/([^/]+)\/(\d+)$/.exec(location.pathname);
+  const alias = route ? decodeURIComponent(route[1]) : query.get("repo");
+  const repo = repos.find(r => r.alias === alias) || repos[0];
+  picker.value = repo.alias;
+  picker.onchange = () => location.assign(historyPath(picker.value));
+  nav.prepend(picker);
+  if (!route) showHistory(repo);
+  else if (alias === repo.alias) showRun(repo, route[2]);
+  else main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
+}
+
+const historyPath = alias => "/?repo=" + encodeURIComponent(alias);
+const runPath = (repo, id) => `/runs/${encodeURIComponent(repo.alias)}/${id}`;
+const endpoint = repo => `/api/repos/${encodeURIComponent(repo.alias)}/runs`;
+const states = {
+  success: ["Passed", "✓"], failure: ["Failed", "×"], error: ["Error", "!"],
+  cancelled: ["Cancelled", "−"], cancelling: ["Cancelling", "…"], stale: ["Stale", "−"],
+  running: ["Running", "▶"], queued: ["Queued", "◷"]
+};
+
+function badge(state) {
+  const [text, icon] = states[state] || jobStates[state] || [state, "·"];
+  return el("span", {class: "badge", "data-state": state},
+    el("span", {"aria-hidden": "true"}, icon), text);
+}
+
+function duration(ms) {
+  if (ms == null) return "—";
+  if (ms < 1000) return Math.max(0, ms) + " ms";
+  if (ms < 60000) return (ms / 1000).toFixed(1) + "s";
+  const min = Math.floor(ms / 60000);
+  return min < 60 ? min + "m " + Math.floor(ms / 1000 % 60) + "s" :
+    Math.floor(min / 60) + "h " + min % 60 + "m";
+}
+
+function elapsed(run) {
+  if (!run.started) return run.phase === "queued" ? "Waiting" : "—";
+  return duration(Math.round(((run.finished || Date.now() / 1000) - run.started) * 1000));
+}
+
+function timestamp(seconds) {
+  const d = new Date(seconds * 1000);
+  return el("time", {datetime: d.toISOString(), title: d.toLocaleString()},
+    d.toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}));
+}
+
+function refs(repo, run) {
+  const url = "https://github.com/" + repo.repo.split("/").map(encodeURIComponent).join("/");
+  const {sha, review} = run.target;
+  const target = review ? el("a", {href: url + "/pull/" + review.number}, "PR #" + review.number) :
+    el("a", {href: url + "/tree/" + encodeURIComponent(repo.branch)}, repo.branch);
+  return el("div", {class: "refs"}, target,
+    el("a", {href: url + "/commit/" + encodeURIComponent(sha), class: "mono", title: sha}, sha.slice(0, 8)),
+    run.attempt > 1 ? el("span", {}, "Attempt " + run.attempt) : null);
+}
+
+function showHistory(repo) {
+  document.title = repo.repo + " · Runs · ZipCI";
+  const search = el("input", {type: "search", placeholder: "Search loaded runs", "aria-label": "Search loaded runs"});
+  const filter = el("select", {"aria-label": "Filter by status"}, el("option", {value: ""}, "All statuses"),
+    ...Object.entries(states).map(([key, [label]]) => el("option", {value: key}, label)));
+  const refresh = button("Refresh", () => load(false));
+  const more = button("Load older runs", () => load(true));
+  const list = el("ol", {class: "card runs", "aria-label": "Run history"});
+  const count = el("span", {role: "status", class: "muted"}, "Loading…");
+  let runs = [];
+  function render() {
+    const term = search.value.toLowerCase().trim();
+    const matches = runs.filter(r => {
+      const pr = r.target.review?.number;
+      const fields = [r.title, "#" + r.id, r.target.sha, pr ? "PR #" + pr : repo.branch];
+      return (!filter.value || r.phase === filter.value) && fields.join(" ").toLowerCase().includes(term);
+    });
+    count.textContent = matches.length === runs.length ? runs.length + " loaded" :
+      matches.length + " of " + runs.length;
+    list.replaceChildren(...matches.map(run => el("li", {class: "run"},
+      badge(run.phase),
+      el("div", {},
+        el("a", {href: runPath(repo, run.id), class: "run-link"},
+          el("span", {class: "mono"}, "#" + run.id), " ", run.title || "Untitled run"),
+        refs(repo, run)),
+      el("span", {class: "duration", title: "Run duration"}, elapsed(run)),
+      timestamp(run.created))));
+    if (!matches.length) list.append(el("li", {class: "empty"},
+      runs.length ? "No loaded runs match these filters." : "This repository has no runs yet."));
+  }
+  async function load(append) {
+    notice.textContent = "";
+    refresh.disabled = more.disabled = true;
+    try {
+      const suffix = append ? "?before=" + runs.at(-1).id : "";
+      const result = await api(endpoint(repo) + suffix);
+      runs = append ? runs.concat(result.runs) : result.runs;
+      more.hidden = result.runs.length < 50;
+      render();
+    } catch (error) {
+      count.textContent = "Could not load runs";
+      report(error);
+    } finally {
+      refresh.disabled = more.disabled = false;
+    }
+  }
+  more.hidden = true;
+  search.oninput = filter.onchange = render;
+  main.replaceChildren(
+    el("div", {class: "row spread"}, el("h1", {}, "Runs"), refresh),
+    el("div", {class: "filters row"}, search, filter, count), list,
+    el("div", {class: "center"}, more));
+  load(false);
+}
+
+const jobStates = {
+  passed: states.success, failed: states.failure, cached: ["Cached", "↺"],
+  pending: ["Pending", "◷"], blocked: ["Blocked", "−"], skipped: ["Skipped", "−"]
+};
+const live = phase => ["running", "queued", "cancelling"].includes(phase);
+const jobPath = (repo, id, name) => runPath(repo, id) + "?job=" + encodeURIComponent(name);
+
+function showRun(repo, id) {
+  const signal = session.signal;
+  const path = endpoint(repo) + "/" + id;
+  const status = el("span", {role: "status"}, "Loading…");
+  const title = el("h1");
+  const actions = el("div", {class: "row actions"});
+  const meta = el("div");
+  const content = el("div");
+  const crumb = el("div", {class: "row muted"},
+    el("a", {href: historyPath(repo.alias)}, "Runs"), "/", "Run #" + id, status);
+  const view = ["tests", "artifacts"].includes(query.get("view")) ? query.get("view") : "jobs";
+  const tabs = el("div", {role: "navigation", "aria-label": "Run sections", class: "tabs"});
+  for (const section of ["jobs", "tests", "artifacts"]) {
+    const href = runPath(repo, id) + (section === "jobs" ? "" : "?view=" + section);
+    tabs.append(el("a", {href, "aria-current": section === view ? "page" : null},
+      section[0].toUpperCase() + section.slice(1)));
+  }
+  main.replaceChildren(crumb,
+    el("div", {class: "row spread heading"}, title, actions), meta, tabs, content);
+  const updateJobs = view === "jobs" ? jobsPanel(repo, id, content) : null;
+  let phase, pending = false, timer, version = 0;
+  signal.addEventListener("abort", () => clearTimeout(timer));
+
+  async function act(label, operation, failed) {
+    if (pending || !confirm(label + " for run #" + id + "?")) return;
+    pending = true;
+    for (const control of actions.children) control.disabled = true;
+    notice.textContent = "";
+    try {
+      const result = await api(path + "/" + operation, {failed});
+      if (operation === "rerun") location.assign(runPath(repo, result.id));
+      else {
+        clearTimeout(timer);
+        actions.replaceChildren();
+        phase = null;
+        refresh();
+      }
+    } catch (error) {
+      report(error);
+    } finally {
+      pending = false;
+      for (const control of actions.children) control.disabled = false;
+    }
+  }
+
+  function draw(run) {
+    const changed = phase !== run.phase;
+    if (changed) {
+      phase = run.phase;
+      document.title = "#" + id + " · " + repo.repo + " · ZipCI";
+      title.textContent = run.title || "Untitled run";
+      status.replaceChildren(badge(phase));
+      actions.replaceChildren();
+      if (repo.write) {
+        if (phase === "running" || phase === "queued") {
+          actions.append(button("Cancel run", () => act("Cancel", "cancel", false), "cancel"));
+        } else if (!live(phase)) {
+          actions.append(button("Rerun all", () => act("Rerun all jobs", "rerun", false)));
+          if (run.jobs.some(j => j.status === "failed")) {
+            actions.append(button("Retry failed", () => act("Retry failed jobs", "rerun", true), "primary"));
+          }
+        }
+      }
+      const details = refs(repo, run);
+      details.append(timestamp(run.created), el("span", {class: "duration"}));
+      if (run.rerun_of) details.append(el("a", {href: runPath(repo, run.rerun_of)}, "From #" + run.rerun_of));
+      meta.replaceChildren(details);
+    }
+    meta.querySelector(".duration").textContent = elapsed(run);
+    if (updateJobs) updateJobs(run);
+    else if (changed) {
+      if (live(phase)) content.replaceChildren(el("p", {class: "empty"}, "Results will appear after the run finishes."));
+      else showResults(repo, id, view, content);
+    }
+  }
+
+  async function refresh() {
+    if (signal.aborted) return;
+    const ticket = ++version;
+    if (phase == null) notice.textContent = "";
+    try {
+      const run = await api(path, null, signal);
+      if (signal.aborted || ticket !== version) return;
+      draw(run);
+      if (live(run.phase)) timer = setTimeout(refresh, 3000);
+    } catch (error) {
+      if (signal.aborted || ticket !== version) return;
+      status.replaceChildren(button("Retry loading", refresh));
+      phase = null;
+      report(error);
+    }
+  }
+  refresh();
+}
+
+function jobsPanel(repo, id, host) {
+  const jobs = el("div", {class: "job-list"});
+  const count = el("span", {class: "muted"});
+  const search = el("input", {type: "search", placeholder: "Find a job", "aria-label": "Find a job"});
+  const sidebar = el("section", {class: "jobs", "aria-label": "Jobs"},
+    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), search, jobs);
+  const heading = el("div");
+  const log = el("div", {class: "log"});
+  const pane = el("section", {class: "pane", "aria-label": "Job details"}, heading, log);
+  let stream;
+  session.signal.addEventListener("abort", () => stream?.close());
+  host.append(el("div", {class: "card workspace"}, sidebar, pane));
+  let selected = query.get("job");
+  let all = [];
+  const controls = new Map();
+  function filter() {
+    const term = search.value.trim().toLowerCase();
+    for (const [name, node] of controls) node.hidden = !node.textContent.toLowerCase().includes(term);
+  }
+  search.oninput = filter;
+  function select(name) {
+    selected = name;
+    history.replaceState(null, "", jobPath(repo, id, name));
+    show(all.find(j => j.name === name));
+  }
+  function show(job) {
+    for (const [name, node] of controls) node.setAttribute("aria-pressed", String(job.name === name));
+    const label = job.name === "@runner" ? "Runner diagnostics" : job.name;
+    const info = el("div", {class: "row"}, el("h2", {}, label), badge(job.status),
+      job.worker ? el("span", {class: "muted"}, job.worker) : null,
+      job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : null);
+    heading.replaceChildren(info);
+    if (["blocked", "cached", "pending"].includes(job.status)) {
+      stream?.close();
+      stream = null;
+      const hints = {blocked: "This job did not start.", cached: "No new log was generated.", pending: "Waiting for a worker."};
+      log.replaceChildren(el("p", {class: "empty"}, hints[job.status]));
+    } else {
+      if (stream?.name !== job.name) {
+        stream?.close();
+        stream = jobLog(log, endpoint(repo) + "/" + id, job.name);
+      }
+      stream.update(job.status);
+    }
+    if (job.reason) heading.append(el("p", {class: "reason"}, job.reason));
+    if (job.status === "cached") {
+      heading.append(el("p", {class: "reason"}, "Reused a cached result",
+        job.source_run ? el("a", {href: jobPath(repo, job.source_run, job.name)}, " from run #" + job.source_run) : null));
+    }
+    if (job.needs?.length) {
+      const needs = el("div", {class: "row needs"}, "Depends on");
+      for (const name of job.needs) {
+        const parent = all.find(j => j.name === name);
+        needs.append(parent ? button(name, () => select(name), "link") : name);
+      }
+      heading.append(needs);
+    }
+  }
+
+  return run => {
+    const runner = {name: "@runner", status: run.phase};
+    all = [...run.jobs, runner];
+    count.textContent = run.jobs.filter(j => j.status === "cached").length + " of " + run.jobs.length + " cached";
+    for (const job of all) {
+      if (!controls.has(job.name)) {
+        const node = button("", () => select(job.name), "job");
+        jobs.insertBefore(node, controls.get("@runner") || null);
+        controls.set(job.name, node);
+      }
+      const node = controls.get(job.name);
+      const label = job === runner ? "Runner diagnostics" : job.name;
+      node.replaceChildren(el("strong", {}, label), badge(job.status),
+        job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : "");
+    }
+    filter();
+    show(all.find(j => j.name === selected) || all.find(j => j.status === "failed") ||
+      all.find(j => j.status === "running") || (run.phase === "error" ? runner : all[0]));
+  };
+}
+
+
+function jobLog(host, path, name) {
+  const request = new AbortController();
+  const search = el("input", {type: "search", placeholder: "Search log", "aria-label": "Search log"});
+  const viewport = el("div", {class: "output", role: "region", "aria-label": "Log output", tabindex: "0"});
+  const state = el("span", {role: "status", class: "muted"}, "Loading log…");
+  const count = el("span", {class: "muted"});
+  const earlier = button("Earlier", () => page(-1));
+  const later = button("Later", () => page(1));
+  const jump = button("Jump to error", () => {
+    search.value = "";
+    render(errorLine);
+  });
+  const follow = button("Follow", () => {
+    following = !following;
+    render();
+  });
+  const retry = button("Reconnect", () => {
+    failures = 0;
+    connect();
+  });
+  const size = 200;
+  let lines = [], offset = 0, first = 0, errorLine = -1;
+  let source, timer, failures = 0, done = false, following = true, failed = false;
+  jump.hidden = retry.hidden = true;
+  host.replaceChildren(
+    el("div", {class: "row log-tools"}, search, jump, follow),
+    viewport,
+    el("div", {class: "row spread log-foot"}, state, retry, count, el("div", {class: "row"}, earlier, later)));
+
+  function page(step) {
+    following = false;
+    first = Math.max(0, first + step * size);
+    render();
+    viewport.scrollTop = 0;
+  }
+  function render(focus = -1) {
+    const term = search.value.toLowerCase();
+    const matches = [];
+    const lineCount = lines.length - (lines.at(-1) === "" ? 1 : 0);
+    if (term) {
+      for (let i = 0; i < lineCount; i++) if (lines[i].toLowerCase().includes(term)) matches.push(i);
+    }
+    const total = term ? matches.length : lineCount;
+    if (following) first = Math.max(0, total - size);
+    if (focus !== -1) {
+      following = false;
+      first = Math.max(0, focus - 8);
+    }
+    const visible = term ? matches.slice(first, first + size) :
+      Array.from({length: Math.min(size, total - first)}, (_, i) => first + i);
+    const scroll = viewport.scrollTop;
+    viewport.replaceChildren(...visible.map(i => {
+      const row = el("div", {class: i === errorLine && failed ? "line error" : "line"},
+        el("span", {class: "number", "aria-hidden": "true"}, String(i + 1)));
+      const text = lines[i];
+      if (!term) row.append(el("span", {}, text));
+      else {
+        const pos = text.toLowerCase().indexOf(term);
+        row.append(el("span", {}, text.slice(0, pos), el("mark", {}, text.slice(pos, pos + term.length)),
+          text.slice(pos + term.length)));
+      }
+      return row;
+    }));
+    if (!total) viewport.append(el("p", {class: "empty"}, term ? "No matching lines." :
+      done ? "No output was recorded." : "Waiting for output…"));
+    count.textContent = total ? `${first + 1}–${first + visible.length} of ${total} ${term ? "matches" : "lines"}` : "";
+    earlier.disabled = first === 0;
+    later.disabled = first + size >= total;
+    follow.hidden = done;
+    follow.setAttribute("aria-pressed", String(following));
+    jump.hidden = !failed || errorLine === -1;
+    viewport.scrollTop = following ? viewport.scrollHeight : focus !== -1 ? 0 : scroll;
+  }
+  search.oninput = () => {
+    following = false;
+    first = 0;
+    render();
+    viewport.scrollTop = 0;
+  };
+  viewport.onscroll = () => {
+    if (following && viewport.scrollTop + viewport.clientHeight < viewport.scrollHeight - 4) {
+      following = false;
+      follow.setAttribute("aria-pressed", "false");
+    }
+  };
+
+  function showFailure() {
+    errorLine = lines.findIndex(line => /^\s*(error\b|fail(?:ed|ure)?\b|fatal\b|panic\b|traceback\b|not ok\b)|\bpanicked at\b/i.test(line));
+    render(following && failed ? errorLine : -1);
+  }
+  function receive(data) {
+    if (request.signal.aborted) return;
+    if (data.offset < offset) throw Error("Log cursor moved backwards");
+    if (data.offset > offset) failures = 0;
+    offset = data.offset;
+    if (data.text) {
+      const next = ((lines.pop() || "") + data.text).split(/\r?\n/);
+      for (const line of next) lines.push(line.replace(/\x1b\[[0-9;]*m/g, ""));
+    }
+    done = data.done;
+    if (done) {
+      source?.close();
+      clearTimeout(timer);
+      state.textContent = "Log complete";
+      showFailure();
+    } else {
+      state.textContent = "Live";
+      // Render at most ten times per second while a burst of output arrives.
+      if (!timer) timer = setTimeout(() => {
+        timer = null;
+        render();
+      }, 100);
+    }
+  }
+  function disconnected() {
+    source?.close();
+    if (request.signal.aborted || done) return;
+    clearTimeout(timer);
+    timer = null;
+    render();
+    state.textContent = "Log disconnected";
+    if (++failures <= 3) {
+      state.textContent += " · Reconnecting…";
+      timer = setTimeout(connect, 1000 * failures);
+    } else retry.hidden = false;
+  }
+  async function connect() {
+    retry.hidden = true;
+    timer = null;
+    const url = kind => `${path}/${kind}?job=${encodeURIComponent(name)}&offset=${offset}`;
+    try {
+      receive(await api(url("logs"), null, request.signal));
+      if (request.signal.aborted || done) return;
+      source = new EventSource(url("events"));
+      source.onmessage = event => {
+        try {
+          receive(JSON.parse(event.data));
+        } catch {
+          disconnected();
+        }
+      };
+      source.onerror = disconnected;
+    } catch {
+      disconnected();
+    }
+  }
+  connect();
+  return {
+    name,
+    update(status) {
+      const previous = failed;
+      failed = ["failed", "failure", "error"].includes(status);
+      if (failed !== previous && done) showFailure();
+    },
+    close() {
+      request.abort();
+      source?.close();
+      clearTimeout(timer);
+    }
+  };
+}
+
+async function showResults(repo, id, view, host) {
+  host.replaceChildren(el("p", {class: "empty", role: "status"}, "Loading results…"));
+  try {
+    const {tests, artifacts, warnings} = await api(endpoint(repo) + "/" + id + "/results");
+    host.replaceChildren();
+    if (warnings.length) {
+      host.append(el("details", {class: "card warning"},
+        el("summary", {}, "Report warnings (" + warnings.length + ")"),
+        el("ul", {}, ...warnings.map(text => el("li", {}, text)))));
+    }
+    const isTests = view === "tests";
+    const records = isTests ? tests.cases : artifacts;
+    if (!records.length) {
+      host.append(el("p", {class: "empty"}, isTests ? "No JUnit test cases were reported." : "No artifacts were saved."));
+      return;
+    }
+    if (isTests) {
+      host.append(el("div", {class: "row totals"},
+        el("strong", {}, tests.total + " tests"), badgeCount("passed", tests.passed),
+        badgeCount("failed", tests.failed), badgeCount("skipped", tests.skipped),
+        el("span", {class: "muted"}, tests.flaky + " flaky"),
+        el("span", {class: "muted"}, duration(tests.duration_ms) + " total test time")));
+      if (tests.flaky) host.append(el("p", {class: "muted"},
+        "Flaky tests have both passed and failed in recent runs. Code changes can also cause mixed results."));
+    }
+    const search = el("input", {type: "search", placeholder: "Search " + view, "aria-label": "Search " + view});
+    const filter = el("select", {"aria-label": "Filter tests"}, el("option", {value: ""}, "All outcomes"),
+      ...["failed", "passed", "skipped", "flaky"].map(key =>
+        el("option", {value: key}, key[0].toUpperCase() + key.slice(1))));
+    const count = el("span", {class: "muted", role: "status"});
+    const sort = el("select", {"aria-label": "Sort results"},
+      el("option", {value: "default"}, isTests ? "Failures first" : "By path"),
+      el("option", {value: "size"}, isTests ? "Slowest first" : "Largest first"));
+    const list = el("ul", {class: "card runs results"});
+    const more = button("Show more", () => render(true));
+    host.append(el("div", {class: "row filters"}, search, isTests ? filter : null, sort, count),
+      list, el("div", {class: "center"}, more));
+
+    function render(append) {
+      const term = search.value.toLowerCase().trim();
+      const matches = records.filter(record => {
+        if (filter.value === "flaky" ? !record.flaky : filter.value && record.status !== filter.value) return false;
+        return [record.job, record.path, record.name, record.class, record.suite].join(" ").toLowerCase().includes(term);
+      });
+      matches.sort((a, b) => {
+        if (sort.value === "size") return isTests ? b.duration_ms - a.duration_ms : b.bytes - a.bytes;
+        if (isTests) return Number(b.status === "failed") - Number(a.status === "failed");
+        return a.path.localeCompare(b.path);
+      });
+      if (!append) list.replaceChildren();
+      for (const record of matches.slice(list.childElementCount, list.childElementCount + 100)) {
+        const job = el("a", {href: jobPath(repo, id, record.job)}, record.job);
+        const row = isTests ? testRow(job, record) : artifactRow(repo, id, job, record);
+        list.append(row);
+      }
+      more.hidden = list.childElementCount >= matches.length;
+      count.textContent = list.childElementCount + " of " + matches.length;
+      if (!matches.length) list.append(el("li", {class: "empty"}, "No matching " + view + "."));
+    }
+    search.oninput = sort.onchange = filter.onchange = () => render(false);
+    render(false);
+  } catch (error) {
+    if (error.name === "AbortError") return;
+    host.replaceChildren(el("div", {class: "row empty"}, error.message,
+      button("Reload results", () => showResults(repo, id, view, host))));
+  }
+}
+
+function badgeCount(state, number) {
+  return el("span", {class: "row"}, badge(state), String(number));
+}
+
+function testRow(job, record) {
+  const name = el("div", {}, el("strong", {}, record.name),
+    el("div", {class: "refs"}, job, [record.suite, record.class].filter(Boolean).join(" / ")));
+  const history = el("details", {class: "case-history"},
+    el("summary", {}, record.flaky ? "Flaky · History" : "History"),
+    el("div", {class: "row"}, "Newest first", ...record.history.map(badge)));
+  if (record.history.length) name.append(history);
+  name.append(el("small", {class: "muted"}, record.path));
+  return el("li", {class: "result"}, badge(record.status), name,
+    el("span", {class: "duration"}, duration(record.duration_ms)));
+}
+
+function artifactRow(repo, id, job, record) {
+  const href = endpoint(repo) + "/" + id + "/artifacts?path=" + encodeURIComponent(record.path);
+  const bytes = record.bytes.toLocaleString() + " bytes";
+  return el("li", {class: "result artifact"},
+    el("div", {}, el("strong", {class: "mono"}, record.path), el("div", {class: "refs"}, job, bytes)),
+    record.downloadable ?
+      el("a", {class: "button", href, download: "", "aria-label": "Download " + record.path}, "Download") :
+      el("span", {class: "muted"}, "Too large to download"));
+}
+
+start().catch(report);
