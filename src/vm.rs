@@ -649,7 +649,12 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     match live {
         None => (),
         Some(1) if credentials.is_some() => (),
-        Some(1) => readers.push(File::open(&log_path)?),
+        Some(1) => readers.push(
+            File::options()
+                .read(true)
+                .write(extended_logs)
+                .open(&log_path)?,
+        ),
         Some(n @ 2..=8) => {
             let dir = tmp.path().join("batch-logs");
             fs::create_dir(&dir)?;
@@ -835,6 +840,29 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn extended_guest_keeps_failure_output_beyond_the_old_limit() -> Result<()> {
+        let (mut host, mut guest) = UnixStream::pair()?;
+        let worker = thread::spawn(move || guest_request(&mut guest));
+        wire::send(
+            &mut host,
+            &json!({
+                "version":wire::VERSION,"live":1,"extended_logs":true,
+                "command":"head -c 300000 /dev/zero; printf failure >&2; exit 7"
+            }),
+        )?;
+        wire::send_files(&mut host, tempfile::tempdir()?.path())?;
+        let mut frames = vec![];
+        let reply: VmReply =
+            live::Output::relay(1, false, &mut frames, None, true).receive(&mut host)?;
+        assert_eq!(reply.reply.code, 7);
+        assert!(reply.reply.log.is_empty());
+        assert!(frames.starts_with(&[255; 4]));
+        assert!(frames.len() > wire::LOG_LIMIT as usize);
+        assert!(frames.ends_with(b"failure"));
+        worker.join().unwrap()
     }
 
     #[test]

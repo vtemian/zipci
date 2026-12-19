@@ -248,6 +248,34 @@ fn send(out: &mut impl Write, member: usize, chunk: &[u8]) -> Result<()> {
     Ok(())
 }
 
+// Reserve part of the live budget for the last lines. Once the job exits
+// we can distinguish an exact fit from an overflow without dropping data.
+const TAIL: usize = 64 * 1024;
+const NOTICE: &[u8] = b"\n[ZipCI truncated this job log. The final output follows.]\n";
+
+fn reserve(budget: u64) -> usize {
+    if budget > wire::LOG_LIMIT { TAIL } else { 0 }
+}
+
+// Only the unstreamed suffix is rewritten. Batch helpers can consequently
+// release excess space between members without racing the guest reader.
+pub fn compact(file: &std::fs::File, budget: u64) -> Result<()> {
+    use std::os::unix::fs::FileExt;
+    let size = file.metadata()?.len();
+    if size > budget {
+        let n = reserve(budget);
+        if n > 0 {
+            let mut end = vec![0; n];
+            end[..NOTICE.len()].copy_from_slice(NOTICE);
+            let tail = &mut end[NOTICE.len()..];
+            file.read_exact_at(tail, size - tail.len() as u64)?;
+            file.write_all_at(&end, budget - n as u64)?;
+        }
+        file.set_len(budget)?;
+    }
+    Ok(())
+}
+
 // Secret jobs never write command output to a guest log file. Continue
 // draining after the cap so a noisy child cannot deadlock on a full pipe.
 #[cfg(any(target_os = "linux", test))]
@@ -271,16 +299,24 @@ pub fn protected(
         .spawn()?;
     drop(command);
     let mut filter = crate::secrets::Redactor::new(keys);
-    let mut remaining = budget_bytes as usize;
-    let mut budget = remaining;
+    let reserved = reserve(budget_bytes);
+    let mut head = budget_bytes as usize - reserved;
+    let mut tail = std::collections::VecDeque::new();
+    let mut truncated = false;
     let mut emit = |bytes: Vec<u8>| -> Result<()> {
-        let n = budget.min(bytes.len());
+        let n = head.min(bytes.len());
         for chunk in bytes[..n].chunks(CHUNK) {
             send(stream, 0, chunk)?;
         }
-        budget -= n;
+        head -= n;
+        tail.extend(&bytes[n..]);
+        if tail.len() > reserved {
+            truncated = true;
+            tail.drain(..tail.len() - reserved);
+        }
         Ok(())
     };
+    let mut after_exit = 0;
     let mut buf = [0; CHUNK];
     loop {
         let exited = child.try_wait()?.is_some();
@@ -301,18 +337,22 @@ pub fn protected(
             }
             Err(e) => return Err(e.into()),
         };
-        if remaining > 0 {
-            let n = n.min(remaining);
-            emit(filter.push(&buf[..n], false))?;
-            remaining -= n;
-        } else if exited {
-            break;
+        emit(filter.push(&buf[..n], false))?;
+        if exited {
+            // A detached descendant may keep writing after the shell dies.
+            after_exit += n;
+            if after_exit > 1024 * 1024 {
+                break;
+            }
         }
     }
-    // A value may extend past the truncation boundary. Withhold the
-    // unresolved suffix in that case, even if it is only a single byte.
-    if remaining != 0 {
-        emit(filter.push(&[], true))?;
+    emit(filter.push(&[], true))?;
+    if truncated && reserved > 0 {
+        tail.drain(..NOTICE.len());
+        send(stream, 0, NOTICE)?;
+    }
+    for chunk in tail.make_contiguous().chunks(CHUNK) {
+        send(stream, 0, chunk)?;
     }
     Ok(child.wait()?)
 }
@@ -329,11 +369,20 @@ pub fn follow(
     use std::os::unix::fs::FileExt;
     let mut buf = [0; CHUNK];
     let mut offsets = vec![0; files.len()];
+    let head = budget_bytes - reserve(budget_bytes) as u64;
     loop {
-        let status = child.try_wait()?;
+        let status = if offsets.iter().all(|n| *n == head) {
+            Some(child.wait()?)
+        } else {
+            child.try_wait()?
+        };
+        let end = if status.is_some() { budget_bytes } else { head };
         for (i, (file, offset)) in files.iter().zip(&mut offsets).enumerate() {
-            while *offset < budget_bytes {
-                let len = CHUNK.min((budget_bytes - *offset) as usize);
+            if status.is_some() && end > head {
+                compact(file, budget_bytes)?;
+            }
+            while *offset < end {
+                let len = CHUNK.min((end - *offset) as usize);
                 let n = file.read_at(&mut buf[..len], *offset)?;
                 if n == 0 {
                     break;
@@ -344,9 +393,6 @@ pub fn follow(
         }
         if let Some(status) = status {
             return Ok(status);
-        }
-        if offsets.iter().all(|n| *n == budget_bytes) {
-            return Ok(child.wait()?);
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
@@ -394,7 +440,15 @@ mod tests {
             .arg(r#"printf start; printf %s "$TOKEN" >&2; head -c 500000 /dev/zero"#);
         let mut raw = vec![];
         assert!(protected(command, &values, &mut raw, wire::LOG_LIMIT)?.success());
-        let mut reader = &raw[..];
+        let text = unframe(&raw)?;
+        assert!(!text.windows(7).any(|s| s == b"fixture"));
+        assert!(text.starts_with(b"start***"));
+        assert_eq!(text.len(), wire::LOG_LIMIT as usize);
+        Ok(())
+    }
+
+    fn unframe(raw: &[u8]) -> Result<Vec<u8>> {
+        let mut reader = raw;
         let mut text = vec![];
         while !reader.is_empty() {
             let mut prefix = [0; 4];
@@ -404,9 +458,59 @@ mod tests {
             text.extend_from_slice(&reader[..n]);
             reader = &reader[n..];
         }
-        assert!(!text.windows(7).any(|s| s == b"fixture"));
-        assert!(text.starts_with(b"start***"));
-        assert!(text.len() <= wire::LOG_LIMIT as usize);
+        Ok(text)
+    }
+
+    #[test]
+    fn protected_and_ordinary_failures_keep_a_bounded_tail() -> Result<()> {
+        use std::process::Command;
+        let values = Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        let budget = wire::LOG_LIMIT + TAIL as u64;
+        for secret in [true, false] {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-ec").arg(
+                r#"printf start; head -c 500000 /dev/zero; printf 'failed %s' "$TOKEN" >&2; exit 9"#,
+            );
+            let mut raw = vec![];
+            let status = if secret {
+                protected(command, &values, &mut raw, budget)?
+            } else {
+                let file = tempfile::tempfile()?;
+                let mut child = command
+                    .env_remove("TOKEN")
+                    .stdout(file.try_clone()?)
+                    .stderr(file.try_clone()?)
+                    .spawn()?;
+                follow(&mut child, &[file], &mut raw, budget)?
+            };
+            assert_eq!(status.code(), Some(9));
+            let text = unframe(&raw)?;
+            assert_eq!(text.len(), budget as usize);
+            assert!(text.starts_with(b"start"));
+            assert!(text[text.len() - TAIL..].starts_with(NOTICE));
+            assert!(text.ends_with(if secret { b"failed ***" } else { b"failed " }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn keep_exactly_sized_logs_and_use_the_tail_when_one_byte_over() -> Result<()> {
+        use std::os::unix::fs::FileExt;
+        let budget = limit(true);
+        assert_eq!(budget, 16 * 1024 * 1024);
+        let file = tempfile::tempfile()?;
+        file.write_all_at(b"last", budget - 4)?;
+        compact(&file, budget)?;
+        let mut byte = [0];
+        file.read_exact_at(&mut byte, budget - TAIL as u64)?;
+        assert_eq!(byte, [0]);
+        file.write_all_at(b"!", budget)?;
+        compact(&file, budget)?;
+        let mut end = vec![0; TAIL];
+        file.read_exact_at(&mut end, budget - TAIL as u64)?;
+        assert!(end.starts_with(NOTICE));
+        assert!(end.ends_with(b"last!"));
+        assert_eq!(file.metadata()?.len(), budget);
         Ok(())
     }
 
