@@ -6,6 +6,25 @@ use a ZipCI access token from your administrator. Keep it out of URLs.
 The console uses a session cookie and clears the token field after submission.
 Use **Sign out** to end the session.
 
+## Add a repository
+
+Administrators with onboarding enabled can select **Add repository** on
+the runs page. Setup opens automatically when the account has no repositories.
+
+1. If prompted, connect a fine-grained GitHub token restricted to the
+   repositories you plan to build. Grant metadata and contents read access
+   and commit statuses write access.
+2. Select a repository and preview the pipeline on its default branch.
+   ZipCI looks for a native pipeline or an importable GitHub Actions workflow.
+   Previewing a pipeline does not execute it.
+3. Review the source and generated pipeline. Check the alias and approve
+   only if you trust the code and future pushes to this branch.
+4. Keep the final page open. In the GitHub repository settings, add a webhook
+   using the payload URL and one-time secret. If ZipCI shows a relative path,
+   configure an HTTPS reverse proxy and use the full public URL. Set the
+   content type to `application/json`, subscribe to push events only and
+   enable the webhook. Leaving the page clears the secret.
+
 ## Find a failed job
 
 1. Choose a repository in the header. Filter **Runs** by status or search

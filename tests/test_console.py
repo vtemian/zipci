@@ -97,6 +97,12 @@ class Console(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 self.check_page("/?repo=app&view=deployments&run=101&test=" + scenario, 375)
 
+    def test_setup(self):
+        self.check_page("/?test=admin")
+        self.check_page("/?setup=1&test=no-admin")
+        self.check_page("/?test=setup", 375)
+        self.check_page("/?setup=1&test=setup-errors", 375)
+
     def test_auth(self):
         self.check_page("/?test=auth", 390)
 

@@ -45,7 +45,30 @@
     if (path === "/auth/logout") { signed = false; return new Response(null, {status: 204}); }
     if (!signed) return denied();
     if (path === "/auth/token") return ok({});
-    if (path === "/api/repos") return ok({repos: scenario === "auth" ? [] : [repo]});
+    if (path === "/api/repos") return ok({
+      repos: ["auth", "setup"].includes(scenario) ? [] : [repo],
+      onboarding: ["admin", "setup", "setup-errors"].includes(scenario)
+    });
+    if (path.startsWith("/api/setup")) {
+      check(["setup", "setup-errors"].includes(scenario), "setup not permitted");
+      const data = opts.body && JSON.parse(opts.body);
+      if (path === "/api/setup") {
+        if (data) check(data.token === "synthetic", "token");
+        return ok({connected: scenario === "setup-errors" || !!data, public_url: null});
+      }
+      if (path.startsWith("/api/setup/repos?page=")) {
+        return ok({repos: [{repo: "example/web.app", branch: "stable"}], more: path.endsWith("=1")});
+      }
+      check(data.repo === "example/web.app" && data.branch === "stable", "default branch");
+      if (path.endsWith("preview")) {
+        if (scenario === "setup-errors" && polls++ === 0) return new Response(null, {status: 422});
+        return ok({source: "zipci.toml", digest: "123abc", pipeline: "<img src=x>"});
+      }
+      check(path.endsWith("approve") && data.digest === "123abc" && !data.pipeline, "review digest");
+      operation = data;
+      if (scenario === "setup-errors") return new Response(null, {status: 409});
+      return ok({webhook: "/github/site", secret: "one-time", alias: data.alias});
+    }
     if (path === "/api/repos/app/runs") return ok({runs: Array.from({length: 50}, (_, i) =>
       ({...sample, id: 101 - i, phase: i ? "success" : "failure"}))});
     if (path === "/api/repos/app/runs?before=52") return ok({runs: [
@@ -109,7 +132,7 @@
     throw Error("Unexpected request " + path);
   };
   async function test() {
-    await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result") || $(".deployment"));
+    await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result") || $(".deployment") || $("#github-token") || $("#source"));
     if (scenario === "auth") {
       check($(".signin a").getAttribute("href") === "/auth/github?next=%2F%3Ftest%3Dauth", "return URL");
       $("#token").value = "bad";
@@ -123,6 +146,42 @@
       $("nav button").click();
       await until(() => $("#token"));
       check(!signed && $("#token"), "logout");
+    } else if (scenario === "admin" || scenario === "no-admin") {
+      check(!!$('a[href="/?setup=1"]') === (scenario === "admin") && !$(".setup"), "admin access");
+    } else if (scenario.startsWith("setup")) {
+      const submit = () => $(".setup").requestSubmit();
+      if (scenario === "setup") {
+        const input = $("#github-token");
+        input.value = "synthetic";
+        submit();
+        await until(() => $("#source"));
+        check(!input.value && !location.href.includes("synthetic"), "clear token");
+        $(".setup .row button").click();
+        await until(() => $(".setup .row").textContent.includes("Page 2"));
+      }
+      $("#source").value = "0";
+      submit();
+      if (scenario === "setup-errors") {
+        await until(() => $(".setup [role=alert]").textContent.includes("supported"));
+        submit();
+      }
+      await until(() => $("#trust"));
+      check($("#alias").value === "example-web-app" && !$(".setup img") && $(".setup pre"), "preview");
+      submit();
+      check(!operation && !$("#trust").validity.valid, "explicit trust");
+      $("#trust").checked = true;
+      $("#alias").value = "site";
+      submit();
+      if (scenario === "setup-errors") {
+        await until(() => $(".setup [role=alert]").textContent.includes("expired"));
+      } else {
+        await until(() => $("#webhook"));
+        check(operation.alias === "site" && $("#webhook").value === "/github/site", "approved alias");
+        check($(".setup").textContent.includes("HTTPS") && $("#webhook-secret").value === "one-time", "secret");
+        check(!location.href.includes("one-time") && $(".setup a").search === "?repo=site", "history");
+        window.dispatchEvent(new Event("pagehide"));
+        check(!$("#webhook-secret").value, "clear secret");
+      }
     } else if (scenario === "history") {
       check($("nav select").value === "app" && document.querySelectorAll(".run").length === 50, "load first page");
       check($(".run-link").pathname === "/runs/app/101" && !$(".run img"), "escaped title and run link");
