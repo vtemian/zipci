@@ -22,6 +22,7 @@ mod proof;
 mod provision;
 mod remote;
 mod requirements;
+mod results;
 mod setup_server;
 mod skill;
 mod source_disk;
@@ -1417,6 +1418,7 @@ const SERVER_HELP: &str = "ZipCI server (Linux KVM)
   zipci server source-disk --output FILE [--group NAME] [--repo DIR] [--rev COMMIT] [--pipeline FILE] [--json]
   zipci server environment --tools python,node [--dry-run] [--json]
   zipci server github <serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+  zipci server results --artifacts DIR [--json | --download JOB/FILE]
   zipci server doctor [--profile FILE] [--json]
 
 Default profile: /srv/zipci/bundle/profile.toml
@@ -1445,6 +1447,7 @@ fn cli() -> Result<()> {
         // internal guest/worker entry points for an unknown subcommand.
         match (client, action.as_str()) {
             (false, "setup") => return provision::run(args),
+            (false, "results") => return results::run(args),
             (false, "source-disk") => return source_disk::build(args),
             (false, "doctor") => {
                 let mut options = vec!["--server".into()];
