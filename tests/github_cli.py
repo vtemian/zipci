@@ -1,5 +1,6 @@
 """Offline end-to-end test. Usage: python3 tests/github_cli.py /path/to/zipci"""
 import argparse
+import base64
 import contextlib
 import hashlib
 import hmac
@@ -50,7 +51,7 @@ if "fetch" in args:
         assert os.environ["GIT_ALLOW_PROTOCOL"] == "https"
         assert "http.followRedirects=false" in args
         auth = os.environ["GIT_CONFIG_VALUE_0"].removeprefix("Authorization: Basic ")
-        secret = (root / "token").read_text().strip()
+        secret = (root / ("minted" if (root / "minted").exists() else "token")).read_text().strip()
         assert base64.b64decode(auth).decode() == "x-access-token:" + secret
         assert all(secret not in a and auth not in a for a in args)
     else:
@@ -71,9 +72,10 @@ os.execv({shutil.which("git")!r}, ["git", *args])
 import http.client
 assert args[0] == "--disable" and "@-" in args and "-L" not in args
 assert args[args.index("--proto")+1] == "=https"
-assert args[-1].startswith("https://api.github.com/repos/demo/app/")
+assert args[-1].startswith("https://api.github.com/repos/demo/app/") or args[-1] == "https://api.github.com/app/installations/77/access_tokens"
 assert all((root / "token").read_text().strip() not in a for a in args)
 auth = sys.stdin.read().strip().removeprefix("Authorization: ")
+assert auth.startswith("Bearer ") and all(auth[7:] not in a for a in args)
 conn = http.client.HTTPConnection("127.0.0.1", {port}, timeout=3)
 payload = args[args.index("--data-binary")+1].encode() if "--data-binary" in args else None
 conn.request(args[args.index("--request")+1], args[-1][len("https://api.github.com"):],
@@ -156,7 +158,7 @@ write=["demo"]
     for_web.chmod(0o600)
     (root / "dashboard-token").chmod(0o600)
     statuses, seen, rejected, links = [], [], [], []
-    checks, updates = {}, []
+    checks, updates, issued = {}, [], []
     identity = {"full_name": "demo/app"}
     push = dict(repository=identity, ref="refs/heads/main", after=sha, deleted=False,
                 handler="touch should-not-execute", repository_url="file:///ignored")
@@ -171,7 +173,8 @@ write=["demo"]
             pass
 
         def reply(self, body, status):
-            assert self.headers["Authorization"] == f"Bearer {token}"
+            if self.path != "/app/installations/77/access_tokens":
+                assert self.headers["Authorization"] == "Bearer " + (issued[-1] if issued else token)
             self.send_response(status)
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())
@@ -197,6 +200,26 @@ write=["demo"]
             self.reply(check, 503 if len(updates) == 1 else 200)
 
         def do_POST(self):
+            if self.path == "/app/installations/77/access_tokens":
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                assert body == dict(repositories=["app"], permissions=dict(
+                    checks="write", contents="read", pull_requests="read"))
+                scheme, jwt = self.headers["Authorization"].split()
+                head, claims, sig = jwt.split(".")
+                decode = lambda x: base64.urlsafe_b64decode(x + "==")
+                assert scheme == "Bearer" and json.loads(decode(head))["alg"] == "RS256"
+                data = json.loads(decode(claims))
+                now = time.time()
+                assert data["iss"] == "42" and now-90 < data["iat"] < now < data["exp"] <= now+600
+                signature = root / "signature"
+                signature.write_bytes(decode(sig))
+                subprocess.run(["openssl", "dgst", "-sha256", "-verify", root / "pub",
+                                "-signature", signature], input=(head+"."+claims).encode(),
+                               check=True, capture_output=True)
+                issued.append("ghs_" + secrets.token_hex(32))
+                (root / "minted").write_text(issued[-1])
+                end = time.gmtime(now + (120 if len(issued) == 1 else 3600))
+                return self.reply(dict(token=issued[-1], expires_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", end)), 201)
             if self.path == "/repos/demo/app/check-runs":
                 data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 check_id = len(checks) + 300
@@ -470,6 +493,22 @@ write=["demo"]
                 assert note["annotation_level"] == "failure" and "sample" in note["message"]
                 for private in ("private-name", "private-detail", str(root), "should-not-execute"):
                     assert private not in json.dumps(output)
+            pem = root / "private.pem"
+            subprocess.run(["openssl", "genrsa", "-out", pem, "2048"], check=True, capture_output=True)
+            pem.chmod(0o600)
+            subprocess.run(["openssl", "rsa", "-in", pem, "-pubout", "-out", root / "pub"],
+                           check=True, capture_output=True)
+            cfg = config.read_text()
+            app_auth = f"installation_id=77\napp_private_key_file='{pem}'\n"
+            config.write_text(cfg + app_auth)
+            cli("list", fail=True)
+            config.write_text(cfg.replace(f"token_file='{root / 'token'}'\n", "") + app_auth)
+            with listener() as port:
+                cli("rerun", "--id", 1)
+                assert phase(18, "success")["check_run_id"] == 304
+                # A nearly expired token refreshes and the new token is reused.
+                assert len(issued) == 2
+                assert all(secret not in ledger.read_text() for secret in issued)
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
     for path in [state / "runs.json", *state.glob("run-*.log")]:
