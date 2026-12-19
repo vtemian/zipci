@@ -52,6 +52,8 @@ struct Config {
     secret_file: PathBuf,
     token_file: PathBuf,
     #[serde(default)]
+    https_fetch: bool,
+    #[serde(default)]
     execution: execution::Policy,
     profile: Option<PathBuf>,
     pipeline: Option<PathBuf>,
@@ -658,6 +660,28 @@ impl Config {
             None => format!("refs/heads/{}", self.branch),
         };
         let mut fetch = git();
+        let url = if self.https_fetch {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let auth = STANDARD.encode(format!("x-access-token:{}", token(&self.token_file)?));
+            // Scoped to this fetch. Never put credentials in the URL, process
+            // arguments, mirror config or a job, and never follow a rename.
+            fetch
+                .args(["-c", "http.followRedirects=false"])
+                .env("GIT_ALLOW_PROTOCOL", "https")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
+                .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {auth}"));
+            format!("https://github.com/{}.git", self.repo)
+        } else {
+            fetch.env(
+                "GIT_SSH_COMMAND",
+                "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10",
+            );
+            if let Some(sock) = env::var_os("SSH_AUTH_SOCK") {
+                fetch.env("SSH_AUTH_SOCK", sock);
+            }
+            format!("git@github.com:{}.git", self.repo)
+        };
         fetch
             .arg("-C")
             .arg(repo)
@@ -666,18 +690,11 @@ impl Config {
                 "--no-tags",
                 "--no-recurse-submodules",
                 "--no-write-fetch-head",
-                &format!("git@github.com:{}.git", self.repo),
+                &url,
                 &format!("+{reference}:refs/zipci/incoming"),
             ])
-            .env(
-                "GIT_SSH_COMMAND",
-                "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10",
-            )
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(sock) = env::var_os("SSH_AUTH_SOCK") {
-            fetch.env("SSH_AUTH_SOCK", sock);
-        }
         match self.supervise(r.id, &mut fetch, Duration::from_secs(300))? {
             Phase::Success => {}
             Phase::Cancelled => return Ok(Phase::Cancelled),

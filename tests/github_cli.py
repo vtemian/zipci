@@ -44,7 +44,17 @@ if "GH_TOKEN" in os.environ or "GITHUB_TOKEN" in os.environ:
     (bin_dir / "git").write_text(preamble + f"""
 import time
 if "fetch" in args:
-    assert args[-2] == "git@github.com:demo/app.git"
+    if (root / "https").exists():
+        import base64
+        assert args[-2] == "https://github.com/demo/app.git"
+        assert os.environ["GIT_ALLOW_PROTOCOL"] == "https"
+        assert "http.followRedirects=false" in args
+        auth = os.environ["GIT_CONFIG_VALUE_0"].removeprefix("Authorization: Basic ")
+        secret = (root / "token").read_text().strip()
+        assert base64.b64decode(auth).decode() == "x-access-token:" + secret
+        assert all(secret not in a and auth not in a for a in args)
+    else:
+        assert args[-2] == "git@github.com:demo/app.git"
     assert args[-1] in ("+refs/heads/main:refs/zipci/incoming", "+refs/pull/7/head:refs/zipci/incoming")
     args[-2] = str(root / "repo")
     with (root / "fetches").open("a") as f:
@@ -52,6 +62,8 @@ if "fetch" in args:
     if (root / "hold").exists():
         (root / "started").write_text(str(os.getpid()))
         time.sleep(30)
+else:
+    assert "GIT_CONFIG_VALUE_0" not in os.environ
 os.environ["GIT_ALLOW_PROTOCOL"] = "file"
 os.execv({shutil.which("git")!r}, ["git", *args])
 """)
@@ -314,6 +326,8 @@ write=["demo"]
             else:
                 raise AssertionError("cancelled fetch still running")
             phase(7, "cancelled", sent=False)
+        config.write_text(config.read_text() + "https_fetch=true\n")
+        (root / "https").touch()
         with listener() as port:
             send(push, 204)
             assert len(cli("list")["runs"]) == 7

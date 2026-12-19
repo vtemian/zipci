@@ -4,7 +4,7 @@ Use one listener per **trusted repository and branch** on a configured [Firecrac
 
 ## Configure the service user
 
-Install Git, OpenSSH and curl. Give a dedicated worker account a read-only SSH deploy key for the repository and a verified `github.com` host key. Check that `git ls-remote git@github.com:example/app.git refs/heads/main` works as that account without prompting. Use a trusted system PATH and a private parent directory for state.
+Install Git, OpenSSH and curl. Give a dedicated worker account a read-only SSH deploy key for the repository and a verified `github.com` host key. Check that `git ls-remote git@github.com:example/app.git refs/heads/main` works as that account without prompting. For HTTPS instead, set `https_fetch = true` in the repository config and grant the API token read access to Contents. This skips the SSH key and rejects redirects. Use a trusted system PATH and a private parent directory for state.
 
 Create three regular files owned by that account, each mode `0600` or `0400`, under an administrator-controlled directory.
 
