@@ -105,6 +105,9 @@ def smoke(cli, busybox, root):
     (repo / "src/common").write_text("updated shared input")
     commit(repo, "force streaming fallback")
     check_phase(cli, root, repo, profile, "changed", 2, 0)
+    # Reuse the standalone snapshot to verify the server and guest together.
+    call(sys.executable, "-IB", Path(__file__).resolve().parents[1] / "tests/ci_live.py",
+         cli, base / "bundle/profile.toml")
 
 
 if __name__ == "__main__":
