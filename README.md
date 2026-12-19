@@ -10,6 +10,18 @@ Self-hosted CI for trusted projects on bare metal. Run independent jobs in paral
 zipci server setup
 ```
 
+## Run the CI service
+
+With this development build, start the [server](docs/server.md) as the worker account.
+
+```sh
+zipci server start
+```
+
+Open the [console](docs/console.md) on the worker’s loopback port 8080, sign in with the private owner token and add a trusted repository. Review the pipeline and connect the GitHub webhook. A status link opens the exact run, where you can follow job logs, inspect tests, download artifacts and retry failures.
+
+The [remote CLI](docs/client-api.md) also supports `zipci runs`, `zipci logs 418 --job django --follow`, `zipci rerun 418 --failed` and `zipci cancel 418`. Configure [GitHub App checks](docs/github-checks.md) or [deployment approvals](docs/deployments.md) when needed.
+
 ## Client
 
 Run from a Git repository on macOS or Linux. Replace `ci` with your worker’s SSH alias.

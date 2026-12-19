@@ -1,6 +1,6 @@
 # Run ZipCI from GitHub
 
-Use one listener per **trusted repository and branch** on a configured [Firecracker worker](first-worker.md). Protect the branch. A push to that branch authorizes execution of its pipeline and code. PRs are disabled until you explicitly opt in.
+Use the [multi-repository server](server.md) for the web console and authenticated remote access. The standalone listener below handles one **trusted repository and branch** on a configured [Firecracker worker](first-worker.md). Protect the branch. A push to that branch authorizes execution of its pipeline and code. PRs are disabled until you explicitly opt in.
 
 For optional [GitHub App checks](github-checks.md), choose automatic installation authentication or a managed token file to enable summaries, annotations and signed reruns.
 
@@ -11,7 +11,7 @@ Install Git, OpenSSH and curl. Give a dedicated worker account a read-only SSH d
 Create three regular files owned by that account, each mode `0600` or `0400`, under an administrator-controlled directory.
 
 * `webhook.key` contains a unique random webhook secret of at least 32 bytes. Use the same value in the repository webhook settings.
-* `github.token` contains a repository-scoped GitHub token with [commit statuses write](https://docs.github.com/en/rest/commits/statuses#create-a-commit-status) and, for PRs, [pull requests read](https://docs.github.com/en/rest/pulls/reviews#get-a-review-for-a-pull-request). Keep both credentials out of the repository, guest, environment and command line.
+* `github.token` contains a repository-scoped GitHub token with [commit statuses write](https://docs.github.com/en/rest/commits/statuses#create-a-commit-status) and, for PRs, [pull requests read](https://docs.github.com/en/rest/pulls/reviews#get-a-review-for-a-pull-request). Keep both credentials out of the repository, guest and command line. HTTPS checkout passes the authorization header to the dedicated Git process through its private environment.
 * `github.toml` selects the repository, branch and private files. Use the exact owner and repository capitalization GitHub sends.
 
 ```toml
@@ -74,7 +74,7 @@ Set top-level `retention_attempts` per repository to keep logs and artifacts for
 
 The worker processes old attempts incrementally between runs and while idle. It preserves run and job history, active runs and the parent of each pending failed-only retry. Run details from `history --id ID` and the API show `data_expired: true` after expiration. A later retry can rebuild outputs that have expired. Expired artifacts also leave the flaky-test comparison window. Keep operator files outside the private state directory. Monitor disk usage separately for mirrors, caches and large attempts.
 
-One listener processes one run at a time with parallel jobs. The queue admits up to 64 active runs and retains 256 records, each with up to 2 MiB of log output. Replay protection survives restart for retained deliveries. Interrupted runs are marked as errors. Pushes and each PR number have separate caches. There is no public logs endpoint, deployment automation or remote rerun button.
+One listener processes one run at a time with parallel jobs. The queue admits up to 64 active runs and retains 256 records, each with up to 2 MiB of log output. Replay protection survives restart for retained deliveries. Interrupted runs are marked as errors. Pushes and each PR number have separate caches. Use the integrated [console](console.md) for authenticated logs, deployment controls and remote retries.
 
 Run the offline integration fixture with `cargo test --locked --test github_cli`. It uses two loopback servers, a temporary Git repository, synthetic credentials and a deliberately absent VM to exercise both cache hits and misses.
 
