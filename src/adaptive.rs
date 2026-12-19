@@ -192,6 +192,7 @@ fn result_frames(root: &std::path::Path, count: usize) -> Result<Vec<Delivered>>
             Ok(Delivered {
                 output,
                 reply: wire::Reply {
+                    failed_outputs: false,
                     code: outcome.code,
                     log: outcome.log,
                 },

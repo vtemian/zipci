@@ -21,6 +21,7 @@ use std::{
 const PROTOCOL: u32 = 1;
 const CACHED_PROTOCOL: u32 = 2;
 const LIVE: u32 = 4;
+const FAILED_OUTPUTS: u32 = 8;
 const MISMATCH: &str = "worker protocol mismatch";
 
 fn protocol(cache: Option<&str>) -> u32 {
@@ -122,7 +123,12 @@ fn serve(
 ) -> Result<()> {
     let hello: Hello = wire::recv(input)?;
     let version = hello.version;
-    ensure!(version & !LIVE == protocol(cache), MISMATCH);
+    let failed_outputs = version & FAILED_OUTPUTS != 0;
+    ensure!(
+        version & !(LIVE | FAILED_OUTPUTS) == protocol(cache)
+            && (!failed_outputs || version & LIVE != 0),
+        MISMATCH
+    );
     let vm = select(profile, profiles, hello.named.as_deref())?;
     wire::send(
         output,
@@ -162,11 +168,11 @@ fn serve(
             Some(batch) => batch.relay(guest),
             None => relay(input, guest),
         },
-        &mut live::Output::Relay(members, output),
+        &mut live::Output::relay(members, failed_outputs, output),
     )?;
-    let success = reply.code == 0;
+    let has_files = reply.code == 0 || reply.failed_outputs;
     wire::send(output, &Response::Reply(reply))?;
-    if success {
+    if has_files {
         wire::send_files(output, &out)?;
     }
     output.flush()?;
@@ -285,7 +291,13 @@ impl Remote<'_> {
         logs: &mut live::Output,
     ) -> Result<Option<Reply>> {
         let members = logs.count();
-        let requested = protocol(self.input_cache) | if members > 0 { LIVE } else { 0 };
+        let requested = protocol(self.input_cache)
+            | if members > 0 { LIVE } else { 0 }
+            | if logs.failed_outputs() {
+                FAILED_OUTPUTS
+            } else {
+                0
+            };
         wire::send(
             &mut output,
             &Hello {
@@ -333,9 +345,7 @@ impl Remote<'_> {
             Response::Error(e) => bail!("worker execution failed: {e}"),
             _ => bail!("expected worker reply"),
         };
-        if reply.code == 0 {
-            wire::receive_files(input, out)?;
-        }
+        reply.receive_outputs(input, out, logs.failed_outputs() && members == 1)?;
         ensure!(
             input.read(&mut [0])? == 0,
             "unexpected trailing worker data"
@@ -540,6 +550,10 @@ assert job.get("live") == (1 if version & 4 else None)
 assert recv() == []
 if mode == "late":
     send(refuse)
+elif mode in ("diagnostics", "unsolicited"):
+    send({"Reply": {"code": 7, "log": "", "failed_outputs": True}})
+    send([{"path": "report", "size": 4, "executable": False}])
+    writer.write(b"file")
 else:
     if mode == "live":
         writer.write(b"\x80\x00\x00\x03now")
@@ -552,7 +566,13 @@ else:
             program: path.to_str().unwrap(),
             ..remote()
         };
-        for (mode, versions) in [("legacy", "51"), ("live", "5"), ("late", "5")] {
+        for (mode, versions) in [
+            ("legacy", "51"),
+            ("live", "5"),
+            ("late", "5"),
+            ("unsolicited", "5"),
+            ("diagnostics", "13"),
+        ] {
             fs::write(dir.path().join("mode"), mode)?;
             fs::write(dir.path().join("versions"), "")?;
             let mut chunks = vec![];
@@ -565,11 +585,22 @@ else:
                     submissions += 1;
                     wire::send(out, &Vec::<Entry>::new())
                 },
-                &mut live::Output::Relay(1, &mut chunks),
+                &mut live::Output::relay(1, mode == "diagnostics", &mut chunks),
             );
             assert_eq!(submissions, 1);
             assert_eq!(fs::read_to_string(dir.path().join("versions"))?, versions);
-            if mode == "late" {
+            if mode == "unsolicited" {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unexpected failed outputs")
+                );
+                assert!(!dir.path().join("report").exists());
+            } else if mode == "diagnostics" {
+                assert_eq!(result?.code, 7);
+                assert_eq!(fs::read(dir.path().join("report"))?, b"file");
+            } else if mode == "late" {
                 assert!(result.unwrap_err().to_string().contains("execution failed"));
             } else {
                 let reply = result?;
