@@ -1,4 +1,6 @@
 //! Read an attempt's exported artifacts without following links.
+mod junit;
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -153,19 +155,28 @@ impl Listing {
     }
 }
 
-pub(crate) fn report(dir: &Path, _previous: &[PathBuf]) -> Result<Value> {
+fn scan(dir: &Path) -> Result<(Listing, Vec<junit::Case>, Vec<String>)> {
     let mut listing = Listing::default();
-    match root(dir) {
-        Ok(folder) => listing.walk(folder, "", 1)?,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+    let folder = match root(dir) {
+        Ok(folder) => folder,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((listing, vec![], vec![])),
         Err(e) => return Err(e.into()),
-    }
+    };
+    listing.walk(folder.try_clone()?, "", 1)?;
     listing.files.sort_by(|a, b| a.path.cmp(&b.path));
     let mut warnings = Vec::new();
     if listing.skipped {
-        warnings.push("Some artifact entries were unsafe, unreadable or over the listing limit.");
+        warnings.push(
+            "Some artifact entries were unsafe, unreadable or over the listing limit.".into(),
+        );
     }
-    Ok(json!({"artifacts":listing.files, "warnings":warnings}))
+    let cases = junit::collect(&folder, &listing.files, &mut warnings);
+    Ok((listing, cases, warnings))
+}
+
+pub(crate) fn report(dir: &Path, _previous: &[PathBuf]) -> Result<Value> {
+    let (listing, cases, warnings) = scan(dir)?;
+    Ok(json!({"artifacts":listing.files, "tests":junit::summary(cases), "warnings":warnings}))
 }
 
 pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {

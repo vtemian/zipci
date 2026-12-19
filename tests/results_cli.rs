@@ -79,3 +79,65 @@ fn unsafe_paths_and_link_swaps_cannot_expose_other_files() -> anyhow::Result<()>
     assert!(!results(&alias).output()?.status.success());
     Ok(())
 }
+
+#[test]
+fn junit_counts_cases_across_jobs_without_copying_test_logs() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path();
+    fs::create_dir(dir.join("api"))?;
+    fs::create_dir_all(dir.join("ui/reports"))?;
+    fs::write(
+        dir.join("api/a.xml"),
+        r#"<?xml version="1.0"?>
+<testsuites><testsuite name="outer" tests="77"><testsuite name="suite">
+    <testcase classname="C" name="a &amp; b" time="1.2346"/>
+    <testcase name="b" time="0.5"><failure message="private">private</failure></testcase>
+    <testcase name="c"><skipped/></testcase>
+</testsuite></testsuite></testsuites>"#,
+    )?;
+    fs::write(
+        dir.join("ui/reports/b.XML"),
+        r#"<testsuite><testcase name="d"><error><![CDATA[private]]></error></testcase></testsuite>"#,
+    )?;
+    let listing = report(dir);
+    assert!(!listing.to_string().contains("private"));
+    let tests = &listing["tests"];
+    assert_eq!(tests["total"], 4);
+    assert_eq!(tests["passed"], 1);
+    assert_eq!(tests["failed"], 2);
+    assert_eq!(tests["skipped"], 1);
+    assert_eq!(tests["duration_ms"], 1735);
+    let first = &tests["cases"][0];
+    assert_eq!(first["name"], "a & b");
+    assert_eq!(first["suite"], "suite");
+    assert_eq!(first["class"], "C");
+    assert_eq!(first["duration_ms"], 1235);
+    assert_eq!(tests["cases"][3]["path"], "ui/reports/b.XML");
+    assert_eq!(tests["cases"][3]["status"], "failed");
+    Ok(())
+}
+
+#[test]
+fn malformed_or_oversized_xml_cannot_contribute_partial_cases() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let job = temp.path().join("unit");
+    fs::create_dir(&job)?;
+    let good = r#"<testsuite><testcase name="a"/></testsuite>"#;
+    fs::write(job.join("valid.xml"), good)?;
+    fs::write(job.join("partial.xml"), format!("{good}<testsuite>"))?;
+    fs::write(
+        job.join("external.xml"),
+        format!(r#"<!DOCTYPE testsuite SYSTEM "file:///etc/passwd">{good}"#),
+    )?;
+    fs::write(
+        job.join("invalid.xml"),
+        r#"<testsuite><testcase name="nan" time="NaN"/></testsuite>"#,
+    )?;
+    fs::write(job.join("ignored.xml"), r#"<other><testsuite/></other>"#)?;
+    fs::File::create(job.join("large.xml"))?.set_len(3 << 20)?;
+    let listing = report(temp.path());
+    assert_eq!(listing["tests"]["total"], 1);
+    assert_eq!(listing["artifacts"].as_array().unwrap().len(), 6);
+    assert_eq!(listing["warnings"].as_array().unwrap().len(), 4);
+    Ok(())
+}
