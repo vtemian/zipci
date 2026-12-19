@@ -899,7 +899,8 @@ mod tests {
         assert_eq!(&frame, b"\x80\0\0\x05ready");
         fs::write(signal, "")?;
         let mut forwarded = vec![];
-        let reply: VmReply = live::Output::relay(2, true, &mut forwarded).receive(&mut host)?;
+        let reply: VmReply =
+            live::Output::relay(2, true, &mut forwarded, None).receive(&mut host)?;
         assert_eq!(reply.reply.code, 0, "{}", reply.reply.log);
         assert_eq!(forwarded, b"\x81\0\0\x06failed");
         let out = tempfile::tempdir()?;

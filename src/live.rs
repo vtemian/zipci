@@ -77,12 +77,17 @@ impl<'a> Output<'a> {
         }
     }
 
-    pub fn relay(members: usize, failed_outputs: bool, output: &'a mut dyn Write) -> Self {
+    pub fn relay(
+        members: usize,
+        failed_outputs: bool,
+        output: &'a mut dyn Write,
+        keys: Option<&'a Values>,
+    ) -> Self {
         Self::Relay {
             members,
             failed_outputs,
             output,
-            keys: None,
+            keys,
         }
     }
 
@@ -314,7 +319,7 @@ mod tests {
         bytes.extend_from_slice(b"files");
         let mut reader = &bytes[..];
         let mut forwarded = vec![];
-        let result: i32 = Output::relay(2, false, &mut forwarded).receive(&mut reader)?;
+        let result: i32 = Output::relay(2, false, &mut forwarded, None).receive(&mut reader)?;
         assert_eq!(result, 42);
         assert_eq!(forwarded, frames);
         assert_eq!(reader, b"files");
