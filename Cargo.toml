@@ -11,6 +11,7 @@ name = "zipci"
 path = "src/main.rs"
 
 [dependencies]
+aho-corasick = "1"
 anyhow = "1"
 axum = { version = "0.8", default-features = false, features = ["json", "query", "http1", "tokio", "original-uri"] }
 base64 = "0.22"

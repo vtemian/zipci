@@ -25,6 +25,7 @@ mod provision;
 mod remote;
 mod requirements;
 mod results;
+mod secrets;
 mod setup_server;
 mod skill;
 mod source_disk;
@@ -71,6 +72,8 @@ struct Job {
     needs: Vec<String>,
     #[serde(default)]
     cache: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    secrets: Vec<String>,
     #[serde(default = "timeout_default")]
     timeout_secs: u64,
     #[serde(default = "one_slot")]
@@ -155,6 +158,13 @@ impl Pipeline {
                 ensure!(name_ok(profile), "{name}: invalid profile name");
             }
             ensure!(name_ok(name), "invalid job name {name:?}");
+            if !j.secrets.is_empty() {
+                secrets::validate(&j.secrets).with_context(|| format!("job {name}"))?;
+                ensure!(
+                    !j.cache && j.batch_group.is_none(),
+                    "{name}: jobs with secrets cannot be cached or batched"
+                );
+            }
             ensure!((1..=64).contains(&j.slots), "{name}: expected 1–64 slots");
             ensure!(
                 !j.command.is_empty() && j.command.len() <= 128 * 1024,
@@ -262,7 +272,8 @@ struct Repository {
 impl Repository {
     fn git(&self) -> Command {
         let mut cmd = Command::new("git");
-        cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        cmd.env_remove("ZIPCI_SECRETS_DIR")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .arg("-C")
             .arg(&self.path);
@@ -942,6 +953,12 @@ impl Run<'_> {
     ) -> Result<Product> {
         let t = Instant::now();
 
+        let keys = secrets::load(
+            &job.secrets,
+            &self.repo.path,
+            self.state,
+            self.options.shared,
+        )?;
         let extras = self.options.extras(job)?;
         let command = if job.auto_inputs {
             trace::command(&job.command)
@@ -960,7 +977,10 @@ impl Run<'_> {
         let disk = worker.is_none().then(|| executor.source_disk()).flatten();
         let mut send = |s: &mut dyn Write| transfer(self.repo, selected, deps, &extras, disk, s);
         let names = [n];
-        let mut logs = live::Output::local(&names);
+        let mut logs = match keys.as_ref() {
+            Some(keys) => live::Output::Local(&names, Some(keys)),
+            None => live::Output::local(&names),
+        };
         let reply = if let Some(w) = worker {
             eprintln!("{n}: worker {}", w.name);
             w.bind(job.profile.as_deref(), executor.identity())
@@ -1140,7 +1160,7 @@ impl Run<'_> {
                             &done,
                         )?,
                     };
-                    if !waited {
+                    if !waited && job.secrets.is_empty() {
                         if let Some(rec) = &recorder {
                             if let Some(product) = rec.prepare(next, &item.key)? {
                                 let ms = item.since.elapsed().as_millis() as u64;

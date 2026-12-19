@@ -217,6 +217,7 @@ struct Vm {
 impl Vm {
     fn launch(binary: &Path, socket: &Path, timeout: Duration, log: File) -> Result<Self> {
         let child = Command::new(binary)
+            .env_remove("ZIPCI_SECRETS_DIR")
             .arg("--api-sock")
             .arg(socket)
             .stdin(Stdio::null())
@@ -291,6 +292,11 @@ impl Executor for Profile {
     ) -> Result<Reply> {
         let start = Instant::now();
         let setup_started = start;
+        let credentials = logs.keys();
+        ensure!(
+            credentials.is_none() || logs.count() == 1,
+            "protected jobs cannot share a guest"
+        );
         // KVM allocation and vsock setup can fail before the handshake.
         // Never retry after beginning to send a request.
         let mut delays = [0, 250, 1000, 3000].into_iter().peekable();
@@ -338,7 +344,11 @@ impl Executor for Profile {
                 &self.firecracker,
                 &api_sock,
                 remaining,
-                File::create(&log_path)?,
+                if credentials.is_some() {
+                    File::options().write(true).open("/dev/null")?
+                } else {
+                    File::create(&log_path)?
+                },
             )?;
             crate::benchmark::vm_launched();
             let mut phase = RestorePhase::Startup;
@@ -389,7 +399,11 @@ impl Executor for Profile {
                     &mut s,
                     &VmRequest {
                         request: Request {
-                            version: wire::VERSION,
+                            version: if credentials.is_some() {
+                                crate::secrets::VERSION
+                            } else {
+                                wire::VERSION
+                            },
                             command: command.into(),
                         },
                         benchmark: crate::benchmark::enabled(),
@@ -397,17 +411,29 @@ impl Executor for Profile {
                         failed_outputs: logs.failed_outputs(),
                     },
                 )?;
+                if let Some(keys) = credentials {
+                    keys.handshake(&mut s)?;
+                }
                 send_inputs(&mut s)?;
-                let VmReply { reply, timings } = logs.receive(&mut s)?;
+                let VmReply { mut reply, timings } = logs.receive(&mut s)?;
+                logs.mask_reply(&mut reply);
                 if let Some(t) = timings {
                     crate::benchmark::record_guest(t);
                 }
-                reply.receive_outputs(&mut s, out, logs.failed_outputs() && logs.count() == 1)?;
+                reply.receive_outputs(
+                    &mut s,
+                    out,
+                    logs.failed_outputs() && logs.count() == 1,
+                    credentials,
+                )?;
                 Ok(reply)
             })();
             drop(vm);
             if result.is_ok() {
                 return result;
+            }
+            if credentials.is_some() && phase == RestorePhase::Submitted {
+                bail!("protected VM execution failed, check guest support and artifact policy");
             }
             let log = wire::limit_log(log_path).unwrap_or_default();
             let kind = result
@@ -572,10 +598,16 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         live,
         failed_outputs,
     } = wire::recv(s)?;
-    ensure!(
-        request.version == wire::VERSION,
-        "guest protocol version mismatch"
-    );
+    use crate::secrets;
+    let credentials = match request.version {
+        wire::VERSION => None,
+        secrets::VERSION if live == Some(1) => {
+            s.write_all(secrets::READY)?;
+            s.flush()?;
+            Some(secrets::Values::receive(s)?)
+        }
+        _ => bail!("guest protocol version mismatch"),
+    };
     let tmp = tempfile::Builder::new().prefix("zipci-job-").tempdir()?;
     let src = tmp.path().join("src");
     let deps = tmp.path().join("deps");
@@ -586,7 +618,6 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
     let mut timings = benchmark.then(crate::benchmark::GuestTimings::default);
     crate::source_disk::receive(s, tmp.path(), source_drive, timings.as_mut())?;
     let log_path = tmp.path().join("job.log");
-    let log = File::create(&log_path)?;
     let mut command = Command::new("/bin/sh");
     command
         .arg("-ec")
@@ -598,14 +629,17 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         .env("ZIPCI_DEPS", deps)
         .env("ZIPCI_OUT", &out)
         .current_dir(src)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+        .stdin(Stdio::null());
+    if credentials.is_none() {
+        let log = File::create(&log_path)?;
+        command.stdout(log.try_clone()?).stderr(log);
+    }
     // Keep the helper's diagnostics separate. An older batch helper ignores
     // this private directory and returns its usual per-member result logs.
     let mut readers = vec![];
     match live {
         None => (),
+        Some(1) if credentials.is_some() => (),
         Some(1) => readers.push(File::open(&log_path)?),
         Some(n @ 2..=8) => {
             let dir = tmp.path().join("batch-logs");
@@ -621,25 +655,31 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
         _ => bail!("invalid guest log count"),
     }
     let start = Instant::now();
-    let mut child = command.spawn()?;
-    let status = if readers.is_empty() {
-        child.wait()?
+    let status = if let Some(keys) = &credentials {
+        live::protected(command, keys, s)?
+    } else if readers.is_empty() {
+        command.status()?
     } else {
-        live::follow(&mut child, &readers, s)?
+        live::follow(&mut command.spawn()?, &readers, s)?
     };
     if let Some(t) = timings.as_mut() {
         t.command = start.elapsed();
     }
     let code = status.code().unwrap_or(1);
+    let blocked = credentials
+        .as_ref()
+        .is_some_and(|keys| !keys.safe_outputs(&out));
     let diagnostics =
-        code != 0 && failed_outputs && live == Some(1) && wire::diagnostic_files(&out);
+        !blocked && code != 0 && failed_outputs && live == Some(1) && wire::diagnostic_files(&out);
     wire::send(
         s,
         &VmReply {
             reply: Reply {
-                code,
+                code: if blocked && code == 0 { 1 } else { code },
                 failed_outputs: diagnostics,
-                log: if live == Some(1) {
+                log: if blocked {
+                    "Protected job outputs were rejected".into()
+                } else if live == Some(1) {
                     String::new()
                 } else {
                     wire::limit_log(log_path)?
@@ -648,7 +688,7 @@ fn guest_request(s: &mut (impl Read + Write)) -> Result<()> {
             timings,
         },
     )?;
-    if code == 0 || diagnostics {
+    if !blocked && (code == 0 || diagnostics) {
         wire::send_files(s, &out)?;
     }
     Ok(())
@@ -743,7 +783,7 @@ mod tests {
         host.read_exact(&mut frame)?;
         assert_eq!(&frame, b"\x80\0\0\x06before");
         fs::write(path, "")?;
-        let reply: VmReply = live::Output::Local(&["one"]).receive(&mut host)?;
+        let reply: VmReply = live::Output::Local(&["one"], None).receive(&mut host)?;
         assert_eq!(reply.reply.code, 42);
         assert!(reply.reply.log.is_empty());
         worker.join().unwrap()
@@ -772,7 +812,7 @@ mod tests {
             assert_eq!(reply.reply.failed_outputs, expected);
             reply
                 .reply
-                .receive_outputs(&mut host, out.path(), request)?;
+                .receive_outputs(&mut host, out.path(), request, None)?;
             worker.join().unwrap()?;
             assert_eq!(host.read(&mut [0])?, 0);
             if expected {
@@ -780,6 +820,47 @@ mod tests {
             } else {
                 assert!(wire::scan(out.path())?.is_empty());
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn guest_injects_only_with_ack_and_blocks_sensitive_outputs() -> Result<()> {
+        use crate::secrets;
+        let keys = secrets::Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        for (command, code, file) in [
+            (
+                r#"test -n "$TOKEN"; printf ok > "$ZIPCI_OUT/data""#,
+                0,
+                true,
+            ),
+            (r#"printf %s "$TOKEN" > "$ZIPCI_OUT/data""#, 1, false),
+            (r#"touch "$ZIPCI_OUT/$TOKEN"; exit 7"#, 7, false),
+            (r#"printf ok > "$ZIPCI_OUT/data"; exit 7"#, 7, true),
+        ] {
+            let (mut host, mut guest) = UnixStream::pair()?;
+            let worker = thread::spawn(move || guest_request(&mut guest));
+            wire::send(
+                &mut host,
+                &json!({
+                    "version":secrets::VERSION,"command":command,"live":1,"failed_outputs":true
+                }),
+            )?;
+            let mut ack = vec![0; secrets::READY.len()];
+            host.read_exact(&mut ack)?;
+            assert_eq!(ack, secrets::READY);
+            keys.send(&mut host)?;
+            let out = tempfile::tempdir()?;
+            wire::send_files(&mut host, out.path())?;
+            let reply: VmReply = wire::recv(&mut host)?;
+            assert_eq!(reply.reply.code, code);
+            assert!(!reply.reply.log.contains("fixture"));
+            reply
+                .reply
+                .receive_outputs(&mut host, out.path(), true, Some(&keys))?;
+            assert_eq!(out.path().join("data").exists(), file);
+            worker.join().unwrap()?;
+            assert_eq!(host.read(&mut [0])?, 0);
         }
         Ok(())
     }
@@ -819,7 +900,8 @@ mod tests {
         assert_eq!(&frame, b"\x80\0\0\x05ready");
         fs::write(signal, "")?;
         let mut forwarded = vec![];
-        let reply: VmReply = live::Output::relay(2, true, &mut forwarded).receive(&mut host)?;
+        let reply: VmReply =
+            live::Output::relay(2, true, &mut forwarded, None).receive(&mut host)?;
         assert_eq!(reply.reply.code, 0, "{}", reply.reply.log);
         assert_eq!(forwarded, b"\x81\0\0\x06failed");
         let out = tempfile::tempdir()?;

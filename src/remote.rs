@@ -22,6 +22,7 @@ const PROTOCOL: u32 = 1;
 const CACHED_PROTOCOL: u32 = 2;
 const LIVE: u32 = 4;
 const FAILED_OUTPUTS: u32 = 8;
+const PROTECTED: u32 = 16;
 const MISMATCH: &str = "worker protocol mismatch";
 
 fn protocol(cache: Option<&str>) -> u32 {
@@ -124,9 +125,10 @@ fn serve(
     let hello: Hello = wire::recv(input)?;
     let version = hello.version;
     let failed_outputs = version & FAILED_OUTPUTS != 0;
+    let protected = version & PROTECTED != 0;
     ensure!(
-        version & !(LIVE | FAILED_OUTPUTS) == protocol(cache)
-            && (!failed_outputs || version & LIVE != 0),
+        version & !(LIVE | FAILED_OUTPUTS | PROTECTED) == protocol(cache)
+            && (!(failed_outputs || protected) || version & LIVE != 0),
         MISMATCH
     );
     let vm = select(profile, profiles, hello.named.as_deref())?;
@@ -154,6 +156,12 @@ fn serve(
         _ => bail!("invalid worker log negotiation"),
     };
     let deadline = Instant::now() + Duration::from_millis(job.timeout_ms);
+    let keys = if protected {
+        ensure!(members == 1, "protected jobs cannot share a guest");
+        Some(crate::secrets::Values::receive(input)?)
+    } else {
+        None
+    };
     let batch = cache
         .map(|root| crate::input_cache::receive(Path::new(root), input, output))
         .transpose()?;
@@ -168,7 +176,7 @@ fn serve(
             Some(batch) => batch.relay(guest),
             None => relay(input, guest),
         },
-        &mut live::Output::relay(members, failed_outputs, output),
+        &mut live::Output::relay(members, failed_outputs, output, keys.as_ref()),
     )?;
     let has_files = reply.code == 0 || reply.failed_outputs;
     wire::send(output, &Response::Reply(reply))?;
@@ -275,7 +283,8 @@ impl Remote<'_> {
             ensure!(path_ok(path), "invalid worker input cache path");
             cmd.args(["--input-cache", path]);
         }
-        cmd.stdin(Stdio::piped())
+        cmd.env_remove("ZIPCI_SECRETS_DIR")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .process_group(0);
         Ok(cmd)
@@ -291,8 +300,14 @@ impl Remote<'_> {
         logs: &mut live::Output,
     ) -> Result<Option<Reply>> {
         let members = logs.count();
+        let keys = logs.keys();
+        ensure!(
+            keys.is_none() || members == 1,
+            "protected jobs cannot share a guest"
+        );
         let requested = protocol(self.input_cache)
             | if members > 0 { LIVE } else { 0 }
+            | if keys.is_some() { PROTECTED } else { 0 }
             | if logs.failed_outputs() {
                 FAILED_OUTPUTS
             } else {
@@ -316,7 +331,9 @@ impl Remote<'_> {
             }
             // Legacy workers reject the new hello before reading any job.
             // Only this explicit refusal permits a second connection.
-            Response::Error(e) if members > 0 && e == MISMATCH => return Ok(None),
+            Response::Error(e) if members > 0 && keys.is_none() && e == MISMATCH => {
+                return Ok(None);
+            }
             Response::Error(e) => bail!("worker handshake: {e}"),
             _ => bail!("expected worker handshake"),
         }
@@ -332,6 +349,11 @@ impl Remote<'_> {
                 live: (members > 0).then_some(members),
             },
         )?;
+        // This frame never goes through the staged file manifest, input
+        // cache, command line or the SSH process environment.
+        if let Some(keys) = keys {
+            keys.send(&mut output)?;
+        }
         if self.input_cache.is_some() {
             crate::input_cache::send(input, &mut output, send_inputs)
                 .context("negotiating worker input cache")?;
@@ -340,12 +362,18 @@ impl Remote<'_> {
         }
         output.flush()?;
         drop(output);
-        let reply = match logs.receive(input).context("missing worker reply")? {
+        let mut reply = match logs.receive(input).context("missing worker reply")? {
             Response::Reply(reply) => reply,
             Response::Error(e) => bail!("worker execution failed: {e}"),
             _ => bail!("expected worker reply"),
         };
-        reply.receive_outputs(input, out, logs.failed_outputs() && members == 1)?;
+        logs.mask_reply(&mut reply);
+        reply.receive_outputs(
+            input,
+            out,
+            logs.failed_outputs() && members == 1,
+            logs.keys(),
+        )?;
         ensure!(
             input.read(&mut [0])? == 0,
             "unexpected trailing worker data"
@@ -367,7 +395,11 @@ impl Remote<'_> {
         );
         let deadline = Instant::now() + timeout;
         let mut connect = |logs: &mut live::Output| -> Result<Option<Reply>> {
-            let mut child = self.process()?.spawn().context("start worker transport")?;
+            let mut transport = self.process()?;
+            if logs.keys().is_some() {
+                transport.stderr(Stdio::null());
+            }
+            let mut child = transport.spawn().context("start worker transport")?;
             let stdin = child.stdin.take().unwrap();
             let mut stdout = child.stdout.take().unwrap();
             thread::scope(|scope| {
@@ -393,6 +425,13 @@ impl Remote<'_> {
                 Ok(reply)
             })
         };
+        if logs.keys().is_some() {
+            // SSH diagnostics and peer errors can contain arbitrary text.
+            // Never replay or expose a peer-provided error for a protected job.
+            return connect(logs).ok().flatten().context(
+                "protected worker execution failed, check worker and guest support and artifact policy"
+            );
+        }
         if let Some(reply) = connect(logs)? {
             return Ok(reply);
         }
@@ -585,7 +624,7 @@ else:
                     submissions += 1;
                     wire::send(out, &Vec::<Entry>::new())
                 },
-                &mut live::Output::relay(1, mode == "diagnostics", &mut chunks),
+                &mut live::Output::relay(1, mode == "diagnostics", &mut chunks, None),
             );
             assert_eq!(submissions, 1);
             assert_eq!(fs::read_to_string(dir.path().join("versions"))?, versions);
@@ -614,6 +653,94 @@ else:
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn protected_handshake_never_downgrades_or_discloses_before_identity() -> Result<()> {
+        let keys = crate::secrets::Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        let root = tempfile::tempdir()?;
+        let version = PROTOCOL | LIVE | PROTECTED;
+        for response in [
+            Response::Error(MISMATCH.into()),
+            Response::Ready {
+                version,
+                identity: "other".into(),
+            },
+            Response::Ready {
+                version: PROTOCOL | LIVE,
+                identity: "expected".into(),
+            },
+        ] {
+            let mut received = vec![];
+            wire::send(&mut received, &response)?;
+            let mut sent = vec![];
+            assert!(
+                remote()
+                    .exchange(
+                        (&mut &received[..], &mut sent),
+                        "true",
+                        Instant::now() + Duration::from_secs(5),
+                        root.path(),
+                        &mut |_| panic!("sent inputs"),
+                        &mut live::Output::Local(&["one"], Some(&keys))
+                    )
+                    .is_err()
+            );
+            let mut bytes = &sent[..];
+            let hello: Hello = wire::recv(&mut bytes)?;
+            assert_eq!(hello.version, version);
+            assert!(bytes.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn protected_job_uses_a_separate_frame_before_cached_inputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let keys = crate::secrets::Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        let worker = Remote {
+            input_cache: Some("/cache"),
+            ..remote()
+        };
+        let mut received = vec![];
+        wire::send(
+            &mut received,
+            &Response::Ready {
+                version: CACHED_PROTOCOL | LIVE | PROTECTED,
+                identity: "expected".into(),
+            },
+        )?;
+        wire::send(&mut received, &Vec::<usize>::new())?;
+        wire::send(
+            &mut received,
+            &Response::Reply(Reply {
+                code: 7,
+                log: "failure: fixture".into(),
+                failed_outputs: false,
+            }),
+        )?;
+        let mut sent = vec![];
+        let reply = worker
+            .exchange(
+                (&mut &received[..], &mut sent),
+                "test -n \"$TOKEN\"",
+                Instant::now() + Duration::from_secs(5),
+                root.path(),
+                &mut |out| wire::send(out, &Vec::<Entry>::new()),
+                &mut live::Output::Local(&["one"], Some(&keys)),
+            )?
+            .unwrap();
+        assert_eq!(reply.log, "failure: ***");
+        let mut bytes = &sent[..];
+        let _: Hello = wire::recv(&mut bytes)?;
+        let job: Job = wire::recv(&mut bytes)?;
+        assert_eq!(job.command, "test -n \"$TOKEN\"");
+        let credentials = crate::secrets::Values::receive(&mut bytes)?;
+        assert!(!credentials.allows("fixture"));
+        assert!(wire::recv::<_, Vec<Entry>>(&mut bytes)?.is_empty());
+        assert!(wire::recv::<_, Vec<String>>(&mut bytes)?.is_empty());
+        assert!(bytes.is_empty());
         Ok(())
     }
 
