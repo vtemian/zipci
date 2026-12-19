@@ -75,8 +75,8 @@ assert args[-1].startswith("https://api.github.com/repos/demo/app/")
 assert all((root / "token").read_text().strip() not in a for a in args)
 auth = sys.stdin.read().strip().removeprefix("Authorization: ")
 conn = http.client.HTTPConnection("127.0.0.1", {port}, timeout=3)
-payload = args[args.index("--data-binary")+1] if "--data-binary" in args else None
-conn.request("POST" if payload else "GET", args[-1][len("https://api.github.com"):],
+payload = args[args.index("--data-binary")+1].encode() if "--data-binary" in args else None
+conn.request(args[args.index("--request")+1], args[-1][len("https://api.github.com"):],
              payload, {{"Authorization": auth}})
 response = conn.getresponse()
 print(response.read().decode(), response.status, sep="\\n", end="")
@@ -156,6 +156,7 @@ write=["demo"]
     for_web.chmod(0o600)
     (root / "dashboard-token").chmod(0o600)
     statuses, seen, rejected, links = [], [], [], []
+    checks, updates = {}, []
     identity = {"full_name": "demo/app"}
     push = dict(repository=identity, ref="refs/heads/main", after=sha, deleted=False,
                 handler="touch should-not-execute", repository_url="file:///ignored")
@@ -176,13 +177,35 @@ write=["demo"]
             self.wfile.write(json.dumps(body).encode())
 
         def do_GET(self):
+            if self.path.startswith("/repos/demo/app/check-runs/"):
+                return self.reply(checks[int(self.path.rsplit("/", 1)[1])], 200)
+            if self.path == f"/repos/demo/app/commits/{sha}/check-runs?app_id=42&filter=all&per_page=100":
+                return self.reply(dict(check_runs=list(checks.values()), total_count=len(checks)), 200)
             seen.append(self.path)
             if (root / "outage").exists():
                 return self.reply({}, 503)
             self.reply({"/repos/demo/app/pulls/7": pr,
                         "/repos/demo/app/pulls/7/reviews/99": live}[self.path], 200)
 
+        def do_PATCH(self):
+            assert self.path.startswith("/repos/demo/app/check-runs/")
+            check = checks[int(self.path.rsplit("/", 1)[1])]
+            data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            assert "head_sha" not in data and data["external_id"] == check["external_id"]
+            updates.append(data)
+            check.update(data)
+            self.reply(check, 503 if len(updates) == 1 else 200)
+
         def do_POST(self):
+            if self.path == "/repos/demo/app/check-runs":
+                data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                check_id = len(checks) + 300
+                assert data["head_sha"] == sha and data["status"] == "in_progress"
+                if not checks:
+                    assert data["details_url"] == "https://ci.example.org/runs/demo/13"
+                checks[check_id] = dict(data, id=check_id, app=dict(id=42))
+                # Both the first create and update succeed but lose their responses.
+                return self.reply(checks[check_id], 503 if check_id == 300 else 201)
             assert self.path == f"/repos/demo/app/statuses/{sha}"
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             statuses.append((data["context"], data["state"]))
@@ -395,6 +418,58 @@ write=["demo"]
                 phase(12, "error")
                 assert not (state / "run-12.log").exists()
                 profile.chmod(0o600)
+            config.write_text(config.read_text() + "checks_app_id = 42\n")
+            before = len(statuses)
+            with listener(web=True) as port:
+                cli("rerun", "--id", 1)
+                assert phase(13, "success")["check_run_id"] == 300
+                assert cli("history", "--id", 13)["check_run_id"] == 300
+                assert len(statuses) == before and len(checks) == len(updates) == 1
+                assert checks[300]["conclusion"] == "success"
+                assert checks[300]["status"] == "completed"
+
+                request = dict(action="rerequested", repository=identity, check_run=checks[300])
+                send(request, 401, "check_run", changed=True)
+                send(dict(request, repository={"full_name": "other/repo"}), 204, "check_run")
+                send(dict(request, action="completed"), 204, "check_run")
+                for bad in (dict(app={"id": 12}), dict(external_id="zipci-13"),
+                            dict(head_sha="1"*40), dict(id=301)):
+                    send(dict(request, check_run=dict(checks[300], **bad)), 204, "check_run")
+                send(request, 202, "check_run")
+                send(request, 204, "check_run")
+                rerun = phase(14, "success")
+                assert rerun["rerun_of"] == 13 and rerun["check_run_id"] == 301
+                assert checks[301]["external_id"] != checks[300]["external_id"]
+                live["state"] = "APPROVED"
+                cli("rerun", "--id", 4)
+                assert phase(15, "success")["check_run_id"] == 302
+            fetches = (root / "fetches").read_bytes()
+            with listener() as port:
+                # Replay across a restart, even if a signed delivery differs.
+                send(dict(request, sender={"id": 75}), 204, "check_run")
+                live["state"] = "DISMISSED"
+                send(dict(request, check_run=checks[302]), 202, "check_run")
+                assert phase(16, "stale", sent=False)["rerun_of"] == 15
+                assert not (state / "run-16.log").exists()
+                assert len(checks) == 3 and (root / "fetches").read_bytes() == fetches
+
+                # Force a real uncached job failure and supply a synthetic JUnit artifact.
+                live["state"] = "APPROVED"
+                (state / "caches/pr-7").rename(state / "old-cache")
+                artifacts = state / "attempts/17/artifacts/sample"
+                artifacts.mkdir(parents=True)
+                (artifacts / "report.xml").write_text(
+                    '<testsuite><testcase name="private-name" time="1.25">'
+                    '<failure>private-detail</failure></testcase></testsuite>')
+                cli("rerun", "--id", 4)
+                assert phase(17, "failure")["check_run_id"] == 303
+                output = checks[303]["output"]
+                assert "1 failed" in output["summary"] and "1250 ms" in output["summary"]
+                note, = output["annotations"]
+                assert note["path"] == "zipci.toml" and note["start_line"] == note["end_line"] == 1
+                assert note["annotation_level"] == "failure" and "sample" in note["message"]
+                for private in ("private-name", "private-detail", str(root), "should-not-execute"):
+                    assert private not in json.dumps(output)
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
     for path in [state / "runs.json", *state.glob("run-*.log")]:

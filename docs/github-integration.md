@@ -2,6 +2,8 @@
 
 Use one listener per **trusted repository and branch** on a configured [Firecracker worker](first-worker.md). Protect the branch. A push to that branch authorizes execution of its pipeline and code. PRs are disabled until you explicitly opt in.
 
+For optional [GitHub App checks](github-checks.md), configure the App token and numeric ID to enable summaries, annotations and signed reruns.
+
 ## Configure the service user
 
 Install Git, OpenSSH and curl. Give a dedicated worker account a read-only SSH deploy key for the repository and a verified `github.com` host key. Check that `git ls-remote git@github.com:example/app.git refs/heads/main` works as that account without prompting. For HTTPS instead, set `https_fetch = true` in the repository config and grant the API token read access to Contents. This skips the SSH key and rejects redirects. Use a trusted system PATH and a private parent directory for state.
