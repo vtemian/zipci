@@ -366,6 +366,11 @@ assert token not in repr(sys.argv).encode()
 assert token not in json.dumps(job).encode()
 assert recv() == [{"path": "src/input", "size": 7, "executable": False}]
 assert reader.read(7) == b"\x00input\n"
+if mode == "initial":
+    assert job["extended_logs"] is True
+    guest.sendall(b"\xff" * 4)
+    for _ in range(34):
+        guest.sendall((0x80000000 | 8192).to_bytes(4, "big") + b"x" * 8192)
 for chunk in [b"begin " + token[:3], token[3:] + b" end\n"]:
     guest.sendall((0x80000000 | len(chunk)).to_bytes(4, "big") + chunk)
 send({"code": 0, "log": ""})
@@ -427,6 +432,9 @@ command = 'test -n "$DEPLOY_TOKEN"'
         let report: Value = serde_json::from_slice(&output.stdout)?;
         assert_eq!(report["passed"], passed);
         assert_eq!(report["hits"], 0);
+        if mode == "initial" {
+            assert!(stderr.len() > 256 * 1024);
+        }
         if passed {
             assert!(stderr.contains("***"));
             assert_eq!(fs::read(root.join(mode).join("deploy/report"))?, b"safe");

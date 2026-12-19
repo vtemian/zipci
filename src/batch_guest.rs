@@ -244,8 +244,10 @@ fn execute(
         wire::read_log(log)?
     } else {
         // Release excess space now, even while the guest drains the prefix.
-        if log.metadata()?.len() > wire::LOG_LIMIT {
-            log.set_len(wire::LOG_LIMIT)?;
+        let budget =
+            crate::live::limit(env::var(crate::live::BATCH_EXTENDED).as_deref() == Ok("1"));
+        if log.metadata()?.len() > budget {
+            log.set_len(budget)?;
         }
         String::new()
     };
