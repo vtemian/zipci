@@ -54,7 +54,6 @@ impl Reply {
 
 // Diagnostics are best effort. Unsafe or oversized files must not replace
 // the command's original failure with a transfer error.
-#[cfg(any(target_os = "linux", test))]
 pub fn diagnostic_files(out: &Path) -> bool {
     scan(out).is_ok_and(|entries| !entries.is_empty() && send(&mut io::sink(), &entries).is_ok())
 }

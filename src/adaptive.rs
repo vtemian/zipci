@@ -154,7 +154,7 @@ pub(super) fn probe(
     )
 }
 
-fn result_frames(root: &std::path::Path, count: usize) -> Result<Vec<Delivered>> {
+fn result_frames(root: &std::path::Path, count: usize, capture: bool) -> Result<Vec<Delivered>> {
     // All frames must be present and correctly framed before publishing any
     // individual result. wire::receive_files already enforces paths and sizes.
     ensure!(
@@ -171,6 +171,11 @@ fn result_frames(root: &std::path::Path, count: usize) -> Result<Vec<Delivered>>
             );
             let outcome: Outcome = serde_json::from_slice(&fs::read(meta)?)?;
             let output = dir.join("outputs");
+            let failed_outputs = outcome.code != 0 && output.try_exists()?;
+            ensure!(
+                !failed_outputs || capture,
+                "unexpected failed batch outputs"
+            );
             fs::create_dir_all(&output)?;
             ensure!(
                 fs::read_dir(&dir)?.count() == 2,
@@ -192,7 +197,7 @@ fn result_frames(root: &std::path::Path, count: usize) -> Result<Vec<Delivered>>
             Ok(Delivered {
                 output,
                 reply: wire::Reply {
-                    failed_outputs: false,
+                    failed_outputs,
                     code: outcome.code,
                     log: outcome.log,
                 },
@@ -335,7 +340,7 @@ impl Run<'_> {
             reply.code,
             reply.log.escape_debug()
         );
-        result_frames(out, tasks.len())
+        result_frames(out, tasks.len(), logs.failed_outputs())
     }
 
     pub(super) fn dispatch<'a>(
@@ -409,6 +414,24 @@ impl Run<'_> {
 mod tests {
     use super::*;
     use std::cmp::Reverse;
+
+    #[test]
+    fn accept_failure_artifacts_only_when_requested_and_keep_member_failed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("0");
+        fs::create_dir_all(dir.join("outputs"))?;
+        fs::write(dir.join("outputs/report"), "details")?;
+        fs::write(
+            dir.join("result.json"),
+            r#"{"code":7,"elapsed_ms":1,"log":""}"#,
+        )?;
+        assert!(result_frames(root.path(), 1, false).is_err());
+        let received = result_frames(root.path(), 1, true)?;
+        assert_eq!(received[0].reply.code, 7);
+        assert!(received[0].reply.failed_outputs);
+        assert_eq!(fs::read(received[0].output.join("report"))?, b"details");
+        Ok(())
+    }
 
     #[test]
     fn oversized_union_falls_back_before_dispatch() {

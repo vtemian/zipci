@@ -190,6 +190,7 @@ fn execute(
     deps: &Inputs,
     destination: &Path,
     stream: Option<&File>,
+    capture: bool,
     cleanup: fn() -> Result<()>,
 ) -> Result<Outcome> {
     let started = Instant::now();
@@ -233,6 +234,8 @@ fn execute(
     cleanup()?;
     if code == 0 {
         wire::scan(&out)?;
+    }
+    if code == 0 || (capture && wire::diagnostic_files(&out)) {
         fs::rename(&out, destination.join("outputs"))?;
     }
     let text = if stream.is_none() {
@@ -267,6 +270,7 @@ fn run(
     deps: &Path,
     out: &Path,
     log_dir: Option<&Path>,
+    capture: bool,
     cleanup: fn() -> Result<()>,
 ) -> Result<()> {
     ensure!(
@@ -297,6 +301,7 @@ fn run(
             logs.push(file);
         }
     }
+    let mut diagnostics = vec![];
     for (i, job) in jobs.iter().enumerate() {
         let destination = out.join(i.to_string());
         fs::create_dir(&destination)?;
@@ -306,11 +311,23 @@ fn run(
             &dependencies,
             &destination,
             logs.get(i),
+            capture,
             cleanup,
         )
         .with_context(|| format!("batch member {i}"))?;
         File::create_new(destination.join("result.json"))?
             .write_all(&serde_json::to_vec(&result)?)?;
+        let files = destination.join("outputs");
+        if capture && result.code != 0 && files.try_exists()? {
+            diagnostics.push(files);
+        }
+    }
+    // Preserve successful peers if adding diagnostic files would exceed
+    // the shared transfer budget (including metadata and result files).
+    if !diagnostics.is_empty() && !wire::diagnostic_files(out) {
+        for files in diagnostics {
+            fs::remove_dir_all(files)?;
+        }
     }
     Ok(())
 }
@@ -334,7 +351,8 @@ pub(crate) fn guest() -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     let cleanup = || Ok(());
     let logs = env::var_os(crate::live::BATCH_LOGS).map(PathBuf::from);
-    run(&src, &deps, &out, logs.as_deref(), cleanup)
+    let capture = logs.is_some() && env::var(crate::live::FAILED_OUTPUTS).as_deref() == Ok("1");
+    run(&src, &deps, &out, logs.as_deref(), capture, cleanup)
 }
 
 #[cfg(test)]
@@ -376,7 +394,7 @@ mod tests {
 
         fn run(&self, jobs: &[Member]) -> Result<()> {
             fs::write(self.deps.join(MANIFEST), serde_json::to_vec(jobs)?)?;
-            run(&self.src, &self.deps, &self.out, None, || Ok(()))
+            run(&self.src, &self.deps, &self.out, None, false, || Ok(()))
         }
 
         fn outcome(&self, i: usize) -> Result<Outcome> {
@@ -458,7 +476,7 @@ mod tests {
     fn verify_all_log_handles_before_running_any_member() -> Result<()> {
         let f = Fixture::new()?;
         let logs = tempfile::tempdir()?;
-        let run_live = || run(&f.src, &f.deps, &f.out, Some(logs.path()), || Ok(()));
+        let run_live = || run(&f.src, &f.deps, &f.out, Some(logs.path()), false, || Ok(()));
         let jobs = [
             task("head -c 300000 /dev/zero", &[]),
             task("printf error >&2; exit 7", &[]),
@@ -478,6 +496,32 @@ mod tests {
         assert_eq!(fs::read(second)?, b"error");
         assert_eq!(f.outcome(1)?.code, 7);
         assert!(f.outcome(0)?.log.is_empty() && f.outcome(1)?.log.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_member_diagnostics_are_optional_and_unsafe_files_do_not_break_peers() -> Result<()> {
+        for capture in [false, true] {
+            let f = Fixture::new()?;
+            let logs = tempfile::tempdir()?;
+            let jobs = [
+                task(r#"printf good > "$ZIPCI_OUT/success""#, &[]),
+                task(r#"printf bad > "$ZIPCI_OUT/report"; exit 7"#, &[]),
+                task(r#"ln -s / "$ZIPCI_OUT/link"; exit 8"#, &[]),
+            ];
+            for i in 0..jobs.len() {
+                File::create_new(logs.path().join(i.to_string()))?;
+            }
+            fs::write(f.deps.join(MANIFEST), serde_json::to_vec(&jobs)?)?;
+            run(&f.src, &f.deps, &f.out, Some(logs.path()), capture, || {
+                Ok(())
+            })?;
+            assert_eq!(fs::read(f.out.join("0/outputs/success"))?, b"good");
+            assert_eq!(f.outcome(1)?.code, 7);
+            assert_eq!(f.out.join("1/outputs/report").exists(), capture);
+            assert_eq!(f.outcome(2)?.code, 8);
+            assert!(!f.out.join("2/outputs").exists());
+        }
         Ok(())
     }
 
