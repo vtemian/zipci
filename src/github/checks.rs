@@ -11,6 +11,8 @@ pub(super) struct Check {
     external_id: String,
     pub(super) id: Option<u64>,
     attempted: bool,
+    #[serde(default)]
+    rerequested: bool,
 }
 
 impl Check {
@@ -22,6 +24,7 @@ impl Check {
             external_id: format!("zipci-{run}-{:032x}", u128::from_be_bytes(random)),
             id: None,
             attempted: false,
+            rerequested: false,
         })
     }
 
@@ -133,4 +136,54 @@ pub(super) fn publish(cfg: &Config, r: &Run) -> Result<()> {
         "check update rejected"
     );
     Ok(())
+}
+
+// Both HTTP receivers authenticate the unmodified body before calling us.
+// Resolve the trusted target from our ledger. No webhook field can replace
+// the approved review, branch, revision, or cache scope.
+pub(super) fn rerequest(cfg: &Config, delivery: &str, digest: String, body: &[u8]) -> u16 {
+    let Some(app_id) = cfg.checks_app_id else {
+        return 204;
+    };
+    let Ok(payload) = serde_json::from_slice::<Value>(body) else {
+        return 400;
+    };
+    let remote = &payload["check_run"];
+    if payload["repository"]["full_name"] != cfg.repo
+        || payload["action"] != "rerequested"
+        || remote["app"]["id"] != app_id
+    {
+        return 204;
+    }
+    cfg.update(|q| {
+        if q.seen(delivery, &digest) {
+            return Ok(204);
+        }
+        for run in &mut q.runs {
+            let Some(check) = &mut run.check else {
+                continue;
+            };
+            if !run.status_sent
+                || run.phase.active()
+                || check.rerequested
+                || check.id.is_none()
+                || !check.matches(remote, &run.target.sha)
+            {
+                continue;
+            }
+            // Consume the check in the same commit as enqueue. A new
+            // attempt has its own new check, which can be requested again.
+            check.rerequested = true;
+            let (target, parent) = (run.target.clone(), run.id);
+            q.add(
+                target,
+                Some(delivery.to_owned()),
+                Some(digest),
+                Some(parent),
+            )?;
+            return Ok(202);
+        }
+        Ok(204)
+    })
+    .unwrap_or(503)
 }

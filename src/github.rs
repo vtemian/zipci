@@ -276,6 +276,12 @@ struct Ledger {
     runs: Vec<Run>,
 }
 impl Ledger {
+    fn seen(&self, id: &str, digest: &str) -> bool {
+        self.runs
+            .iter()
+            .any(|r| r.delivery.as_deref() == Some(id) || r.tag.as_deref() == Some(digest))
+    }
+
     // A GitHub status belongs to a SHA and context, not a local run ID.
     // Once a newer run writes this context, never replay its predecessor.
     fn discard_superseded(&mut self) {
@@ -445,17 +451,17 @@ impl Config {
         Ok(result)
     }
     fn enqueue(&self, event: &str, id: &str, tag: [u8; 32], body: &[u8]) -> u16 {
+        let digest = format!("{:x}", Sha256::digest(tag));
+        if event == "check_run" {
+            return checks::rerequest(self, id, digest, body);
+        }
         let target = match self.event(event, body) {
             Ok(Some(t)) => t,
             Ok(None) => return 204,
             Err(_) => return 400,
         };
-        let digest = format!("{:x}", Sha256::digest(tag));
         self.update(|q| {
-            if q.runs
-                .iter()
-                .any(|r| r.delivery.as_deref() == Some(id) || r.tag.as_deref() == Some(&digest))
-            {
+            if q.seen(id, &digest) {
                 return Ok(204);
             }
             q.add(target, Some(id.into()), Some(digest), None)?;
@@ -979,7 +985,7 @@ impl Config {
             .spawn(move || runner.worker())?;
         let wake = worker.thread().clone();
         let rx = hook::Receiver::new(
-            &["push", "pull_request_review"],
+            &["push", "pull_request_review", "check_run"],
             secret,
             move |event, id, tag, body| {
                 let code = cfg.enqueue(event, id, tag, body);

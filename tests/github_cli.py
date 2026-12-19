@@ -413,6 +413,31 @@ write=["demo"]
                 assert len(statuses) == before and len(checks) == len(updates) == 1
                 assert checks[300]["conclusion"] == "success"
                 assert checks[300]["status"] == "completed"
+
+                request = dict(action="rerequested", repository=identity, check_run=checks[300])
+                send(request, 401, "check_run", changed=True)
+                send(dict(request, repository={"full_name": "other/repo"}), 204, "check_run")
+                send(dict(request, action="completed"), 204, "check_run")
+                for bad in (dict(app={"id": 12}), dict(external_id="zipci-13"),
+                            dict(head_sha="1"*40), dict(id=301)):
+                    send(dict(request, check_run=dict(checks[300], **bad)), 204, "check_run")
+                send(request, 202, "check_run")
+                send(request, 204, "check_run")
+                rerun = phase(14, "success")
+                assert rerun["rerun_of"] == 13 and rerun["check_run_id"] == 301
+                assert checks[301]["external_id"] != checks[300]["external_id"]
+                live["state"] = "APPROVED"
+                cli("rerun", "--id", 4)
+                assert phase(15, "success")["check_run_id"] == 302
+            fetches = (root / "fetches").read_bytes()
+            with listener() as port:
+                # Replay across a restart, even if a signed delivery differs.
+                send(dict(request, sender={"id": 75}), 204, "check_run")
+                live["state"] = "DISMISSED"
+                send(dict(request, check_run=checks[302]), 202, "check_run")
+                assert phase(16, "stale", sent=False)["rerun_of"] == 15
+                assert not (state / "run-16.log").exists()
+                assert len(checks) == 3 and (root / "fetches").read_bytes() == fetches
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
     for path in [state / "runs.json", *state.glob("run-*.log")]:
