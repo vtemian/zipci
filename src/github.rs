@@ -34,7 +34,7 @@ const HELP: &str =
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
 the configured branch. PRs require same-repo code and explicit approval of the SHA.
-Logs accept --job NAME and --follow. History accepts --before ID or --id ID. Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again.";
+Logs accept --job NAME and --follow. History accepts --before ID or --id ID. Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again. Use rerun --failed to reuse verified successes.";
 const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -241,6 +241,8 @@ struct Run {
     finished: Option<u64>,
     #[serde(default)]
     attempt: u64,
+    #[serde(default)]
+    failed_only: bool,
     rerun_of: Option<u64>,
     delivery: Option<String>,
     tag: Option<String>,
@@ -252,7 +254,7 @@ struct Run {
 impl Run {
     fn summary(&self) -> Value {
         json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,
-            "started":self.started,"finished":self.finished,"attempt":self.attempt.max(1),
+            "failed_only":self.failed_only,"started":self.started,"finished":self.finished,"attempt":self.attempt.max(1),
             "rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
     }
 }
@@ -309,6 +311,7 @@ impl Ledger {
             phase: Phase::Queued,
             created: archive::now()?,
             started: None,
+            failed_only: false,
             finished: None,
             attempt: archive::attempt(
                 rerun_of.and_then(|id| self.runs.iter().find(|r| r.id == id)),
@@ -339,6 +342,40 @@ fn lock(path: &Path, nonblock: bool) -> Result<File> {
 }
 
 impl Config {
+    fn control(&self, id: u64, rerun: bool, failed_only: bool) -> Result<Run> {
+        self.update(|q| {
+            if rerun {
+                // Older attempts can outlive the dispatch ledger. The worker
+                // still rechecks the head and approval for the original SHA.
+                let saved = archive::detail(&self.state, id)?;
+                let phase: Phase = serde_json::from_value(saved["phase"].clone())?;
+                ensure!(!phase.active(), "cannot rerun an active job");
+                if failed_only {
+                    ensure!(
+                        saved["jobs"]
+                            .as_array()
+                            .is_some_and(|jobs| jobs.iter().any(|j| j["status"] == "failed")),
+                        "no failed job to retry"
+                    );
+                }
+                let target = serde_json::from_value(saved["target"].clone())?;
+                let next = q.add(target, None, None, Some(id))?;
+                let r = q.get(next)?;
+                r.attempt = saved["attempt"].as_u64().unwrap_or(1).saturating_add(1);
+                r.failed_only = failed_only;
+                return Ok(r.clone());
+            }
+            ensure!(!failed_only, "cancel takes no retry option");
+            let run = q.get(id)?;
+            run.phase = match run.phase {
+                Phase::Queued => Phase::Cancelled,
+                Phase::Running | Phase::Cancelling => Phase::Cancelling,
+                _ => bail!("run already finished"),
+            };
+            Ok(run.clone())
+        })
+    }
+
     fn log(&self, id: u64) -> PathBuf {
         self.state.join(format!("run-{id}.log"))
     }
@@ -912,6 +949,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut before = None;
     let mut job = None;
     let mut follow = false;
+    let mut failed_only = false;
     let mut structured = false;
     let mut help = matches!(action.as_str(), "" | "-h" | "--help");
     while let Some(a) = args.next() {
@@ -919,6 +957,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--config" if config.is_none() => {
                 config = Some(args.next().context("--config requires FILE")?)
             }
+            "--failed" if action == "rerun" && !failed_only => failed_only = true,
             "--job" if action == "logs" && job.is_none() => {
                 job = Some(args.next().context("--job requires NAME")?)
             }
@@ -1028,21 +1067,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         return Ok(());
     }
-    let run = cfg.update(|q| {
-        let run = q.get(id)?;
-        if action == "rerun" {
-            ensure!(!run.phase.active(), "cannot rerun an active job");
-            let target = run.target.clone();
-            let next = q.add(target, None, None, Some(id))?;
-            return Ok(q.get(next)?.clone());
-        }
-        run.phase = match run.phase {
-            Phase::Queued => Phase::Cancelled,
-            Phase::Running | Phase::Cancelling => Phase::Cancelling,
-            _ => bail!("run already finished"),
-        };
-        Ok(run.clone())
-    })?;
+    let run = cfg.control(id, action == "rerun", failed_only)?;
     if structured {
         println!("{}", json!({"ok":true,"run":run.summary()}))
     } else {

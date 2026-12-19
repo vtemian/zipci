@@ -20,6 +20,8 @@ def private(path, data):
 def test(binary, root):
     key = secrets.token_hex(32)
     private(root / "api", key)
+    writer=secrets.token_hex(32)
+    private(root / "writer", writer)
     for alias in ("studio", "other"):
         private(root / alias, f"""repo='demo/{alias}'
 branch='main'
@@ -35,6 +37,9 @@ other='{root}/other'
 [[tokens]]
 file='{root}/api'
 read=['studio']
+[[tokens]]
+file='{root}/writer'
+write=['studio']
 """)
     with subprocess.Popen([binary, "server", "start", "--config", config],
                           stderr=subprocess.PIPE, text=True) as proc:
@@ -84,6 +89,9 @@ read=['studio']
             get("/api/repos/other/runs", 404)
             get("/api/repos/other/runs/1/logs?job=unit", 404)
             get("/api/repos/other/runs/1/events?job=unit", 404)
+            get("/api/repos/studio/runs/99/rerun", 403, key, headers, {})
+            get("/api/repos/studio/runs/99/rerun", 403, writer, body={})
+            get("/api/repos/studio/runs/99/cancel", 409, writer, headers, {})
             state = root / "studio.state"
             streaming(port, key, state)
             artifact = state / "attempts/1/artifacts/unit"

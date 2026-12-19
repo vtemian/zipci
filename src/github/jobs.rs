@@ -13,11 +13,15 @@ pub(super) const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS jobs(
         run INTEGER NOT NULL REFERENCES runs(id), name TEXT NOT NULL, needs TEXT NOT NULL,
         status TEXT NOT NULL, worker TEXT, elapsed_ms INTEGER, reason TEXT,
         object TEXT, source_run INTEGER, PRIMARY KEY(run,name));
+     CREATE TABLE IF NOT EXISTS snapshots(
+        run INTEGER NOT NULL REFERENCES runs(id), name TEXT NOT NULL, recipe TEXT NOT NULL,
+        digest TEXT, PRIMARY KEY(run,name));
      CREATE INDEX IF NOT EXISTS producers ON jobs(name,object,run) WHERE status='passed';";
 
 pub(crate) struct Recorder {
     db: Connection,
     id: u64,
+    retry: Option<(u64, PathBuf)>,
 }
 
 pub(crate) fn context() -> Result<Option<(PathBuf, u64)>> {
@@ -64,7 +68,50 @@ impl Recorder {
             )?;
         }
         tx.commit()?;
-        Ok(Some(Self { db, id }))
+        let retry = if run["failed_only"] == true {
+            let parent = run["rerun_of"].as_u64().context("missing retry parent")?;
+            Some((
+                parent,
+                super::logs::attempt(&state, parent).join("artifacts"),
+            ))
+        } else {
+            None
+        };
+        Ok(Some(Self { db, id, retry }))
+    }
+
+    pub(crate) fn retrying(&self) -> bool {
+        self.retry.is_some()
+    }
+
+    // Only the explicit retry of this attempt may use its successful
+    // siblings. This is separate from publishing an ordinary cache entry.
+    pub(crate) fn prepare(&self, name: &str, key: &str) -> Result<Option<Product>> {
+        self.db.execute(
+            "INSERT INTO snapshots(run,name,recipe) VALUES (?1,?2,?3)",
+            (self.id, name, key),
+        )?;
+        let Some((parent, dir)) = &self.retry else {
+            return Ok(None);
+        };
+        let digest: Option<String> = self
+            .db
+            .query_row(
+                "SELECT digest FROM snapshots JOIN jobs USING(run,name)
+             WHERE run=?1 AND name=?2 AND recipe=?3 AND digest IS NOT NULL
+             AND status IN ('passed','cached')",
+                (parent, name, key),
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(digest) = digest else {
+            return Ok(None);
+        };
+        let path = dir.join(name);
+        if !path.try_exists()? || crate::wire::tree_digest(&path)? != digest {
+            return Ok(None);
+        }
+        Ok(Some(Product { path, digest }))
     }
 
     pub(crate) fn running(&self, name: &str, worker: Option<&str>, reason: &Value) -> Result<()> {
@@ -92,6 +139,10 @@ impl Recorder {
     ) -> Result<()> {
         if let Some(p) = product {
             export(name, &p.path)?;
+            self.db.execute(
+                "UPDATE snapshots SET digest=?3 WHERE run=?1 AND name=?2",
+                (self.id, name, &p.digest),
+            )?;
         }
         // Use the actual object path, not a digest of the outputs. Distinct
         // tests often have identical empty outputs. Paths include PR scope.
@@ -99,7 +150,9 @@ impl Recorder {
             .and_then(|p| p.path.parent())
             .filter(|p| p.parent().and_then(Path::file_name) == Some("objects".as_ref()))
             .and_then(Path::to_str);
-        let source: Option<u64> = if hit.is_some() {
+        let source: Option<u64> = if hit == Some("previous attempt") {
+            self.retry.as_ref().map(|(id, _)| *id)
+        } else if hit.is_some() {
             self.db
                 .query_row(
                     "SELECT run FROM jobs WHERE run<?1 AND name=?2 AND object=?3
@@ -170,6 +223,42 @@ pub(super) fn detail(db: &Connection, id: u64, phase: &str) -> Result<Vec<Value>
 mod tests {
     use super::*;
     #[test]
+    fn retries_require_success_and_verified_unchanged_inputs_and_outputs() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let db = archive::open(temp.path())?;
+        let dir = temp.path().join("unit");
+        std::fs::create_dir(&dir)?;
+        let digest = crate::wire::tree_digest(&dir)?;
+        for id in 1..=5 {
+            db.execute("INSERT INTO runs(id,summary) VALUES (?1,'{}')", [id])?;
+        }
+        db.execute(
+            "INSERT INTO snapshots VALUES (1,'unit','recipe',?1)",
+            [digest],
+        )?;
+        db.execute(
+            "INSERT INTO jobs(run,name,needs,status) VALUES (1,'unit','[]','passed')",
+            [],
+        )?;
+        let mut rec = Recorder {
+            db,
+            id: 2,
+            retry: Some((1, temp.path().into())),
+        };
+        assert!(rec.prepare("unit", "recipe")?.is_some());
+        rec.id = 3;
+        assert!(rec.prepare("unit", "changed")?.is_none());
+        rec.id = 4;
+        rec.db.execute("UPDATE jobs SET status='failed'", [])?;
+        assert!(rec.prepare("unit", "recipe")?.is_none());
+        rec.id = 5;
+        rec.db.execute("UPDATE jobs SET status='passed'", [])?;
+        std::fs::write(dir.join("data"), "changed")?;
+        assert!(rec.prepare("unit", "recipe")?.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn exact_object_origin_only_and_interrupted_jobs() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let db = archive::open(temp.path())?;
@@ -180,7 +269,11 @@ mod tests {
                 [id],
             )?;
         }
-        let mut rec = Recorder { db, id: 1 };
+        let mut rec = Recorder {
+            db,
+            id: 1,
+            retry: None,
+        };
         let product = |scope: &str| Product {
             path: PathBuf::from(scope).join("objects/key/outputs"),
             digest: "same".into(),

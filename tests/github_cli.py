@@ -256,7 +256,9 @@ approvers=[42]
                 assert "cache miss" in pr_log and "guest-ready" in pr_log
             else:
                 seed("pr-7")
-            assert cli("rerun", "--id", 3)["run"]["rerun_of"] == 3
+            cli("rerun", "--id", 1, "--failed", fail=True)
+            flags = [] if kvm_profile else ["--failed"]
+            assert cli("rerun", "--id", 3, *flags)["run"]["rerun_of"] == 3
             phase(4, "success")
             record = cli("history", "--id", 4)
             assert (state / "attempts/4/artifacts/sample").is_dir()

@@ -1139,6 +1139,18 @@ impl Run<'_> {
                             &done,
                         )?,
                     };
+                    if !waited {
+                        if let Some(rec) = &recorder {
+                            if let Some(product) = rec.prepare(next, &item.key)? {
+                                let ms = item.since.elapsed().as_millis() as u64;
+                                rec.finish(next, ms, Some(&product), Some("previous attempt"))?;
+                                report.insert(next.clone(),serde_json::json!({"status":"hit","source":"previous attempt","elapsed_ms":ms,"digest":product.digest}));
+                                done.insert(next.clone(), product);
+                                waiting.remove(&choice);
+                                continue;
+                            }
+                        }
+                    }
                     let mut lock = None;
                     if job.cache {
                         let lookup = || {
@@ -1206,7 +1218,10 @@ impl Run<'_> {
                         lock,
                         reason: explanation,
                     }];
-                    if self.options.batch_helper.is_some() && job.batch_group.is_some() {
+                    if self.options.batch_helper.is_some()
+                        && job.batch_group.is_some()
+                        && !recorder.as_ref().is_some_and(|r| r.retrying())
+                    {
                         let peers = planner.peers(choice, &waiting, |name, other| {
                             let inputs = &selected[&other.selectors()];
                             let probe = adaptive::probe(self, name, other, inputs, &done)?;
@@ -1263,6 +1278,9 @@ impl Run<'_> {
                         }
                     }
                     for peer in &tasks[1..] {
+                        if let Some(rec) = &recorder {
+                            rec.prepare(peer.name, &peer.item.key)?;
+                        }
                         peer.reason.announce(peer.name);
                     }
                     let send = send.clone();

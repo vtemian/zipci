@@ -274,11 +274,41 @@ async fn events(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Control {
+    #[serde(default)]
+    failed: bool,
+}
+
+async fn control(
+    State(app): State<App>,
+    Extension(g): Extension<Grant>,
+    Path((alias, id, action)): Path<(String, u64, String)>,
+    Json(body): Json<Control>,
+) -> Http<Json<Value>> {
+    let repo = app.repo(&g, &alias)?;
+    if !g.write.contains(&alias) {
+        return Err(Code::FORBIDDEN);
+    }
+    let rerun = match action.as_str() {
+        "rerun" => true,
+        "cancel" => false,
+        _ => return Err(Code::NOT_FOUND),
+    };
+    tokio::task::spawn_blocking(move || repo.control(id, rerun, body.failed))
+        .await
+        .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+        .map(|r| Json(r.summary()))
+        .map_err(|_| Code::CONFLICT)
+}
+
 fn routes(app: App) -> Router {
     Router::new()
         .route("/api/repos", get(projects))
         .route("/api/repos/{alias}/runs", get(history))
         .route("/api/repos/{alias}/runs/{id}", get(detail))
+        .route("/api/repos/{alias}/runs/{id}/{action}", post(control))
         .route("/api/repos/{alias}/runs/{id}/logs", get(output))
         .route("/api/repos/{alias}/runs/{id}/events", get(events))
         .route("/api/repos/{alias}/runs/{id}/results", get(results::report))
