@@ -1,5 +1,8 @@
 //! Secret values use a private, bounded frame outside the command, input
 //! manifest and cache. No Debug, Display or general serialization impl.
+mod store;
+pub use store::load;
+
 use aho_corasick::AhoCorasick;
 use anyhow::{Result, anyhow, ensure};
 use std::{
@@ -265,6 +268,34 @@ mod tests {
         checked.read_exact(&mut [0; 3])?;
         assert!(checked.read_exact(&mut [0; 4]).is_err());
         assert!(!v.allows("name-fixture.xml"));
+        Ok(())
+    }
+
+    #[test]
+    fn both_pipeline_formats_restrict_secret_jobs() -> Result<()> {
+        let toml = "[jobs.deploy]\ncommand='true'\ninputs=[]\nsecrets=['API_TOKEN']";
+        let yaml = "tasks:\n  deploy:\n    run: 'true'\n    inputs: []\n    secrets: [API_TOKEN]\n";
+        for (path, text) in [("zipci.toml", toml), ("zipci.yml", yaml)] {
+            let pipeline = crate::Pipeline::from_file(path, text)?;
+            assert_eq!(pipeline.jobs["deploy"].secrets, ["API_TOKEN"]);
+        }
+        for option in ["cache=true", "batch_group='deploy'", "auto_inputs=true"] {
+            assert!(crate::Pipeline::parse(&format!("{toml}\n{option}")).is_err());
+        }
+        for name in [
+            "",
+            "key",
+            "0TOKEN",
+            "A-B",
+            "../KEY",
+            "PATH",
+            "ZIPCI_OUT",
+            "LD_PRELOAD",
+            "BASH_ENV",
+            "TOKEN','TOKEN",
+        ] {
+            assert!(crate::Pipeline::parse(&toml.replace("API_TOKEN", name)).is_err());
+        }
         Ok(())
     }
 

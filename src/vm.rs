@@ -217,6 +217,7 @@ struct Vm {
 impl Vm {
     fn launch(binary: &Path, socket: &Path, timeout: Duration, log: File) -> Result<Self> {
         let child = Command::new(binary)
+            .env_remove("ZIPCI_SECRETS_DIR")
             .arg("--api-sock")
             .arg(socket)
             .stdin(Stdio::null())

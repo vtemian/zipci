@@ -21,6 +21,51 @@ TOML uses `[jobs.build]` and `command`. YAML uses `tasks` and `run`. Each job ru
 - `cache` defaults to false. Enable it for deterministic jobs. Keep it off for deployments, live checks and other side effects. Include scripts, fixtures, lockfiles and configuration when narrowing inputs.
 - `--repo DIR` and `--rev COMMIT` select a repository and revision. Uncommitted edits are excluded. `--pipeline FILE` overrides the workflow with a local TOML or YAML file. `--target JOB` selects the job and its prerequisites. `zipci graph` emits Graphviz DOT.
 
+## Give a trusted job access to secrets
+
+List the environment variable names the job needs. Keep the values outside Git.
+A deployment script can read its token from the environment without putting it
+in the command line.
+
+```toml
+[jobs.deploy]
+inputs = ["scripts/deploy.sh"]
+secrets = ["DEPLOY_TOKEN"]
+command = 'sh scripts/deploy.sh'
+```
+
+In YAML, use `secrets: [DEPLOY_TOKEN]` under the task. Leave `cache` off and
+omit `batch_group`. Each protected job runs in its own guest. Other jobs can
+still use caching and batching.
+
+On the coordinator, set `ZIPCI_SECRETS_DIR` to an absolute directory outside
+the checkout and caches. Use an owned private directory (mode 0700) and one
+owned private regular file per name (mode 0600 or 0400). For the example,
+place the token in `DEPLOY_TOKEN` inside that directory. Links are rejected.
+Use dedicated directories for different trust scopes. Any trusted pipeline
+given access to the directory can request any key in it.
+
+- Use at most 16 distinct names, each 1–64 uppercase ASCII letters, digits
+  or underscores starting with a letter. Runtime and shell settings such as
+  `PATH`, `ZIPCI_*` and `LD_*` are reserved.
+- Values must be 1–4096 UTF-8 bytes after removal of one final LF or CRLF.
+  Tabs and newlines are allowed. Other control characters are rejected.
+- Checking and planning validate declarations without reading values. Missing
+  or unsafe secrets stop the job before submission. Update the worker and
+  rebuild its guest snapshot before enabling this feature. Protected jobs
+  refuse incompatible peers.
+- Values travel separately from the input manifest over the authenticated
+  worker connection and guest socket. Only the job process and its descendants
+  receive those variables. ZipCI masks literal matches in command logs and
+  rejects artifacts containing a literal match in a path or file. The same
+  checks apply to failure diagnostics.
+
+Run only trusted code with credentials, including its dependencies, build
+tools and scripts. Literal matching cannot prevent deliberate disclosure or
+identify arbitrary transformations such as encoding, splitting a value across
+files or printing fragments. Avoid command tracing and passing secrets to
+tools as command-line arguments.
+
 ## Share deterministic fixtures
 
 Declare a cacheable producer and give consumers a dependency on it.
