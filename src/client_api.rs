@@ -15,6 +15,7 @@ use std::{
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
 const HELP: &str = "zipci runs [--before ID] [--config FILE] [--json]
+zipci logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
 Default configuration is ~/.config/zipci/client.toml.";
 
 #[derive(Deserialize)]
@@ -207,7 +208,57 @@ fn display(run: &Value) -> Result<()> {
     Ok(())
 }
 
-pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
+fn logs(
+    client: &Client,
+    id: u64,
+    job: &str,
+    follow: bool,
+    mut offset: u64,
+    structured: bool,
+) -> Result<()> {
+    ensure!(job == "@runner" || crate::name_ok(job), "invalid job name");
+    let mut first = true;
+    loop {
+        let page = client.get(&format!("/{id}/logs?job={job}&offset={offset}"))?;
+        let text = page["text"].as_str().context("missing log text")?;
+        let next = page["offset"].as_u64().context("missing log offset")?;
+        let done = page["done"].as_bool().context("missing log status")?;
+        ensure!(
+            next >= offset && (next > offset || done || text.is_empty()),
+            "invalid log offset"
+        );
+        if structured {
+            if first || next != offset || done {
+                print_json(&page)?;
+            }
+        } else {
+            let safe: String = text
+                .chars()
+                .filter(|&c| !unsafe_char(c) || matches!(c, '\n' | '\t'))
+                .collect();
+            let mut out = std::io::stdout().lock();
+            write!(out, "{safe}")?;
+            out.flush()?;
+        }
+        if done || (!follow && next == offset) {
+            return Ok(());
+        }
+        if next == offset {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        first = false;
+        offset = next;
+    }
+}
+
+fn run_id(text: &str) -> Result<u64> {
+    let n: u64 = text.parse().context("expected a run ID")?;
+    ensure!((1..=i64::MAX as u64).contains(&n), "invalid run ID");
+    Ok(n)
+}
+
+pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+    let (mut id, mut job, mut follow, mut offset) = (None, None, false, None);
     let (mut config, mut before, mut structured, mut help) = (None, None, false, false);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -216,12 +267,18 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                     args.next().context("--config requires FILE")?,
                 ))
             }
-            "--before" if before.is_none() => {
-                before = Some(
-                    args.next()
-                        .context("--before requires ID")?
-                        .parse::<u64>()?,
-                )
+            "--before" if action == "runs" && before.is_none() => {
+                before = Some(run_id(&args.next().context("--before requires ID")?)?)
+            }
+            "--job" if action == "logs" && job.is_none() => {
+                job = Some(args.next().context("--job requires NAME")?)
+            }
+            "--offset" if action == "logs" && offset.is_none() => {
+                offset = Some(args.next().context("--offset requires N")?.parse::<u64>()?)
+            }
+            "--follow" if action == "logs" && !follow => follow = true,
+            _ if action != "runs" && id.is_none() && !arg.starts_with('-') => {
+                id = Some(run_id(&arg)?)
             }
             "--json" if !structured => structured = true,
             "--help" | "-h" => help = true,
@@ -235,6 +292,17 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             println!("{HELP}")
         }
         return Ok(());
+    }
+    if action == "logs" {
+        let id = id.context("logs requires a run ID")?;
+        return logs(
+            &Client::load(config)?,
+            id,
+            job.as_deref().unwrap_or("@runner"),
+            follow,
+            offset.unwrap_or_default(),
+            structured,
+        );
     }
     let client = Client::load(config)?;
     let page = client.get(&before.map(|id| format!("?before={id}")).unwrap_or_default())?;

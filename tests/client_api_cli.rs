@@ -136,3 +136,60 @@ fn json_safely_encodes_terminal_controls_without_losing_data() -> anyhow::Result
     assert_eq!(text.trim(), body);
     Ok(())
 }
+
+#[test]
+fn follows_job_logs_through_idle_pages_and_sanitizes_text() -> anyhow::Result<()> {
+    let text = get(
+        &["logs", "418", "--job", "django", "--follow"],
+        vec![
+            (
+                "/418/logs?job=django&offset=0",
+                r#"{"text":"first\n","offset":19,"done":false}"#,
+            ),
+            (
+                "/418/logs?job=django&offset=19",
+                r#"{"text":"","offset":19,"done":false}"#,
+            ),
+            (
+                "/418/logs?job=django&offset=19",
+                r#"{"text":"\tsecond\r\u001b\u009b\u202e\n","offset":32,"done":true}"#,
+            ),
+        ],
+    )?;
+    assert_eq!(text, "first\n\tsecond\n");
+    Ok(())
+}
+
+#[test]
+fn resumes_default_runner_logs_and_stops_when_caught_up() -> anyhow::Result<()> {
+    let text = get(
+        &["client", "logs", "418", "--offset", "13", "--json"],
+        vec![
+            (
+                "/418/logs?job=@runner&offset=13",
+                r#"{"text":"next","offset":31,"done":false}"#,
+            ),
+            (
+                "/418/logs?job=@runner&offset=31",
+                r#"{"text":"","offset":31,"done":false}"#,
+            ),
+        ],
+    )?;
+    let page: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(page["offset"], 31);
+    assert_eq!(page["text"], "next");
+    assert_eq!(page["done"], false);
+    Ok(())
+}
+
+#[test]
+fn rejects_bad_log_requests_without_sending_credentials() -> anyhow::Result<()> {
+    let (home, mut cmd) = client("https://ci.example.org")?;
+    let out = cmd
+        .env("PATH", home.path())
+        .args(["logs", "418", "--job", "a&offset=123"])
+        .output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)?.contains("invalid job name"));
+    Ok(())
+}
