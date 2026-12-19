@@ -41,6 +41,7 @@ async function api(path, body, signal = session.signal) {
     if (response.status === 401) throw Error("That token was rejected. Check it and try again.");
     if (response.status === 403) throw Error("You do not have access to this resource.");
     if (response.status === 404) throw Error("This resource could not be found.");
+    if (response.status === 409) throw Error("The resource is busy or its state has changed. Check its status and try again.");
     throw Error(`Request failed (HTTP ${response.status}). Please try again.`);
   }
   return response.status === 204 ? null : response.json();
@@ -112,12 +113,15 @@ async function start() {
   picker.value = repo.alias;
   picker.onchange = () => location.assign(historyPath(picker.value));
   nav.prepend(picker);
-  if (!route) showHistory(repo);
-  else if (alias === repo.alias) showRun(repo, route[2]);
-  else main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
+  if (alias && alias !== repo.alias || !alias && query.get("view") === "deployments") {
+    main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
+  } else if (route) showRun(repo, route[2]);
+  else if (query.get("view") === "deployments") showDeployments(repo);
+  else showHistory(repo);
 }
 
 const historyPath = alias => "/?repo=" + encodeURIComponent(alias);
+const deploymentsPath = repo => historyPath(repo.alias) + "&view=deployments";
 const runPath = (repo, id) => `/runs/${encodeURIComponent(repo.alias)}/${id}`;
 const endpoint = repo => `/api/repos/${encodeURIComponent(repo.alias)}/runs`;
 const states = {
@@ -127,7 +131,7 @@ const states = {
 };
 
 function badge(state) {
-  const [text, icon] = states[state] || jobStates[state] || [state, "·"];
+  const [text, icon] = states[state] || jobStates[state] || deploymentStates[state] || [state, "·"];
   return el("span", {class: "badge", "data-state": state},
     el("span", {"aria-hidden": "true"}, icon), text);
 }
@@ -211,7 +215,8 @@ function showHistory(repo) {
   more.hidden = true;
   search.oninput = filter.onchange = render;
   main.replaceChildren(
-    el("div", {class: "row spread"}, el("h1", {}, "Runs"), refresh),
+    el("div", {class: "row spread"}, el("h1", {}, "Runs"),
+      el("div", {class: "row"}, el("a", {class: "button", href: deploymentsPath(repo)}, "Deployments"), refresh)),
     el("div", {class: "filters row"}, search, filter, count), list,
     el("div", {class: "center"}, more));
   load(false);
@@ -233,7 +238,7 @@ function showRun(repo, id) {
   const meta = el("div");
   const content = el("div");
   const crumb = el("div", {class: "row muted"},
-    el("a", {href: historyPath(repo.alias)}, "Runs"), "/", "Run #" + id, status);
+    el("a", {href: historyPath(repo.alias)}, "Runs"), "/", el("span", {}, "Run #" + id), status);
   const view = ["tests", "artifacts"].includes(query.get("view")) ? query.get("view") : "jobs";
   const tabs = el("div", {role: "navigation", "aria-label": "Run sections", class: "tabs"});
   for (const section of ["jobs", "tests", "artifacts"]) {
@@ -290,6 +295,9 @@ function showRun(repo, id) {
       const details = refs(repo, run);
       details.append(timestamp(run.created), el("span", {class: "duration"}));
       if (run.rerun_of) details.append(el("a", {href: runPath(repo, run.rerun_of)}, "From #" + run.rerun_of));
+      if (repo.write && phase === "success" && !run.target.review) {
+        details.append(el("a", {href: deploymentsPath(repo) + "&run=" + id}, "View deployment options"));
+      }
       meta.replaceChildren(details);
     }
     meta.querySelector(".duration").textContent = elapsed(run);
@@ -654,6 +662,163 @@ function artifactRow(repo, id, job, record) {
     record.downloadable ?
       el("a", {class: "button", href, download: "", "aria-label": "Download " + record.path}, "Download") :
       el("span", {class: "muted"}, "Too large to download"));
+}
+
+const deploymentStates = {
+  rejected: ["Rejected", "−"], interrupted: ["Interrupted", "!"],
+  approval: ["Awaiting approval", "◷"], deployed: ["Deployed", "✓"]
+};
+
+function showDeployments(repo) {
+  const signal = session.signal;
+  const path = `/api/repos/${encodeURIComponent(repo.alias)}/deployments`;
+  const runID = query.get("run");
+  const refresh = button("Refresh", () => load());
+  const selection = el("div");
+  const content = el("div");
+  const message = el("p", {role: "status", class: "muted"}, "Loading environments…");
+  const back = el("a", {href: historyPath(repo.alias)}, "Runs");
+  document.title = repo.repo + " · Deployments · ZipCI";
+  main.replaceChildren(back,
+    el("div", {class: "row spread heading"}, el("h1", {}, "Deployments"), refresh), message, selection, content);
+
+  let timer, busy = false, snapshot, candidate, revision = 0;
+  signal.addEventListener("abort", () => clearTimeout(timer));
+  function lock(value) {
+    busy = value;
+    refresh.disabled = value;
+    for (const control of content.querySelectorAll("button")) control.disabled = value;
+  }
+
+  async function submit(prompt, suffix, values) {
+    if (busy || !confirm(prompt)) return;
+    clearTimeout(timer);
+    revision++;
+    lock(true);
+    notice.textContent = "";
+    try {
+      const result = await api(path + suffix, values);
+      message.textContent = "Deployment #" + result.id + " updated.";
+      if (candidate && !suffix) {
+        candidate = null;
+        selection.replaceChildren();
+        history.replaceState(null, "", deploymentsPath(repo));
+      }
+      snapshot = null;
+    } catch (error) {
+      report(error);
+    } finally {
+      lock(false);
+      load(true);
+    }
+  }
+
+  function draw({environments, deployments}) {
+    const cards = el("div", {class: "environments"});
+    const available = repo.write && environments.some(e => e.can_deploy);
+    selection.replaceChildren();
+    if (candidate) {
+      selection.replaceChildren(el("div", {class: "card candidate"},
+        el("h2", {}, "Selected run #" + candidate.id),
+        el("a", {href: runPath(repo, candidate.id)}, candidate.title || "Untitled run"),
+        refs(repo, candidate), el("p", {class: "mono"}, candidate.target.sha),
+        available ? null : "No deployment targets are available to you for this run.",
+        el("a", {href: deploymentsPath(repo)}, "Clear selection")));
+    } else if (available) {
+      selection.replaceChildren(el("p", {class: "muted"},
+        "To start a deployment, open a successful branch run and select “View deployment options”."));
+    }
+    for (const env of environments) {
+      const active = deployments.find(d => d.id === env.current);
+      const card = el("section", {class: "card environment"},
+        el("h2", {}, env.name),
+        el("p", {class: "muted"}, env.approval ? "Requires a second person’s approval" : "No approval required"),
+        el("p", {}, env.current ? "Current deployment #" + env.current : "No current deployment"));
+      if (active) card.append(source(active));
+      if (repo.write && env.can_deploy && candidate) {
+        const label = env.approval ? "Request approval" : "Deploy";
+        const prompt = label + " for run #" + candidate.id + " (" + candidate.target.sha + ") to " + env.name + "?";
+        card.append(button(label, () => submit(prompt, "", {environment: env.name, run_id: candidate.id}), "primary"));
+      }
+      cards.append(card);
+    }
+    if (!environments.length) cards.append(el("p", {class: "muted"}, "No environments are configured."));
+    const list = el("ol", {class: "card runs"});
+    for (const item of deployments) {
+      const actions = el("div", {class: "row"});
+      const control = (key, label, cls) => {
+        if (!repo.write || !item["can_" + key]) return;
+        const prompt = key === "rollback" ?
+          "Roll back " + item.environment + " from deployment #" + item.id + " to #" + item.previous_id + "?" :
+          label + " deployment #" + item.id + " on " + item.environment + " (run #" + item.run_id + ", " + item.sha + ")?";
+        const action = button(label, () => submit(prompt, "/" + item.id + "/" + key, {}), cls);
+        action.setAttribute("aria-label", label + " · " + item.environment + " #" + item.id);
+        actions.append(action);
+      };
+      control("approve", "Approve", "primary");
+      control("reject", "Reject", "cancel");
+      control("rollback", "Roll back to #" + item.previous_id);
+      const state = {pending: "approval", success: "deployed"}[item.status] || item.status;
+      list.append(el("li", {class: "deployment"},
+        el("div", {}, el("div", {class: "row"},
+          badge(state), el("strong", {}, "#" + item.id + " · " + item.environment),
+          item.rollback_of ? "Rollback of #" + item.rollback_of : null),
+        source(item), timestamp(item.created)), actions));
+    }
+    if (!deployments.length) list.append(el("li", {class: "empty"}, "No deployments yet."));
+    content.replaceChildren(cards, el("h2", {class: "heading"}, "Deployment history"), list);
+  }
+
+  function source(item) {
+    return el("div", {class: "refs"},
+      el("a", {href: runPath(repo, item.run_id)}, "Run #" + item.run_id), item.ref,
+      el("span", {class: "mono", title: item.sha}, item.sha.slice(0, 8)));
+  }
+
+  async function load(keepMessage = false, background = false) {
+    if (signal.aborted || busy) return;
+    clearTimeout(timer);
+    const ticket = ++revision;
+    if (!background) lock(true);
+    if (!keepMessage) {
+      notice.textContent = "";
+      message.textContent = "";
+    }
+    try {
+      const data = await api(path);
+      if (ticket !== revision) return;
+      const key = JSON.stringify(data);
+      if (key !== snapshot) {
+        draw(data);
+        snapshot = key;
+      }
+      if (data.deployments.some(d => ["pending", "running"].includes(d.status))) {
+        timer = setTimeout(() => load(true, true), 5000);
+      }
+    } catch (error) {
+      if (ticket === revision) report(error);
+    } finally {
+      if (!background) lock(false);
+    }
+  }
+
+  async function init() {
+    lock(true);
+    let hint = "";
+    try {
+      if (repo.write && /^\d+$/.test(runID)) {
+        const run = await api(endpoint(repo) + "/" + runID);
+        if (run.phase === "success" && !run.target.review) candidate = run;
+        else hint = "Only successful branch runs can be deployed.";
+      }
+    } catch (error) {
+      report(error);
+    }
+    message.textContent = hint;
+    lock(false);
+    load(true);
+  }
+  init();
 }
 
 start().catch(report);

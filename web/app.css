@@ -177,3 +177,14 @@ summary { cursor: pointer; color: var(--link); font-weight: 540 }
   .result.artifact { grid-template-columns: 1fr }
   .artifact .button { justify-self: start }
 }
+
+.environments { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(275px, 100%), 1fr)); gap: 14px; margin: 20px 0 28px }
+.environment, .candidate { display: grid; justify-items: start; align-content: start; gap: 7px; padding: 18px }
+.environment button { margin-top: 8px }
+.candidate { border-color: var(--action); margin-top: 20px }
+.deployment { padding: 16px 18px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px }
+.deployment + .deployment { border-top: 1px solid var(--border) }
+.deployment time { font-size: 13px }
+[data-state=deployed] { color: var(--action) }
+[data-state=interrupted], [data-state=rejected] { color: var(--danger) }
+[data-state=approval] { color: var(--link) }

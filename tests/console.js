@@ -70,7 +70,22 @@
         warnings: ["<img src=x>"]
       });
     }
+    if (path.startsWith("/api/repos/app/deployments")) {
+      const deployment = {id: 4, run_id: 100, environment: "production", sha: "01020304abcd", ref: "main",
+        status: "success", previous_id: 2, rollback_of: null, created: 1710000000, can_rollback: true};
+      if (opts.method === "POST") {
+        operation = {path, ...JSON.parse(opts.body)};
+        if (path.endsWith("approve")) return new Response(null, {status: 409});
+        return ok(deployment);
+      }
+      return ok({
+        environments: [{name: "production", current: 4, approval: true, can_deploy: true}],
+        deployments: [{...deployment, id: 5, can_approve: true, can_reject: true, can_rollback: false,
+          status: "pending"}, deployment]
+      });
+    }
     if (path === "/api/repos/app/runs/101") {
+      if (scenario === "deploy") return ok({...sample, phase: "success", target: {sha: "01020304abcd"}, jobs: []});
       const phase = scenario === "cancel" ? (operation ? "cancelled" : "running") : "failure";
       return ok({...sample, phase, jobs});
     }
@@ -81,7 +96,7 @@
     throw Error("Unexpected request " + path);
   };
   async function test() {
-    await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result"));
+    await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result") || $(".deployment"));
     if (scenario === "auth") {
       check($(".signin a").getAttribute("href") === "/auth/github?next=%2F%3Ftest%3Dauth", "return URL");
       $("#token").value = "bad";
@@ -128,8 +143,29 @@
       $(".cancel").click();
       await until(() => !$(".cancel"));
       check(operation?.path.endsWith("/cancel") && !$("button.cancel"), "cancel");
-    } else if (scenario === "reader") {
+    } else if (scenario === "reader" && !$(".deployment")) {
       check($(".pane h2").textContent === "Runner diagnostics" && !$(".actions button"), "reader");
+    } else if ($(".deployment")) {
+      check($(".environment").textContent.includes("#4") && $(".deployment .badge").dataset.state === "approval", "environment");
+      if (scenario === "reader") {
+        check(!$(".candidate") && !$(".environment button") && !$(".deployment button"), "reader");
+      } else if (scenario === "deploy") {
+        check($(".candidate") && $(".environment .primary").textContent === "Request approval", "eligible");
+        $(".environment .primary").click();
+        await until(() => !$(".candidate"));
+        check(operation.path.endsWith("/deployments") && operation.environment === "production" && operation.run_id === 101, "start");
+      } else {
+        check(!$(".candidate") && !$(".environment button"), "ineligible");
+        $(".deployment .primary").click();
+        await until(() => $("#notice").textContent);
+        check(operation.path.endsWith("/5/approve") && $("#notice").textContent.includes("busy"), "conflict");
+        $(".deployment .cancel").click();
+        await tick();
+        check(operation.path.endsWith("/5/reject"), "reject");
+        $(".deployment:last-child button").click();
+        await tick();
+        check(operation.path.endsWith("/4/rollback"), "rollback");
+      }
     } else if (scenario === "tests") {
       check($(".tabs [aria-current]").textContent === "Tests" && !$(".warning img"), "active view and warnings");
       check($(".result strong").textContent === "test 100", "failure first");

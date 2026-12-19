@@ -89,6 +89,11 @@ class Console(unittest.TestCase):
         self.check_page("/runs/app/101?test=tests&view=tests", 375)
         self.check_page("/runs/app/101?test=artifacts&view=artifacts", 375)
 
+    def test_deployments(self):
+        for scenario in ("deploy", "reader", "ineligible"):
+            with self.subTest(scenario=scenario):
+                self.check_page("/?repo=app&view=deployments&run=101&test=" + scenario, 375)
+
     def test_auth(self):
         self.check_page("/?test=auth", 390)
 
