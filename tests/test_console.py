@@ -22,6 +22,12 @@ CHROME = (
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        if path == "/fixture.js":
+            self.server.fixture_requested.set()
         if path in ("/app.css", "/app.js", "/fixture.js"):
             file = ROOT / ("tests/console.js" if path == "/fixture.js" else "web" + path)
             mime = "text/css" if path.endswith("css") else "text/javascript"
@@ -52,9 +58,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 class Console(unittest.TestCase):
+    def wait_for_browser(self, browser, errors, path, event, timeout, stage):
+        deadline = time.monotonic() + timeout
+        while not event.wait(0.1):
+            code = browser.poll()
+            if code is not None or time.monotonic() >= deadline:
+                reason = "timed out" if code is None else f"exited with {code}"
+                errors.seek(max(0, errors.tell() - 2048))
+                detail = errors.read(2048).decode(errors="replace")
+                self.fail(f"{CHROME} {reason} while {stage} for {path}\n{detail}")
+
     def check_page(self, path, width=1100):
         with tempfile.TemporaryDirectory() as profile, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
             server.done = threading.Event()
+            server.fixture_requested = threading.Event()
             threading.Thread(target=server.serve_forever, daemon=True).start()
             try:
                 with tempfile.TemporaryFile() as errors, subprocess.Popen([
@@ -65,14 +82,9 @@ class Console(unittest.TestCase):
                     "http://127.0.0.1:%s%s" % (server.server_port, path)
                 ], stdout=subprocess.DEVNULL, stderr=errors) as browser:
                     try:
-                        deadline = time.monotonic() + 15
-                        while not server.done.wait(0.1):
-                            code = browser.poll()
-                            if code is not None or time.monotonic() >= deadline:
-                                reason = "timed out" if code is None else f"exited with {code}"
-                                errors.seek(max(0, errors.tell() - 2048))
-                                detail = errors.read(2048).decode(errors="replace")
-                                self.fail(f"{CHROME} {reason} before a verdict for {path}\n{detail}")
+                        # A cold browser can spend more than 15s starting on a fresh runner.
+                        self.wait_for_browser(browser, errors, path, server.fixture_requested, 60, "loading the fixture")
+                        self.wait_for_browser(browser, errors, path, server.done, 15, "waiting for a verdict")
                         self.assertEqual(server.verdict, "passed")
                     finally:
                         if browser.poll() is None:
