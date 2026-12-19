@@ -66,6 +66,7 @@ pub(super) fn record(state: &Path, ledger: &Ledger) -> Result<()> {
             insert.execute((run.id, run.summary().to_string()))?;
         }
     }
+    super::retention::index(&tx, ledger)?;
     tx.commit()?;
     Ok(())
 }

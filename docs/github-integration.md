@@ -22,6 +22,7 @@ state = "/var/lib/zipci/example-main"
 secret_file = "/etc/zipci/webhook.key"
 token_file = "/etc/zipci/github.token"
 jobs = 2
+# retention_attempts = 100
 # profile = "/srv/zipci/bundle/profile.toml"
 # pipeline = "/etc/zipci/pipeline.toml"
 # approvers = [123456]
@@ -67,7 +68,11 @@ Use `--job NAME` for one job or `--follow` alone for runner diagnostics. When co
 
 The private SQLite file `history.sqlite3` retains run metadata after the dispatch ledger retires a delivery. Use `history --id ID` to see an attempt, including its parent, start and finish times in Unix seconds. History lists 50 attempts per page, newest first. Pass `--before ID` with the oldest ID on a page for the next page. Back up this database with the ledger and restore them together.
 
-One listener processes one run at a time with parallel jobs. The queue admits up to 64 active runs and retains 256 records, each with up to 2 MiB of log output. Replay protection survives restart for retained deliveries. Interrupted runs are marked as errors. Pushes and each PR number have separate caches. Monitor cache and Git mirror disk usage separately. There is no public logs endpoint, deployment automation or remote rerun button.
+Set top-level `retention_attempts` per repository to keep logs and artifacts for the latest 1–65,535 completed attempts by finish time, with higher IDs first on ties. The default is 100. Every terminal outcome counts. Set it to `0` to disable expiration before starting or upgrading the worker. The separate 2 MiB compatibility log used by plain `logs --id ID` still rolls off with the dispatch ledger.
+
+The worker processes old attempts incrementally between runs and while idle. It preserves run and job history, active runs and the parent of each pending failed-only retry. A later retry can rebuild outputs that have expired. Expired artifacts also leave the flaky-test comparison window. Keep operator files outside the private state directory. Monitor disk usage separately for mirrors, caches and large attempts.
+
+One listener processes one run at a time with parallel jobs. The queue admits up to 64 active runs and retains 256 records, each with up to 2 MiB of log output. Replay protection survives restart for retained deliveries. Interrupted runs are marked as errors. Pushes and each PR number have separate caches. There is no public logs endpoint, deployment automation or remote rerun button.
 
 Run the offline integration fixture with `cargo test --locked --test github_cli`. It uses two loopback servers, a temporary Git repository, synthetic credentials and a deliberately absent VM to exercise both cache hits and misses.
 

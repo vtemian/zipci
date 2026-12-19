@@ -372,7 +372,8 @@ write=["demo"]
             else:
                 raise AssertionError("cancelled fetch still running")
             phase(7, "cancelled", sent=False)
-        config.write_text(config.read_text() + "https_fetch=true\n")
+        assert (state / "attempts/1/artifacts/sample").is_dir()
+        config.write_text(config.read_text() + "https_fetch=true\nretention_attempts=1\n")
         (root / "https").touch()
         with listener() as port:
             send(push, 204)
@@ -382,6 +383,9 @@ write=["demo"]
             phase(8, "error")
             assert statuses[-1] == ("zipci/pull-request", "error")
             assert not (state / "run-8.log").exists()
+            wait_for(lambda: not (state / "attempts/1").exists())
+            assert not (state / "run-1.log").exists()
+            assert cli("history", "--id", 1)["jobs"][0]["name"] == "sample"
             (root / "outage").unlink()
             (root / "hold").unlink()
 

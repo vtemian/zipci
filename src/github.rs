@@ -6,6 +6,7 @@ mod checks;
 mod execution;
 pub(crate) mod jobs;
 pub(crate) mod logs;
+mod retention;
 pub(crate) mod web;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
@@ -66,6 +67,7 @@ struct Config {
     profile: Option<PathBuf>,
     pipeline: Option<PathBuf>,
     jobs: Option<usize>,
+    retention_attempts: Option<u16>,
     #[serde(default)]
     approvers: Vec<u64>,
     #[serde(default)]
@@ -977,7 +979,11 @@ impl Config {
             Ok(())
         })?;
         let mut delayed = BTreeMap::new();
+        let mut maintenance = Instant::now() + Duration::from_secs(5);
         while !STOP.load(Ordering::Relaxed) {
+            if Instant::now() >= maintenance {
+                maintenance = retention::tick(self);
+            }
             let now = Instant::now();
             delayed.retain(|_, until| now < *until);
             let item = self.update(|q| {
@@ -1023,6 +1029,7 @@ impl Config {
                     q.discard_superseded();
                     Ok(())
                 })?;
+                maintenance = Instant::now();
             }
             if !r.status_pending {
                 continue;
