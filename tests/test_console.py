@@ -92,6 +92,11 @@ class Console(unittest.TestCase):
         self.check_page("/runs/app/101?test=tests&view=tests", 375)
         self.check_page("/runs/app/101?test=artifacts&view=artifacts", 375)
 
+    def test_expired_data(self):
+        for view in ("jobs", "tests", "artifacts"):
+            with self.subTest(view=view):
+                self.check_page("/runs/app/101?test=expired&view=" + view, 375)
+
     def test_deployments(self):
         for scenario in ("deploy", "reader", "ineligible", "deploy-pages"):
             with self.subTest(scenario=scenario):
