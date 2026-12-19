@@ -11,6 +11,12 @@ jobs:
           persist-credentials: false
       - run: cargo fmt --check
       - run: cargo test --locked
+      - name: Check the offline Ubuntu source package
+        run: |
+          cargo fetch --locked --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
+          python3 packaging/launchpad/prepare.py --stage-only "$RUNNER_TEMP/zipci-source"
+          cd "$RUNNER_TEMP"/zipci-source/zipci-*/
+          CARGO_HOME="$RUNNER_TEMP/zipci-offline" cargo check --tests --frozen
       - run: python3 tests/test_compare_inputs.py
       - run: python3 tests/test_dependency_snapshot.py
       - run: cargo run --locked -- check
