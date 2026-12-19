@@ -45,7 +45,7 @@ def admin(*args):
 
 
 def host_tools():
-    tools = {"curl": "/usr/bin/curl", "ca-certificates": "/etc/ssl/certs/ca-certificates.crt",
+    tools = {"git": "/usr/bin/git", "curl": "/usr/bin/curl", "ca-certificates": "/etc/ssl/certs/ca-certificates.crt",
              "busybox-static": "/usr/bin/busybox", "e2fsprogs": "/usr/sbin/debugfs",
              "passwd": "/usr/sbin/usermod", "bash": "/bin/bash",
              "libtinfo6": "/lib/x86_64-linux-gnu/libtinfo.so.6"}
@@ -222,6 +222,64 @@ def verify(user, bundle):
     return cli(user, "doctor", "--server", "--profile", bundle / "profile.toml")["profile"]["id"]
 
 
+# This helper runs with the worker's credentials. The installer neither opens
+# worker-controlled files as root nor handles the token in output or arguments.
+DASHBOARD = r"""
+import json
+import os
+from pathlib import Path
+import secrets
+import stat
+import sys
+import tempfile
+
+def exists(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0 and
+            info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) in (0o400, 0o600)):
+        sys.exit(f"expected a private, worker-owned regular file at {path}")
+    return True
+
+def publish(path, text):
+    # Publish a complete file exclusively. A concurrent creator wins.
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8") as temp:
+        temp.write(text)
+        temp.flush()
+        os.fsync(temp.fileno())
+        os.link(temp.name, path, follow_symlinks=False)
+
+os.umask(0o077)
+folder = Path(sys.argv[1])
+settings = folder / "server.toml"
+owner = folder / "owner.token"
+have_settings, have_owner = exists(settings), exists(owner)
+if not have_owner:
+    publish(owner, secrets.token_hex(32) + "\n")
+if not have_settings:
+    publish(settings, 'listen = "127.0.0.1:8080"\n'
+            f'onboarding = {json.dumps(str(folder))}\n\n[repos]\n\n'
+            f'[[tokens]]\nfile = {json.dumps(str(owner))}\nadmin = true\n')
+"""
+
+
+def dashboard(user):
+    # ROOT is protected against replacement and locked by setup.
+    folder = ROOT / "dashboard"
+    if not os.path.lexists(folder):
+        folder.mkdir(mode=0o700)
+        os.chown(folder, user.pw_uid, user.pw_gid, follow_symlinks=False)
+    info = folder.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == user.pw_uid and
+            stat.S_IMODE(info.st_mode) == 0o700, f"expected a private worker directory at {folder}")
+    result = run_as(user, "/usr/bin/python3", "-I", "-c", DASHBOARD, folder,
+                    timeout=30, stdout=subprocess.DEVNULL)
+    require(result.returncode == 0, f"could not initialize dashboard files in {folder}")
+    return {"dashboard_config": str(folder / "server.toml"), "owner_token_file": str(folder / "owner.token")}
+
+
 def setup():
     require(os.geteuid() == 0, "server setup requires administrator privileges")
     require(sys.version_info >= (3, 10), "Python 3.10+ is required")
@@ -246,7 +304,7 @@ def setup():
         identity = verify(user, dest)
         require(not created or identity == expected, "installed snapshot does not match the verified bundle")
         return {"ok": True, "role": "server", "created": created, "user": user.pw_name,
-                "profile_id": identity, "profile": str(dest / "profile.toml"),
+                "profile_id": identity, "profile": str(dest / "profile.toml"), **dashboard(user),
                 "next": "zipci client onboard --host ALIAS --verify"}
     finally:
         os.close(lock)
