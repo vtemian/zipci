@@ -83,7 +83,7 @@
         check(path.includes("job=%40runner"), "diagnostic stream");
         return ok({text: "Failed to start worker", offset: 22, done: true});
       }
-      if (scenario === "detail") return ok({text: "job unit: guest exited with 1", offset: 44, done: true});
+      if (scenario === "detail") return ok({text: "x\n".repeat(12) + "job unit: guest exited with 1", offset: 53, done: true});
       if (scenario === "parts") {
         if (path.endsWith("offset=200")) return ok({text: "last", offset: 211, done: true});
         check(path.endsWith("offset=0"), "part cursor");
@@ -92,6 +92,7 @@
       if (scenario === "live") return ok({text: "π started\npar", offset: 122, done: false});
       if (scenario === "logs") {
         const lines = Array.from({length: 300}, (_, i) => "Line " + i);
+        lines[37] = "A wrapping line of output ".repeat(120);
         lines[38] = "ERROR <img src=x>";
         return ok({text: lines.join("\n"), offset: 4096, done: true});
       }
@@ -260,6 +261,7 @@
       check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Input files changed · Dependency outputs changed", "cache reasons");
       await until(() => $(".line.error"));
       check($(".line.error").textContent.includes("guest exited with 1"), "guest exit marker");
+      check($(".number").textContent === "1" && $(".log-foot .row").hidden, "short failure uses one page");
       choose("release");
       check($(".reason").textContent === "Dependency failed", "blocked");
       $(".needs button").click();
@@ -360,6 +362,9 @@
     } else if (scenario === "logs") {
       await until(() => $(".line.error"));
       check($(".line.error").textContent.includes("ERROR") && !$(".line img"), "failure context escaped");
+      const error = $(".line.error").getBoundingClientRect();
+      const log = $(".output").getBoundingClientRect();
+      check(error.top >= log.top && error.bottom <= log.bottom && scrollY === 0, "wrapped error in log viewport");
       check(document.querySelectorAll(".line").length === 200, "bounded rows");
       $(".log-foot button:last-child").click();
       check($(".output").textContent.includes("Line 299"), "paginate");
@@ -372,6 +377,7 @@
       first.send("\n".repeat(100000), 200, false);
       await until(() => $(".output").textContent.includes("last"));
       check(first.closed && $(".number").textContent === "200001" && $(".log-parts").textContent.includes("Part 2"), "follow across parts");
+      check($(".number").offsetHeight <= Math.ceil(parseFloat(getComputedStyle($(".line")).lineHeight)), "line number fits in gutter");
       $(".log-parts button").click();
       await until(() => stream !== first);
       stream.send("\n".repeat(100000) + "last", 211, true);

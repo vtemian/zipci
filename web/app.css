@@ -246,29 +246,55 @@ h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
   .job-heading { gap: 2px 10px }
 }
 
-.log { margin-top: 16px }
-.log-parts { font-size: 13px; margin-bottom: 10px }
-.log-tools input { flex: 1 1 140px }
-.log button { min-height: 34px; padding: 6px 10px; font-size: 13px }
-.log button:disabled { cursor: default }
-.log button[aria-pressed=true] { border-color: var(--action); color: var(--action) }
-.output {
-  background: #101b28; color: #dde8f3; font: 13px/1.65 var(--mono); tab-size: 4;
-  overflow-y: auto; max-height: 58vh; min-height: 200px; padding: 12px 0; margin: 12px 0;
-  border-radius: 8px; overflow-anchor: none; scrollbar-color: #58667a #101b28;
+.log {
+  --terminal: #17191b; --output: #e1e2e4; --gutter: #90949a; --divider: #35383a;
+  margin-top: 14px; border: 1px solid var(--border); border-radius: 8px; overflow: clip;
 }
-.output .empty { color: #b6c8d6 }
-.line { display: grid; grid-template-columns: 10ch 1fr; white-space: pre-wrap; padding-right: 12px }
+@media (prefers-color-scheme: dark) {
+  .log { --terminal: #101112; --divider: #2a2c2d }
+}
+.log-parts { font-size: 13px; padding: 8px 12px }
+.log button { min-height: 30px; padding: 4px 8px; font-size: 12px }
+.log-tools {
+  background: var(--terminal); color: var(--output); border-bottom: 1px solid var(--divider);
+  padding: 8px 12px; color-scheme: dark; gap: 8px;
+}
+.log-tools .search { flex: 1 1 130px }
+.log-tools .icon { color: var(--gutter); left: 3px }
+.log-tools input { border: none; background: transparent; padding-left: 26px; min-height: 30px }
+.log-tools input::placeholder { color: #a7abaf }
+.log-tools button { background: transparent; border-color: var(--divider) }
+.log-tools button:hover:enabled { background: var(--divider) }
+.log-tools .jump, .log-tools .jump .icon { color: #ffa99a }
+.log-tools button[aria-pressed=true] { border-color: #54d4aa; color: #54d4aa }
+.log-tools :focus-visible, .output:focus-visible { outline: 2px solid #8dbeff; outline-offset: -2px }
+.output {
+  position: relative; background: var(--terminal); color: var(--output); font: 13px/1.65 var(--mono);
+  overflow-y: auto; max-height: clamp(280px, 100dvh - 460px, 74vh); padding: 14px 0; tab-size: 4;
+  overflow-anchor: none; scrollbar-color: #595c60 var(--terminal);
+}
+.log .output { display: grid; grid-template-columns: minmax(7ch, max-content) minmax(0, 1fr) }
+.output .empty { color: #b6c8d6; grid-column: 1 / -1 }
+.line {
+  display: grid; grid-column: 1 / -1; grid-template-columns: minmax(7ch, max-content) minmax(0, 1fr);
+  grid-template-columns: subgrid; white-space: pre-wrap; padding-right: 14px;
+}
 .line span { min-width: 0 }
-.number { color: #96a9bc; text-align: right; padding-right: 14px; user-select: none }
-.line:hover { background-color: #1c2a3a }
-.line.error { color: #ffbac2; background: #422437; box-shadow: inset 3px 0 #ff96a7 }
-.log-foot { font-size: 12px; font-variant-numeric: tabular-nums }
+.number { color: var(--gutter); text-align: right; padding-inline: 1ch 16px; user-select: none; font-size: 12px }
+.line:hover { background-color: #242729 }
+.line.error { color: #ffada2; background: #3a2120; box-shadow: inset 3px 0 #ff806b }
+.line.error .number { color: inherit }
+.log-foot { padding: 8px 14px; background: var(--panel); font-size: 12px; font-variant-numeric: tabular-nums }
+.log-foot .muted:not([role]) { margin-left: auto }
 .log-foot .row { gap: 5px }
-@media (max-width: 540px) {
-  .line { grid-template-columns: 9ch 1fr }
-  .number { padding-right: 9px }
-  .output { font-size: 12px }
+@media (max-width: 790px) {
+  .output { max-height: 54dvh; font-size: 12px }
+  .log .output { grid-template-columns: minmax(5ch, max-content) minmax(0, 1fr) }
+  .line { padding-right: 8px }
+  .number { padding-right: 9px; font-size: 11px }
+  .log-tools, .log-foot { padding: 7px 9px }
+  .log-foot .row { margin-left: auto }
+  .log-tools .search { flex-basis: 110px }
 }
 
 .warning { padding: 15px; margin-top: 18px }
@@ -310,4 +336,4 @@ summary { cursor: pointer; color: var(--link); font-weight: 540 }
 .setup .row input { flex: 1 1 200px }
 .setup [role=alert] { color: var(--danger) }
 .setup [role]:empty { display: none }
-.setup .output { white-space: pre-wrap; padding: 16px; max-height: 46vh; margin: 0; min-height: 100px }
+.setup .output { --terminal: #161819; --output: #e1e2e4; border-radius: 6px; white-space: pre-wrap; padding: 16px; max-height: 46vh; margin: 0; min-height: 100px }

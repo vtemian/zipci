@@ -47,6 +47,7 @@ const paths = {
   clock: "M3 12a9 9 0 1 1 18 0 9 9 0 1 1-18 0Zm9-5v5l4 2",
   timer: "M4 14a8 8 0 1 1 16 0 8 8 0 1 1-16 0ZM10 2h4m-2 0v4m6 2 2-2m-8 8 3-4",
   worker: "M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1",
+  jump: "M12 3v12m-5-5 5 5 5-5M4 20h16",
 };
 
 function icon(name) {
@@ -644,7 +645,8 @@ function logPart(host, path, name, index, part, previous, advance, following) {
   const jump = button("Jump to error", () => {
     search.value = "";
     render(errorLine);
-  });
+  }, "jump");
+  jump.prepend(icon("jump"));
   const follow = button("Follow", () => {
     following = !following;
     render();
@@ -659,10 +661,11 @@ function logPart(host, path, name, index, part, previous, advance, following) {
   const cursor = () => ({offset, line: part.line + Math.max(0, lines.length - 1)});
   jump.hidden = retry.hidden = true;
   follow.hidden = !!part.length;
+  const pages = el("div", {class: "row"}, earlier, later);
   host.replaceChildren(parts,
-    el("div", {class: "row log-tools"}, search, jump, follow),
+    el("div", {class: "row log-tools"}, searchField(search), jump, follow),
     viewport,
-    el("div", {class: "row spread log-foot"}, state, retry, count, el("div", {class: "row"}, earlier, later)));
+    el("div", {class: "row log-foot"}, state, retry, count, pages));
 
   function page(step) {
     following = false;
@@ -681,7 +684,7 @@ function logPart(host, path, name, index, part, previous, advance, following) {
     if (following) first = Math.max(0, total - size);
     if (focus !== -1) {
       following = false;
-      first = Math.max(0, focus - 8);
+      first = Math.max(0, Math.min(focus - 8, total - size));
     }
     const visible = term ? matches.slice(first, first + size) :
       Array.from({length: Math.min(size, total - first)}, (_, i) => first + i);
@@ -703,6 +706,7 @@ function logPart(host, path, name, index, part, previous, advance, following) {
     count.textContent = total ? `${first + 1}–${first + visible.length} of ${total} ${term ? "matches" : "lines"}` : "";
     earlier.disabled = first === 0;
     later.disabled = first + size >= total;
+    pages.hidden = earlier.disabled && later.disabled;
     follow.hidden = done || !!part.length;
     if (!parts.hidden) {
       search.placeholder = "Search this part";
@@ -710,7 +714,12 @@ function logPart(host, path, name, index, part, previous, advance, following) {
     }
     follow.setAttribute("aria-pressed", String(following));
     jump.hidden = !failed || errorLine === -1;
-    viewport.scrollTop = following ? viewport.scrollHeight : focus !== -1 ? 0 : scroll;
+    if (focus !== -1) {
+      // Wrapped lines can push the failure below the fold even with eight
+      // preceding rows. Position it within the log without moving the page.
+      const line = viewport.querySelector(".line.error");
+      viewport.scrollTop = line ? Math.max(0, line.offsetTop - viewport.clientHeight / 4) : 0;
+    } else viewport.scrollTop = following ? viewport.scrollHeight : scroll;
   }
   search.oninput = () => {
     following = false;
