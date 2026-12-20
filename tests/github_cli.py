@@ -97,6 +97,9 @@ def test(binary, root, kvm_profile=None):
     (repo / "zipci.toml").write_text(
         f'[jobs.sample]\ncommand="{command}"\ninputs=[]\ncache=true\n'
     )
+    if not kvm_profile:
+        with (repo / "zipci.toml").open("a") as pipeline:
+            pipeline.write("[jobs.other]\ncommand='true'\ninputs=[]\ncache=true\n")
     git("add", "zipci.toml")
     git("commit", "-qm", "test")
     sha = git("rev-parse", "HEAD")
@@ -108,9 +111,10 @@ def test(binary, root, kvm_profile=None):
     ))
 
     def seed(scope):
-        obj = state / "caches" / scope / "objects" / plan["jobs"]["sample"]["key"]
-        (obj / "outputs").mkdir(parents=True)
-        (obj / "digest").write_text(hashlib.sha256(b"").hexdigest())
+        for job in plan["jobs"].values():
+            obj = state / "caches" / scope / "objects" / job["key"]
+            (obj / "outputs").mkdir(parents=True)
+            (obj / "digest").write_text(hashlib.sha256(b"").hexdigest())
 
     if kvm_profile:
         profile = kvm_profile
@@ -297,6 +301,10 @@ approvers=[42]
             send(push, 202)
             send(push, 204)
             phase(1, "success")
+            detail = cli("show", "--id", 1)
+            assert detail["run"]["context"] == "zipci/push" and detail["report"]["commit"] == sha
+            assert detail["report"]["jobs"]["sample"]["status"] == ("executed" if kvm_profile else "hit")
+            assert "guest-ready" not in str(detail)
             push_log = cli("logs", "--id", 1)["log"]
             if kvm_profile:
                 assert "cache miss" in push_log and "guest-ready" in push_log
@@ -305,6 +313,7 @@ approvers=[42]
             assert statuses == [("zipci/push", "pending"), ("zipci/push", "success")]
             send(dict(push, after="b" * 40), 202)
             phase(2, "stale", sent=False)
+            assert cli("show", "--id", 2)["report"] is None
             send(event, 202, review)
             # A PR cannot consume a push cache hit even for the same SHA.
             expected = "success" if kvm_profile else "failure"
@@ -315,6 +324,7 @@ approvers=[42]
                 pr_log = cli("logs", "--id", 3)["log"]
                 assert "cache miss" in pr_log and "guest-ready" in pr_log
             else:
+                assert cli("show", "--id", 3)["report"]["jobs"]["sample"]["status"] == "failed"
                 seed("pr-7")
             assert cli("rerun", "--id", 3)["run"]["rerun_of"] == 3
             phase(4, "success")
@@ -407,9 +417,17 @@ approvers=[42]
                 phase(12, "error")
                 assert not (state / "run-12.log").exists()
                 profile.chmod(0o600)
+                cli("rerun", "--id", 1, "--target", "missing", fail=True)
+                retry = cli("rerun", "--id", 1, "--target", "sample")["run"]
+                assert retry["job"] == "sample" and retry["context"] == "zipci/push/sample"
+                phase(13, "success")
+                assert statuses[-2:] == [("zipci/push/sample", "pending"), ("zipci/push/sample", "success")]
+                assert list(cli("show", "--id", 13)["report"]["jobs"]) == ["sample"]
+                assert cli("rerun", "--id", 13)["run"]["job"] == "sample"
+                phase(14, "success")
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()
-    for path in [state / "runs.json", *state.glob("run-*.log")]:
+    for path in [state / "runs.json", *state.glob("run-*.log"), *state.glob("run-*.json")]:
         contents = path.read_text()
         assert token not in contents and key not in contents
     print("Signed push, PR approval rechecks, isolated cache, status recovery, logs, cancellation and reruns passed.")

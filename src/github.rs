@@ -28,7 +28,7 @@ use std::{
 };
 
 const HELP: &str =
-    "zipci server github <init|check|connect|serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+    "zipci server github <init|check|connect|serve|list|show|logs|cancel|rerun> --config FILE [--id ID] [--json]
 Use init --help for noninteractive setup and preview.
 Use connect --url https://HOST/github [--admin-token-file FILE] [--dry-run]
 to register a webhook. Apply requires a separate private Webhooks write token.
@@ -37,7 +37,9 @@ verify GitHub API repository access and the configured branch over SSH.
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
 the configured branch. PRs require same-repo code and explicit approval of the SHA.
-Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again.";
+Use list to find run IDs. Show, logs, cancel and rerun use --id.
+Show includes completed job results. Use rerun --target JOB to select one reported
+job and its dependencies. Reruns preserve the selection and recheck trust.";
 const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -253,6 +255,8 @@ struct Run {
     phase: Phase,
     created: u64,
     rerun_of: Option<u64>,
+    #[serde(default)]
+    job: Option<String>,
     delivery: Option<String>,
     tag: Option<String>,
     status_sent: bool,
@@ -261,9 +265,22 @@ struct Run {
 }
 
 impl Run {
+    // A partial success must never satisfy or supersede the full check.
+    fn context(&self) -> String {
+        let base = if self.target.review.is_some() {
+            "zipci/pull-request"
+        } else {
+            "zipci/push"
+        };
+        match &self.job {
+            Some(job) => format!("{base}/{job}"),
+            None => base.into(),
+        }
+    }
+
     fn summary(&self) -> Value {
         json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,
-            "rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
+            "job":self.job,"context":self.context(),"rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
     }
 }
 
@@ -287,9 +304,7 @@ impl Ledger {
     fn discard_superseded(&mut self) {
         let mut seen = BTreeSet::new();
         for r in self.runs.iter_mut().rev() {
-            if (r.status_pending || r.status_sent)
-                && !seen.insert((&r.target.sha, r.target.review.is_some()))
-            {
+            if (r.status_pending || r.status_sent) && !seen.insert((&r.target.sha, r.context())) {
                 r.status_pending = false;
             }
         }
@@ -324,6 +339,7 @@ impl Ledger {
             delivery,
             tag,
             rerun_of,
+            job: None,
             phase: Phase::Queued,
             created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             status_sent: false,
@@ -352,6 +368,27 @@ fn lock(path: &Path, nonblock: bool) -> Result<File> {
 }
 
 impl Config {
+    fn report_path(&self, id: u64) -> PathBuf {
+        self.state.join(format!("run-{id}.json"))
+    }
+
+    fn report(&self, run: &Run) -> Result<Value> {
+        // A killed runner can leave a partial report. Never read a live writer.
+        if !matches!(run.phase, Phase::Success | Phase::Failure) {
+            return Ok(Value::Null);
+        }
+        let path = self.report_path(run.id);
+        if !path.try_exists()? || path.metadata()?.len() == 0 {
+            return Ok(Value::Null); // older attempt or runner preflight failure
+        }
+        let report: Value = serde_json::from_slice(&fs::read(path)?)?;
+        ensure!(
+            report["commit"] == run.target.sha && report["jobs"].is_object(),
+            "invalid run report"
+        );
+        Ok(report)
+    }
+
     fn log(&self, id: u64) -> PathBuf {
         self.state.join(format!("run-{id}.log"))
     }
@@ -392,6 +429,7 @@ impl Config {
             File::open(&self.state)?.sync_all()?;
             for id in retired {
                 let _ = fs::remove_file(self.log(id));
+                let _ = fs::remove_file(self.report_path(id));
             }
         }
         Ok(result)
@@ -548,11 +586,7 @@ impl Config {
     }
 
     fn post(&self, r: &Run) -> bool {
-        let context = match &r.target.review {
-            Some(_) => "zipci/pull-request",
-            None => "zipci/push",
-        };
-        let payload = json!({"context":context,"state":r.phase.github(),
+        let payload = json!({"context":r.context(),"state":r.phase.github(),
             "description":format!("ZipCI run #{}: {:?}",r.id,r.phase)});
         for i in 0..3 {
             if self
@@ -742,8 +776,13 @@ impl Config {
             .arg(self.profile_path())
             .arg("--state")
             .arg(self.state.join("caches").join(scope))
+            .arg("--report")
+            .arg(self.report_path(run.id))
             .arg("--jobs")
             .arg(self.jobs.unwrap_or(2).to_string());
+        if let Some(name) = &run.job {
+            cmd.arg("--target").arg(name);
+        }
         if let Some(p) = &self.pipeline {
             cmd.arg("--pipeline").arg(p);
         }
@@ -985,6 +1024,7 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut online = false;
     let mut config = None;
     let mut id = None;
+    let mut job = None;
     let mut structured = false;
     let mut help = matches!(action.as_str(), "" | "-h" | "--help");
     while let Some(a) = args.next() {
@@ -1001,6 +1041,13 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--config" if config.is_none() => {
                 config = Some(args.next().context("--config requires FILE")?)
+            }
+            "--target" if action == "rerun" && job.is_none() => {
+                job = Some(
+                    args.next()
+                        .filter(|n| crate::name_ok(n) && !n.starts_with('-'))
+                        .context("--target requires a job name")?,
+                );
             }
             "--id" if id.is_none() => {
                 id = Some(args.next().context("--id requires ID")?.parse::<u64>()?)
@@ -1021,8 +1068,8 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
     ensure!(
         matches!(
             action.as_str(),
-            "connect" | "check" | "serve" | "logs" | "list" | "cancel" | "rerun"
-        ) && id.is_some() == matches!(action.as_str(), "logs" | "cancel" | "rerun"),
+            "connect" | "check" | "serve" | "show" | "logs" | "list" | "cancel" | "rerun"
+        ) && id.is_some() == matches!(action.as_str(), "show" | "logs" | "cancel" | "rerun"),
         "{HELP}"
     );
     let cfg = Config::load(Path::new(&config.context(HELP)?))?;
@@ -1061,7 +1108,7 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
         if structured {
             println!(
                 "{}",
-                json!({"ok":true,"runs":runs.iter().map(Run::summary).collect::<Vec<_>>()})
+                json!({"ok":true,"repo":cfg.repo,"branch":cfg.branch,"runs":runs.iter().map(Run::summary).collect::<Vec<_>>()})
             )
         } else {
             for r in runs.iter().rev() {
@@ -1076,6 +1123,14 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Ok(());
     }
     let id = id.context(HELP)?;
+    if action == "show" {
+        let result = cfg.update(|q| {
+            let run = q.get(id)?;
+            Ok(json!({"ok":true,"repo":cfg.repo,"branch":cfg.branch,"run":run.summary(),"report":cfg.report(run)?}))
+        })?;
+        println!("{result}");
+        return Ok(());
+    }
     if action == "logs" {
         let bytes = cfg.update(|q| {
             q.get(id)?;
@@ -1102,9 +1157,18 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
         let run = q.get(id)?;
         if action == "rerun" {
             ensure!(!run.phase.active(), "cannot rerun an active job");
+            if let Some(name) = &job {
+                ensure!(
+                    cfg.report(run)?["jobs"].get(name).is_some(),
+                    "target missing from original job report"
+                );
+            }
+            let job = job.or_else(|| run.job.clone());
             let target = run.target.clone();
             let next = q.add(target, None, None, Some(id))?;
-            return Ok(q.get(next)?.clone());
+            let rerun = q.get(next)?;
+            rerun.job = job;
+            return Ok(rerun.clone());
         }
         run.phase = match run.phase {
             Phase::Queued => Phase::Cancelled,
