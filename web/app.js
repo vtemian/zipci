@@ -41,6 +41,12 @@ const paths = {
   refresh: "M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6",
   next: "m9 6 6 6-6 6",
   layers: "m12 3 10 5-10 5L2 8zM2 13l10 5 10-5M2 17l10 5 10-5",
+  jobs: "M3 4h18v16H3zM7 9l3 3-3 3m6 0h4",
+  tests: "M9 3h6m-5 0v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M8 14h8",
+  artifacts: "M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10m-5-17 9 5",
+  clock: "M3 12a9 9 0 1 1 18 0 9 9 0 1 1-18 0Zm9-5v5l4 2",
+  timer: "M4 14a8 8 0 1 1 16 0 8 8 0 1 1-16 0ZM10 2h4m-2 0v4m6 2 2-2m-8 8 3-4",
+  worker: "M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1",
 };
 
 function icon(name) {
@@ -360,14 +366,15 @@ function showRun(repo, id) {
   const actions = el("div", {class: "row actions"});
   const meta = el("div");
   const content = el("div");
-  const crumb = el("div", {class: "row muted"},
-    el("a", {href: historyPath(repo.alias)}, "Runs"), "/", el("span", {}, "Run #" + id), status);
+  const crumb = el("div", {class: "row muted crumb"},
+    el("a", {href: historyPath(repo.alias)}, "Runs"), icon("next"),
+    el("span", {class: "mono"}, "Run #" + id), status);
   const view = ["tests", "artifacts"].includes(query.get("view")) ? query.get("view") : "jobs";
   const tabs = el("div", {role: "navigation", "aria-label": "Run sections", class: "tabs"});
   for (const section of ["jobs", "tests", "artifacts"]) {
     const href = runPath(repo, id) + (section === "jobs" ? "" : "?view=" + section);
     tabs.append(el("a", {href, "aria-current": section === view ? "page" : null},
-      section[0].toUpperCase() + section.slice(1)));
+      icon(section), section[0].toUpperCase() + section.slice(1)));
   }
   main.replaceChildren(crumb,
     el("div", {class: "row spread heading"}, title, actions), meta, tabs, content);
@@ -417,7 +424,8 @@ function showRun(repo, id) {
         }
       }
       const details = refs(repo, run);
-      details.append(timestamp(run.created), el("span", {class: "duration"}));
+      details.append(el("span", {}, icon("clock"), timestamp(run.created)),
+        el("span", {}, icon("timer"), el("span", {class: "duration"})));
       if (run.rerun_of) details.append(el("a", {href: runPath(repo, run.rerun_of)}, "From #" + run.rerun_of));
       if (repo.write && phase === "success" && !run.target.review) {
         details.append(el("a", {href: deploymentsPath(repo) + "&run=" + id}, "View deployment options"));
@@ -480,13 +488,13 @@ function jobsPanel(repo, id, host) {
   const search = el("input", {type: "search", placeholder: "Find a job or status", "aria-label": "Find a job or status"});
   const empty = el("p", {class: "muted", role: "status"});
   const sidebar = el("section", {class: "jobs", "aria-label": "Jobs"},
-    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), search, empty, jobs);
-  const heading = el("div");
+    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), searchField(search), empty, jobs);
+  const heading = el("div", {class: "job-heading"});
   const log = el("div", {class: "log"});
   const pane = el("section", {class: "pane", "aria-label": "Job details"}, heading, log);
   let stream;
   session.signal.addEventListener("abort", () => stream?.close());
-  host.append(el("div", {class: "card workspace"}, sidebar, pane));
+  host.append(el("div", {class: "workspace"}, sidebar, pane));
   let selected = query.get("job");
   let visible, headingKey, expired;
   // Avoid replacing a log that someone is reading when a different job starts.
@@ -532,8 +540,8 @@ function jobsPanel(repo, id, host) {
     if (headingKey === key) return;
     headingKey = key;
     const label = job.name === "@runner" ? "Runner diagnostics" : job.name;
-    const info = el("div", {class: "row"}, el("h2", {}, label), badge(job.status),
-      job.worker ? el("span", {class: "muted"}, job.worker) : null,
+    const info = el("div", {class: "row job-summary"}, el("h2", {}, label), badge(job.status),
+      job.worker ? el("span", {class: "worker"}, icon("worker"), job.worker) : null,
       job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : null);
     heading.replaceChildren(info);
     if (expired || ["blocked", "cached", "pending"].includes(job.status)) {
@@ -567,7 +575,8 @@ function jobsPanel(repo, id, host) {
     expired = run.data_expired;
     const runner = {name: "@runner", status: run.phase};
     all = [...run.jobs, runner];
-    count.textContent = run.jobs.filter(j => j.status === "cached").length + " of " + run.jobs.length + " cached";
+    sidebar.hidden = !run.jobs.length;
+    count.textContent = run.jobs.length + " total · " + run.jobs.filter(j => j.status === "cached").length + " cached";
     for (const job of all) {
       if (!controls.has(job.name)) {
         const node = button("", () => select(job.name), "job");

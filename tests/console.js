@@ -79,6 +79,10 @@
       issue = "requested expired data";
     }
     if (path.includes("/logs?")) {
+      if (scenario === "early") {
+        check(path.includes("job=%40runner"), "diagnostic stream");
+        return ok({text: "Failed to start worker", offset: 22, done: true});
+      }
       if (scenario === "detail") return ok({text: "job unit: guest exited with 1", offset: 44, done: true});
       if (scenario === "parts") {
         if (path.endsWith("offset=200")) return ok({text: "last", offset: 211, done: true});
@@ -138,7 +142,7 @@
       if (scenario === "title") return ok({...sample, phase: "running", title: polls++ ? "Fetched title" : null, jobs});
       if (scenario === "deploy") return ok({...sample, phase: "success", target: {sha: "01020304abcd"}, jobs: []});
       const phase = scenario === "cancel" ? (operation ? "cancelled" : "running") : "failure";
-      return ok({...sample, phase, jobs, data_expired: scenario === "expired"});
+      return ok({...sample, phase, jobs: scenario === "early" ? [] : jobs, data_expired: scenario === "expired"});
     }
     if (path.endsWith("/rerun") || path.endsWith("/cancel")) {
       operation = {path, ...JSON.parse(opts.body)};
@@ -227,9 +231,14 @@
       $(".filters input").dispatchEvent(new Event("input"));
       check($(".run-link").pathname === "/runs/app/51" && $(".center button").hidden, "search older runs");
       check($(".run-link").textContent.includes("Push to main") && $(".duration").textContent === "—", "missing metadata");
+    } else if (scenario === "early") {
+      await until(() => $(".line"));
+      check($(".jobs").hidden && $(".pane h2").textContent === "Runner diagnostics", "no empty job list");
+      check($(".pane").offsetWidth === $(".workspace").clientWidth, "full width diagnostics");
     } else if (scenario === "many") {
       const list = $(".job-list");
       const current = $(".job[aria-pressed=true]").getBoundingClientRect();
+      check(!$(".jobs").hidden && current.height > 0, "job list is visible");
       const bounds = list.getBoundingClientRect();
       check(current.top >= bounds.top && current.bottom <= bounds.bottom && scrollY === 0, "selection visible");
       $(".jobs input").value = "missing";
