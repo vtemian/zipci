@@ -133,6 +133,15 @@ inputs=[]
 "#,
     )?;
     assert!(repo.output("check", &[])?.starts_with("5 jobs valid"));
+    for action in ["check", "graph"] {
+        let out = repo.output(action, &["--target", "unit__foo", "--json"])?;
+        let data: Value = serde_json::from_str(&out)?;
+        assert_eq!(data["jobs"], 2);
+        assert_eq!(data["graph"]["unit__foo"]["needs"], json!(["setup"]));
+        assert_eq!(data["graph"]["setup"]["slots"], 1);
+        assert_eq!(data["suites"]["unit"], json!(["unit__foo"]));
+        assert!(!out.contains("prepare"));
+    }
     let graph = repo.output("graph", &["--target", "summary"])?;
     assert!(!graph.contains("\"unit\"") && !graph.contains("\"other\""));
     for member in ["unit__foo", "unit__bar"] {
@@ -176,6 +185,30 @@ inputs=[]
     assert_eq!(partial["unit__bar"]["status"], "hit");
     assert_eq!(partial["unit__foo"]["status"], "miss");
     assert_eq!(partial["summary"]["waiting_for"], json!(["unit__foo"]));
+    Ok(())
+}
+
+#[test]
+fn pipeline_errors_have_one_safe_json_document() -> Result<()> {
+    let repo = Repo::new("zipci.toml", "[jobs.a]\ncommand='true'\ninputs=[]")?;
+    for action in ["check", "graph", "plan", "diff", "run"] {
+        let out = repo
+            .cli(action)
+            .args(["--target", "absent", "--json"])
+            .output()?;
+        assert!(!out.status.success());
+        let error: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(error["ok"], false);
+        assert_eq!(error["stage"], "target");
+        let help: Value = serde_json::from_str(&repo.output(action, &["--help", "--json"])?)?;
+        assert!(help["usage"].as_str().unwrap().contains(action));
+    }
+    repo.write("zipci.toml", "[jobs.a]\ncommand='canary")?;
+    repo.commit()?;
+    let out = repo.cli("run").arg("--json").output()?;
+    let error: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(error["stage"], "pipeline");
+    assert!(!error.to_string().contains("canary"));
     Ok(())
 }
 
