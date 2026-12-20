@@ -99,6 +99,7 @@ def test(binary, root, kvm_profile=None):
     )
     if not kvm_profile:
         with (repo / "zipci.toml").open("a") as pipeline:
+            pipeline.write("[jobs.verify]\ncommand='true'\ninputs=[]\nneeds=['sample']\ncache=true\n")
             pipeline.write("[jobs.other]\ncommand='true'\ninputs=[]\ncache=true\n")
     git("add", "zipci.toml")
     git("commit", "-qm", "test")
@@ -106,30 +107,23 @@ def test(binary, root, kvm_profile=None):
     git("update-ref", "refs/pull/7/head", sha)
     profile.write_text(f"id='{'a' * 64}'\nfirecracker='absent'\nsnapshot='s'\nmemory='m'\nrootfs='r'\n")
     profile.chmod(0o600)
-    plan = json.loads(subprocess.check_output(
-        [binary, "plan", "--repo", repo, "--profile", profile, "--state", root / "missing"]
-    ))
-
     def seed(scope):
-        for job in plan["jobs"].values():
-            obj = state / "caches" / scope / "objects" / job["key"]
-            (obj / "outputs").mkdir(parents=True)
-            (obj / "digest").write_text(hashlib.sha256(b"").hexdigest())
+        cache = state / "caches" / scope
+        # The second plan resolves the job waiting for the producer digest.
+        for _ in range(2):
+            plan = json.loads(subprocess.check_output(
+                [binary, "plan", "--repo", repo, "--profile", profile, "--state", cache]
+            ))
+            for job in plan["jobs"].values():
+                if job["status"] == "miss":
+                    obj = cache / "objects" / job["key"]
+                    (obj / "outputs").mkdir(parents=True)
+                    (obj / "digest").write_text(hashlib.sha256(b"").hexdigest())
 
     if kvm_profile:
         profile = kvm_profile
     else:
         seed("push")
-    config.write_text(f"""repo='demo/app'
-branch='main'
-state='{state}'
-listen='127.0.0.1:0'
-secret_file='{root / "secret"}'
-token_file='{root / "token"}'
-profile='{profile}'
-approvers=[42]
-""")
-    config.chmod(0o600)
     admin = secrets.token_hex(24)
     hooks = []
     for name, value in [("secret", key), ("token", token), ("admin", admin)]:
@@ -235,6 +229,11 @@ approvers=[42]
             reply.read()
             assert reply.status == expected, (reply.status, expected)
 
+    setup = ["init", "--repo", "demo/app", "--branch", "main", "--state", state,
+             "--listen", "127.0.0.1:0", "--secret-file", root / "secret",
+             "--token-file", root / "token", "--profile", profile, "--approver", 42]
+    assert cli(*setup, "--dry-run")["dry_run"] and not config.exists()
+    assert cli(*setup)["created"] and not cli(*setup)["created"]
     config.chmod(0o644)
     cli("list", fail=True)
     config.chmod(0o600)
@@ -270,13 +269,14 @@ approvers=[42]
         cli("connect", "--url", endpoint, "--admin-token-file", root / "token", fail=True, environ=env)
         assert not hooks
         connect = ["connect", "--url", endpoint, "--admin-token-file", root / "admin"]
-        result = cli(*connect, environ=env)
-        assert result["created"] and result["hook_id"] == 22 and not result["delivery_verified"]
-        assert not cli(*connect, environ=env)["created"]
-        hooks[0]["active"] = False
-        cli(*connect, fail=True, environ=env)
-        assert len(hooks) == 1 and not hooks[0]["active"]
         with listener() as port:
+            result = cli(*connect, environ=env)
+            assert result["created"] and result["hook_id"] == 22 and not result["delivery_verified"]
+            assert not cli(*connect, environ=env)["created"]
+            hooks[0]["active"] = False
+            cli(*connect, fail=True, environ=env)
+            assert len(hooks) == 1 and not hooks[0]["active"]
+            hooks[0]["active"] = True
             ping = dict(repository=identity, hook_id=22)
             send(ping, 401, "ping", changed=True)
             send(dict(ping, repository={"full_name": "other/repo"}), 400, "ping")
@@ -421,12 +421,37 @@ approvers=[42]
                 assert not (state / "run-12.log").exists()
                 profile.chmod(0o600)
                 cli("rerun", "--id", 1, "--target", "missing", fail=True)
-                retry = cli("rerun", "--id", 1, "--target", "sample")["run"]
-                assert retry["job"] == "sample" and retry["context"] == "zipci/push/sample"
+                # Exercise the real client and server dispatchers on either
+                # side of a local stand-in for the SSH login.
+                ssh = root / "bin/ssh"
+                ssh.write_text(f"""#!{sys.executable} -I
+import json, os, sys
+args = sys.argv[sys.argv.index("--")+1:]
+assert args[:2] == ["fixture", "/usr/bin/zipci"]
+if args[2] == "doctor":
+    print(json.dumps(dict(ok=True, version={subprocess.check_output([binary, "--version"], text=True).split()[1]!r},
+                         role="server", profile=dict(id="a"*64, fixed_root=False, writable_root=False))))
+else:
+    assert args[2:4] == ["server", "github"]
+    os.execv({str(binary)!r}, ["zipci", *args[2:]])
+""")
+                ssh.chmod(0o700)
+                client_env = dict(env, HOME=str(root))
+                subprocess.check_output([binary, "client", "setup", "--host", "fixture", "--profile", profile,
+                                         "--name", "team", "--json"], env=client_env)
+
+                def client(action, *args):
+                    return json.loads(subprocess.check_output(
+                        [binary, "client", "github", action, "--connection", "team",
+                         "--config", config, "--json", *args], env=client_env))
+
+                assert client("check")["matches_connection"]
+                retry = client("rerun", "--id", "1", "--target", "verify")["run"]
+                assert retry["job"] == "verify" and retry["context"] == "zipci/push/verify"
                 phase(13, "success")
-                assert statuses[-2:] == [("zipci/push/sample", "pending"), ("zipci/push/sample", "success")]
-                assert list(cli("show", "--id", 13)["report"]["jobs"]) == ["sample"]
-                assert cli("rerun", "--id", 13)["run"]["job"] == "sample"
+                assert statuses[-2:] == [("zipci/push/verify", "pending"), ("zipci/push/verify", "success")]
+                assert list(client("show", "--id", "13")["report"]["jobs"]) == ["sample", "verify"]
+                assert client("rerun", "--id", "13")["run"]["job"] == "verify"
                 phase(14, "success")
         server.shutdown()
     assert not (root / "leaked").exists() and not (root / "should-not-execute").exists()

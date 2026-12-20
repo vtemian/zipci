@@ -26,7 +26,9 @@ fn preview_create_repeat_and_protect_listener_files() -> anyhow::Result<()> {
     let token = root.join("token");
     let profile = root.join("profile");
     let init = |args: &[&str], ok: bool| -> anyhow::Result<serde_json::Value> {
-        let out = Command::new(env!("CARGO_BIN_EXE_zipci"))
+        let binary = std::env::var_os("ZIPCI_TEST_BIN")
+            .unwrap_or_else(|| env!("CARGO_BIN_EXE_zipci").into());
+        let out = Command::new(binary)
             .args(["server", "github", "init", "--config"])
             .arg(&config)
             .args(["--repo", "demo/app", "--branch", "main", "--token-file"])
