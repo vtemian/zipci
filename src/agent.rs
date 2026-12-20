@@ -11,7 +11,8 @@ use std::{
     path::Path,
 };
 
-const HELP: &str = "zipci client onboard [--workflow .github/workflows/ci.yml] [--host SSH_ALIAS]
+const HELP: &str =
+    "zipci client onboard [--workflow .github/workflows/ci.yml] [--host SSH_ALIAS [--slots N]]
     [--connection NAME] [--verify] [--cache-job JOB]... [--baked] [--dry-run] [--json]
     [--environment | --no-provision] [--dependencies]
     [--program /usr/bin/zipci] [--profile /srv/zipci/bundle/profile.toml]
@@ -21,6 +22,7 @@ Actions workflow, or create a starter if there are none. Never runs project jobs
 --host it uses a saved connection (default unless --connection is provided).
 Use --dry-run to inspect without writing files or contacting a worker.
 With --host, provision detected toolchains and services on a trusted worker.
+Use --slots to set the worker budget (1–64, default 2).
 Use --environment for offline migration or --no-provision to keep the default guest.
 --dependencies also sends supported committed public lockfiles to the worker.
 Use --cache-job only for deterministic jobs and --baked only with a reviewed
@@ -32,6 +34,7 @@ const LIMIT: u64 = 1024 * 1024;
 struct Options<'a> {
     workflow: Option<&'a str>,
     host: Option<&'a str>,
+    slots: Option<&'a str>,
     program: Option<&'a str>,
     profile: Option<&'a str>,
     connection: Option<&'a str>,
@@ -75,6 +78,7 @@ fn options(args: &[String]) -> Result<Options<'_>> {
                 opts.host = Some(host);
             }
             "--verify" => opts.verify = true,
+            "--slots" => opts.slots = Some(value()?),
             "--program" => opts.program = Some(value()?),
             "--profile" => opts.profile = Some(value()?),
             "--connection" => {
@@ -107,8 +111,8 @@ fn options(args: &[String]) -> Result<Options<'_>> {
         )?;
     } else {
         ensure!(
-            opts.program.is_none() && opts.profile.is_none(),
-            "--program and --profile require --host"
+            opts.program.is_none() && opts.profile.is_none() && opts.slots.is_none(),
+            "--program, --profile and --slots require --host"
         );
     }
     ensure!(
@@ -382,6 +386,25 @@ fn prepare(opts: Options<'_>, out: &mut Value) -> Result<()> {
     out["file"] = json!(file);
     out["jobs"] = json!(graph.len());
     out["graph"] = json!(graph);
+    let required_slots = pipeline.jobs.values().map(|j| j.slots).max().unwrap_or(1);
+    out["required_slots"] = json!(required_slots);
+    if opts.host.is_some() {
+        let slots: usize = opts
+            .slots
+            .unwrap_or("2")
+            .parse()
+            .context("expected --slots 1–64")?;
+        ensure!((1..=64).contains(&slots), "expected --slots 1–64");
+        out["slots"] = json!(slots);
+        ensure!(
+            slots >= required_slots,
+            "worker budget too small, review capacity before using --slots {required_slots}"
+        );
+        ensure!(
+            pipeline.jobs.values().all(|j| j.profile.is_none()),
+            "named job profiles require an explicit worker pool with --workers and --profiles"
+        );
+    }
     let required = crate::requirements::tools(&pipeline);
     out["required_tools"] = json!(required);
     out["status"] = json!(if opts.dry { "preview" } else { "validated" });
@@ -424,6 +447,9 @@ fn prepare(opts: Options<'_>, out: &mut Value) -> Result<()> {
     if !opts.dry {
         if let Some(host) = opts.host {
             let mut cfg = BTreeMap::from([("--host", host), ("--name", connection)]);
+            if let Some(slots) = opts.slots {
+                cfg.insert("--slots", slots);
+            }
             if let Some(program) = opts.program {
                 cfg.insert("--program", program);
             }

@@ -101,6 +101,27 @@ writer.write(data)
 
 struct Repo(TempDir);
 
+#[test]
+fn onboarding_checks_single_worker_capacity_before_contact() -> Result<()> {
+    let body = "[jobs.big]\ncommand='true'\ninputs=[]\nslots=3\n";
+    let repo = Repo::new(&[("zipci.toml", body)])?;
+    assert_eq!(repo.onboard(&["--dry-run"], true)?["required_slots"], 3);
+    let result = repo.onboard(&["--host", "ci-test"], false)?;
+    assert_eq!(result["slots"], 2);
+    assert_eq!(result["required_slots"], 3);
+    repo.onboard(&["--slots", "3"], false)?;
+    repo.onboard(&["--host", "ci-test", "--slots", "65"], false)?;
+    fs::write(repo.path("zipci.toml"), format!("{body}profile='custom'\n"))?;
+    let args = ["--host", "ci-test", "--slots", "3"];
+    repo.onboard(&args, false)?;
+    assert!(!repo.0.path().join("ssh.log").exists());
+    assert!(!repo.0.path().join(".config").exists());
+    fs::write(repo.path("zipci.toml"), body)?;
+    assert_eq!(repo.onboard(&args, true)?["slots"], 3);
+    repo.onboard(&["--connection", "default"], true)?;
+    Ok(())
+}
+
 impl Repo {
     fn new(files: &[(&str, &str)]) -> Result<Self> {
         let repo = Self(tempfile::tempdir()?);

@@ -1339,7 +1339,7 @@ const CLIENT_HELP: &str = "ZipCI client
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
   zipci client connections [--json]
-  zipci client onboard [--workflow FILE] [--host SSH_ALIAS] [--verify] [--dry-run] [--json]
+  zipci client onboard [--workflow FILE] [--host SSH_ALIAS [--slots N]] [--verify] [--dry-run] [--json]
                        [--environment | --no-provision] [--dependencies]
   zipci client verify [--connection NAME] [--json]
   zipci client migration --workflow FILE [--pipeline FILE] [--environment] [--json]
