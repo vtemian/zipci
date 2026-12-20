@@ -226,6 +226,54 @@ function refs(repo, run) {
     run.attempt > 1 ? el("span", {}, "Attempt " + run.attempt) : null);
 }
 
+// Compare the most recent measured outcomes in the loaded page(s). Keep the
+// reference sample stable when the user narrows the rows to a single status.
+function runSummary(repo, runs) {
+  const sample = runs.filter(r => ["success", "failure", "error"].includes(r.phase) &&
+    r.started != null && r.finished != null && r.finished >= r.started).slice(0, 30).reverse();
+  if (sample.length < 2) return null;
+  const times = sample.map(r => (r.finished - r.started) * 1000).sort((a, b) => a - b);
+  const half = Math.floor(times.length / 2);
+  const median = (times[half] + times[Math.floor((times.length - 1) / 2)]) / 2;
+  const passed = sample.filter(r => r.phase === "success").length;
+  const metric = (label, value, note) => el("div", {class: "metric"},
+    el("span", {}, label), el("strong", {}, value), el("span", {}, note));
+  const range = "#" + sample[0].id + " – #" + sample.at(-1).id;
+  const caption = el("span", {class: "mono"}, range);
+  const plot = el("div", {class: "plot"});
+  const bars = sample.map((run, i) => {
+    const time = (run.finished - run.started) * 1000;
+    const label = "#" + run.id + " · " + states[run.phase][0] + " · " + duration(time);
+    const bar = el("span");
+    bar.style.height = 100 * time / Math.max(1, times.at(-1)) + "%";
+    const link = el("a", {href: runPath(repo, run.id), "aria-label": label,
+      "data-state": run.phase, tabindex: i === sample.length - 1 ? 0 : -1}, bar);
+    const describe = () => { caption.textContent = label; };
+    link.onpointerenter = describe;
+    link.onfocus = describe;
+    link.onkeydown = event => {
+      const positions = {ArrowLeft: i - 1, ArrowRight: i + 1, Home: 0, End: sample.length - 1};
+      const next = bars[positions[event.key]];
+      if (next) {
+        event.preventDefault();
+        link.tabIndex = -1;
+        next.tabIndex = 0;
+        next.focus();
+      }
+    };
+    return link;
+  });
+  plot.append(...bars);
+  plot.onpointerleave = plot.onfocusout = () => {
+    caption.textContent = plot.querySelector(":focus")?.getAttribute("aria-label") || range;
+  };
+  const chart = el("div", {class: "trend"},
+    el("div", {class: "row spread"}, "Run duration", caption), plot);
+  return el("section", {class: "summary", "aria-label": "Recent completed runs with timings"},
+    metric("Pass rate", Math.round(100 * passed / sample.length) + "%", passed + " of " + sample.length + " passed"),
+    metric("Median duration", duration(median), "Last " + sample.length + " timed runs"), chart);
+}
+
 function showHistory(repo, onboarding) {
   document.title = repo.repo + " · Runs · ZipCI";
   const search = el("input", {type: "search", placeholder: "Search runs or commits", "aria-label": "Search loaded runs"});
@@ -235,6 +283,7 @@ function showHistory(repo, onboarding) {
   refresh.prepend(icon("refresh"));
   const more = button("Load older runs", () => load(true));
   const list = el("ol", {class: "runs", "aria-label": "Run history"});
+  const overview = el("div");
   const columns = el("div", {class: "columns", "aria-hidden": "true"},
     ...["Status", "Run", "Source", "Duration", "Started"].map(label => el("span", {}, label)));
   const count = el("span", {role: "status", class: "muted"}, "Loading…");
@@ -269,6 +318,8 @@ function showHistory(repo, onboarding) {
       const suffix = append ? "?before=" + runs.at(-1).id : "";
       const result = await api(endpoint(repo) + suffix);
       runs = append ? runs.concat(result.runs) : result.runs;
+      const summary = runSummary(repo, runs);
+      overview.replaceChildren(...(summary ? [summary] : []));
       more.hidden = result.runs.length < 50;
       render();
     } catch (error) {
@@ -285,7 +336,7 @@ function showHistory(repo, onboarding) {
       el("div", {class: "row"},
         onboarding ? el("a", {class: "button primary", href: "/?setup=1"}, "Add repository") : null,
         el("a", {class: "button", href: deploymentsPath(repo)}, icon("layers"), "Deployments"))),
-    el("div", {class: "filters run-filters row"}, searchField(search), filter, count, refresh), columns, list,
+    overview, el("div", {class: "filters run-filters row"}, searchField(search), filter, count, refresh), columns, list,
     el("div", {class: "center"}, more));
   load(false);
 }

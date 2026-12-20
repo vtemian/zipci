@@ -71,7 +71,8 @@
       return ok({webhook: "/github/site", secret: "one-time", alias: data.alias});
     }
     if (path === "/api/repos/app/runs") return ok({runs: Array.from({length: 50}, (_, i) =>
-      ({...sample, id: 101 - i, phase: i ? "success" : "failure"}))});
+      ({...sample, id: 101 - i, phase: i === 1 ? "cancelled" : i ? "success" : "failure",
+        finished: i === 2 ? null : i === 3 ? sample.started : sample.finished}))});
     if (path === "/api/repos/app/runs?before=52") return ok({runs: [
       {...sample, id: 51, target: {sha: "98765432abcd"}, title: null, phase: "success", finished: null}]});
     if (scenario === "expired" && (path.includes("/logs?") || path.endsWith("/results"))) {
@@ -204,9 +205,17 @@
       check($(".refs a.mono").href.endsWith("/commit/01020304abcd"), "commit reference");
       check($(".run .badge").textContent === "Failed" && $(".run-link").title === sample.title, "readable result and title");
       check($(".duration").textContent === "1m 10s", "elapsed");
+      const bars = document.querySelectorAll(".plot a");
+      check(bars.length === 30 && bars[0].pathname === "/runs/app/70", "recent measured runs, oldest first");
+      check($(".metric strong").textContent === "97%" && $(".summary").textContent.includes("1m 10s"), "summary");
+      check(bars[28].getAttribute("aria-label").includes("0 ms") && bars[29].dataset.state === "failure", "zero duration");
+      bars[29].focus();
+      bars[29].dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowLeft"}));
+      check(document.activeElement === bars[28] && $(".trend").textContent.includes("#98"), "keyboard history");
       $(".filters select").value = "failure";
       $(".filters select").dispatchEvent(new Event("change"));
       check(document.querySelectorAll(".run").length === 1, "failed filter");
+      check($(".metric strong").textContent === "97%", "filters do not bias the sample");
       $(".center button").click();
       await until(() => $(".center button").hidden);
       $(".filters select").value = "";
