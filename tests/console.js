@@ -204,6 +204,10 @@
       check($(".refs a").href.endsWith("/org/application/pull/12"), "review target");
       check($(".refs a.mono").href.endsWith("/commit/01020304abcd"), "commit reference");
       check($(".run .badge").textContent === "Failed" && $(".run-link").title === sample.title, "readable result and title");
+      const filters = $(".filters select").getBoundingClientRect();
+      const refresh = $(".filters button").getBoundingClientRect();
+      check(refresh.top < filters.bottom && filters.top < refresh.bottom, "filter and refresh share a row");
+      check($("nav button svg").getBoundingClientRect().width === 16, "logout icon keeps its size");
       check($(".duration").textContent === "1m 10s", "elapsed");
       const bars = document.querySelectorAll(".plot a");
       check(bars.length === 30 && bars[0].pathname === "/runs/app/70", "recent measured runs, oldest first");

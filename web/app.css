@@ -48,7 +48,7 @@ nav { flex: 1; min-width: 0; gap: 20px; justify-content: flex-end }
 .project { position: relative; min-width: 0; margin-right: auto; padding-left: 21px }
 .project::before { content: ""; position: absolute; left: 0; height: 20px; width: 1px; background: var(--border); transform: skewX(-17deg) }
 .project .icon { position: absolute; left: 29px; pointer-events: none; color: var(--muted) }
-.project .down { left: auto; right: 7px; width: 14px }
+.project .icon-down { left: auto; right: 7px; width: 14px }
 .project select { appearance: none; padding: 5px 28px 5px 32px; border: 0; text-overflow: ellipsis; font-weight: 550; font-size: 14px }
 .readonly, .logout { color: var(--muted); font-size: 12px; white-space: nowrap; gap: 6px }
 .readonly .icon { width: 13px }
@@ -61,7 +61,7 @@ h1 { font-size: clamp(24px, 2.5vw, 30px); font-weight: 620; letter-spacing: -.04
 @media (max-width: 680px) {
   .bar, nav { gap: 10px }
   .project { padding-left: 1px }
-  .project::before, .project .repo { display: none }
+  .project::before, .project .icon-repo { display: none }
   .project select { font-size: 13px; padding-left: 5px }
   .readonly { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden }
   .logout { font-size: 0; gap: 0; min-width: 38px }
@@ -143,8 +143,8 @@ time, .duration { font-variant-numeric: tabular-nums }
 .run-link .mono { color: var(--muted); font-size: 12px; font-weight: normal; flex: none }
 .run .duration { font: 12px var(--mono) }
 .run time { font-size: 12px }
-.run .next { color: var(--muted); width: 14px; pointer-events: none }
-.run:hover .next { color: var(--ink) }
+.run .icon-next { color: var(--muted); width: 14px; pointer-events: none }
+.run:hover .icon-next { color: var(--ink) }
 @media (min-width: 981px) {
   .run-link, .run-link span:last-child { min-width: 0 }
   .run-link span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
@@ -156,14 +156,14 @@ time, .duration { font-variant-numeric: tabular-nums }
   .run-link, .run .refs { grid-column: 1 / -1 }
   .run time { grid-column: 2; grid-row: 1; text-align: left }
   .run .duration { grid-column: 3; grid-row: 1 }
-  .run .next { display: none }
+  .run .icon-next { display: none }
 }
 @media (max-width: 700px) {
-  .run-filters .search { flex: 1 1 100% }
+  .filters.run-filters { display: grid; grid-template-columns: auto 1fr auto; margin: 18px 0 12px }
+  .run-filters .search { grid-column: 1 / -1 }
   .run-filters input { max-width: none }
-  .run-filters .muted { flex: 1; padding: 0; text-align: right }
-  .run-filters select { flex: none; width: auto }
-  .run-filters button { font-size: 0; gap: 0 }
+  .run-filters .muted { padding: 0 }
+  .run-filters button { font-size: 0; gap: 0; min-height: 38px }
   .run { column-gap: 7px }
   .run time, .run .duration { font-size: 11px }
 }
@@ -172,17 +172,17 @@ time, .duration { font-variant-numeric: tabular-nums }
   display: inline-flex; gap: 7px; justify-self: start; color: var(--muted);
   font-size: 13px; font-weight: 530; line-height: 1.4; flex-wrap: nowrap;
 }
-.icon.check, .icon.cross { border-radius: 50%; background: currentColor; stroke: var(--panel); stroke-width: 2.8 }
-.icon.minus, .icon.waiting, .icon.cache, .icon.active { stroke-width: 2.2 }
+.icon-check, .icon-cross { border-radius: 50%; background: currentColor; stroke: var(--panel); stroke-width: 2.8 }
+.icon-minus, .icon-waiting, .icon-cache, .icon-active { stroke-width: 2.2 }
 @media (prefers-reduced-motion: no-preference) {
-  .icon.active { animation: turn 1s linear infinite }
+  .icon-active { animation: turn 1s linear infinite }
   @keyframes turn { to { transform: rotate(360deg) } }
 }
 [data-state=failure], [data-state=error] { color: var(--danger) }
 [data-state=success] { color: var(--action) }
 [data-state=running] { color: var(--link) }
 @media (max-width: 540px) {
-  .filters .muted { flex-basis: 100% }
+  .filters:not(.run-filters) .muted { flex-basis: 100% }
   .filters select { width: 130px }
 }
 
