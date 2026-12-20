@@ -56,18 +56,15 @@ os.environ["GIT_ALLOW_PROTOCOL"] = "file"
 os.execv({shutil.which("git")!r}, ["git", *args])
 """)
     (bin_dir / "curl").write_text(preamble + f"""
-import http.client
-assert args[0] == "--disable" and "@-" in args and "-L" not in args
+assert args[0] == "--disable" and args[args.index("--config")+1] == "-" and "-L" not in args
 assert args[args.index("--proto")+1] == "=https"
 assert args[-1].startswith("https://api.github.com/repos/demo/app/")
-assert all((root / "token").read_text().strip() not in a for a in args)
-auth = sys.stdin.read().strip().removeprefix("Authorization: ")
-conn = http.client.HTTPConnection("127.0.0.1", {port}, timeout=3)
-payload = args[args.index("--data-binary")+1] if "--data-binary" in args else None
-conn.request("POST" if payload else "GET", args[-1][len("https://api.github.com"):],
-             payload, {{"Authorization": auth}})
-response = conn.getresponse()
-print(response.read().decode(), response.status, sep="\\n", end="")
+for name in ("token", "admin", "secret"):
+    assert all((root / name).read_text().strip() not in a for a in args)
+# Use the actual curl config parser and HTTP body transport against loopback.
+args[args.index("--proto")+1] = "=http"
+args[-1] = "http://127.0.0.1:{port}" + args[-1][len("https://api.github.com"):]
+os.execv({shutil.which("curl")!r}, ["curl", *args])
 """)
     for path in bin_dir.iterdir():
         path.chmod(0o700)
@@ -125,7 +122,9 @@ profile='{profile}'
 approvers=[42]
 """)
     config.chmod(0o600)
-    for name, value in [("secret", key), ("token", token)]:
+    admin = secrets.token_hex(24)
+    hooks = []
+    for name, value in [("secret", key), ("token", token), ("admin", admin)]:
         path = root / name
         path.write_text(value + "\n")
         path.chmod(0o600)
@@ -145,12 +144,15 @@ approvers=[42]
             pass
 
         def reply(self, body, status):
-            assert self.headers["Authorization"] == f"Bearer {token}"
+            expected = admin if self.path.startswith("/repos/demo/app/hooks") else token
+            assert self.headers["Authorization"] == f"Bearer {expected}"
             self.send_response(status)
             self.end_headers()
             self.wfile.write(json.dumps(body).encode())
 
         def do_GET(self):
+            if self.path == "/repos/demo/app/hooks?per_page=100&page=1":
+                return self.reply(hooks, 200)
             seen.append(self.path)
             if (root / "outage").exists():
                 return self.reply({}, 503)
@@ -158,8 +160,15 @@ approvers=[42]
                         "/repos/demo/app/pulls/7/reviews/99": live}[self.path], 200)
 
         def do_POST(self):
-            assert self.path == f"/repos/demo/app/statuses/{sha}"
             data = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            if self.path == "/repos/demo/app/hooks":
+                assert not hooks
+                assert data["config"] == {"url": "https://ci.example.org/github", "content_type": "json",
+                                          "insecure_ssl": "0", "secret": key}
+                assert data["events"] == ["push", "pull_request_review"]
+                hooks.append(dict(data, id=22))
+                return self.reply(hooks[0], 201)
+            assert self.path == f"/repos/demo/app/statuses/{sha}"
             statuses.append((data["context"], data["state"]))
             if data["state"] == "pending" and (root / "dismiss-pending").exists():
                 live["state"] = "DISMISSED"
@@ -168,10 +177,11 @@ approvers=[42]
                 return self.reply({}, 503)
             self.reply({}, 201)
 
-    def cli(action, *args, fail=False):
+    def cli(action, *args, fail=False, environ=None):
         result = subprocess.run([binary, "server", "github", action, "--config", config,
-                                 "--json", *map(str, args)], text=True, capture_output=True)
+                                 "--json", *map(str, args)], text=True, capture_output=True, env=environ)
         assert bool(result.returncode) == fail, (result.stderr, result.stdout)
+        assert all(s not in result.stdout + result.stderr for s in (key, token, admin))
         document = json.loads(result.stdout)
         assert document["ok"] != fail, document
         if fail:
@@ -239,6 +249,20 @@ approvers=[42]
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = adapters(root, server.server_port)
+        endpoint = "https://ci.example.org/github"
+        for bad in ["http://ci.example.org/github", "https://me:password@ci.example.org/github",
+                    endpoint + "?secret=bad", endpoint + "/.."]:
+            cli("connect", "--url", bad, "--dry-run", fail=True, environ=env)
+        assert cli("connect", "--url", endpoint, "--dry-run", environ=env)["dry_run"]
+        cli("connect", "--url", endpoint, "--admin-token-file", root / "token", fail=True, environ=env)
+        assert not hooks
+        connect = ["connect", "--url", endpoint, "--admin-token-file", root / "admin"]
+        result = cli(*connect, environ=env)
+        assert result["created"] and result["hook_id"] == 22 and not result["delivery_verified"]
+        assert not cli(*connect, environ=env)["created"]
+        hooks[0]["active"] = False
+        cli(*connect, fail=True, environ=env)
+        assert len(hooks) == 1 and not hooks[0]["active"]
         with listener() as port:
             send(push, 401, changed=True)
             send(dict(push, repository={"full_name": "other/app"}), 204)

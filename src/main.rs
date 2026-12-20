@@ -1401,7 +1401,7 @@ const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
   zipci server setup [--dry-run] [--json]
   zipci server environment --tools python,node [--dry-run] [--json]
-  zipci server github <init|check|serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+  zipci server github <init|check|connect|serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
   zipci server doctor [--profile FILE] [--json]
 
 Default profile: /srv/zipci/bundle/profile.toml

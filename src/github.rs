@@ -1,5 +1,6 @@
 //! GitHub is a trigger and status sink. A delivery never supplies a remote,
 //! host command, worker, credential, pipeline path or cache namespace.
+mod connect;
 mod init;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
@@ -27,8 +28,10 @@ use std::{
 };
 
 const HELP: &str =
-    "zipci server github <init|check|serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+    "zipci server github <init|check|connect|serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
 Use init --help for noninteractive setup and preview.
+Use connect --url https://HOST/github [--admin-token-file FILE] [--dry-run]
+to register a webhook. Apply requires a separate private Webhooks write token.
 Use check to validate local policy and credentials offline without starting the listener.
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
@@ -405,7 +408,7 @@ impl Config {
 }
 
 // Keep credentials out of argv, subprocess environments and diagnostics.
-// Header bytes only ever go to curl's stdin. No redirects, no config files.
+// Pass both the header and the JSON body through stdin. Disable user curl settings.
 fn command(name: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(name);
     cmd.env_clear()
@@ -445,6 +448,10 @@ fn token(path: &Path) -> Result<String> {
 
 impl Config {
     fn api(&self, path: &str, payload: Option<&Value>) -> Result<Value> {
+        self.api_as(&token(&self.token_file)?, path, payload)
+    }
+
+    fn api_as(&self, auth: &str, path: &str, payload: Option<&Value>) -> Result<Value> {
         let mut cmd = command("curl");
         cmd.args([
             "--disable",
@@ -455,8 +462,8 @@ impl Config {
             "15",
             "--max-filesize",
             "2097152",
-            "--header",
-            "@-",
+            "--config",
+            "-",
             "--header",
             "Accept: application/vnd.github+json",
             "--header",
@@ -464,15 +471,13 @@ impl Config {
             "--write-out",
             "\n%{http_code}",
         ]);
+        // token() accepts only a restricted alphabet. Quote the serialized
+        // JSON again so its backslashes and quotes survive curl config parsing.
+        let mut input = format!("header = \"Authorization: Bearer {auth}\"\n");
         if let Some(data) = payload {
-            cmd.args([
-                "--header",
-                "Content-Type: application/json",
-                "--data-binary",
-                &data.to_string(),
-            ]);
+            cmd.args(["--header", "Content-Type: application/json"]);
+            input.push_str(&format!("data-binary = {}\n", json!(data.to_string())));
         }
-        let auth = token(&self.token_file)?;
         let mut child = cmd
             .arg(format!(
                 "https://api.github.com/repos/{}/{}",
@@ -483,7 +488,7 @@ impl Config {
             .stdout(Stdio::piped())
             .spawn()
             .context("starting curl")?;
-        let sent = writeln!(child.stdin.take().unwrap(), "Authorization: Bearer {auth}");
+        let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
         let output = child.wait_with_output()?;
         sent?;
         ensure!(output.status.success(), "GitHub API transport failed");
@@ -493,9 +498,10 @@ impl Config {
             .context("missing GitHub response status")?;
         ensure!(
             status == if payload.is_some() { "201" } else { "200" },
-            "GitHub request failed, expected HTTP 2xx"
+            "GitHub request failed (HTTP {})",
+            status.parse::<u16>().unwrap_or_default()
         );
-        if payload.is_some() {
+        if path.starts_with("statuses/") {
             Ok(Value::Null)
         } else {
             Ok(serde_json::from_str(body)?)
@@ -939,12 +945,24 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
     if action == "init" {
         return init::run(args);
     }
+    let mut url = None;
+    let mut admin = None;
+    let mut dry = false;
     let mut config = None;
     let mut id = None;
     let mut structured = false;
     let mut help = matches!(action.as_str(), "" | "-h" | "--help");
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--dry-run" if action == "connect" && !dry => dry = true,
+            "--url" if action == "connect" && url.is_none() => {
+                url = Some(args.next().context("--url requires HTTPS endpoint")?)
+            }
+            "--admin-token-file" if action == "connect" && admin.is_none() => {
+                admin = Some(PathBuf::from(
+                    args.next().context("--admin-token-file requires FILE")?,
+                ))
+            }
             "--config" if config.is_none() => {
                 config = Some(args.next().context("--config requires FILE")?)
             }
@@ -967,11 +985,16 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
     ensure!(
         matches!(
             action.as_str(),
-            "check" | "serve" | "logs" | "list" | "cancel" | "rerun"
+            "connect" | "check" | "serve" | "logs" | "list" | "cancel" | "rerun"
         ) && id.is_some() == matches!(action.as_str(), "logs" | "cancel" | "rerun"),
         "{HELP}"
     );
     let cfg = Config::load(Path::new(&config.context(HELP)?))?;
+    if action == "connect" {
+        let result = cfg.connect(&url.context("--url required")?, admin.as_deref(), dry)?;
+        println!("{result}");
+        return Ok(());
+    }
     if action == "check" {
         let result = cfg.check()?;
         if structured {
