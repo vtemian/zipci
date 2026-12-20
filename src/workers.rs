@@ -37,6 +37,16 @@ pub(crate) struct Pool {
     workers: Vec<Worker>,
 }
 impl Pool {
+    pub fn single(&self, name: &str) -> Result<&Worker> {
+        ensure!(
+            self.workers.len() == 1
+                && self.workers[0].name == name
+                && self.workers[0].host != "local",
+            "expected one worker matching the connection name"
+        );
+        Ok(&self.workers[0])
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path).context("reading worker inventory")?;
         ensure!(text.len() <= 1024 * 1024, "worker inventory exceeds 1 MiB");

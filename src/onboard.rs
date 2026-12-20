@@ -64,16 +64,18 @@ fn protected(p: &Path, directory: bool) -> Result<()> {
         .context("missing client connection, run zipci client setup --host SSH_ALIAS")?;
     // SAFETY: geteuid has no arguments.
     ensure!(
-        (if directory { m.is_dir() } else { m.is_file() })
-            && m.uid() == unsafe { libc::geteuid() }
+        (if directory {
+            m.is_dir()
+        } else {
+            m.is_file() && m.len() <= 1024 * 1024
+        }) && m.uid() == unsafe { libc::geteuid() }
             && m.mode() & 0o077 == 0,
         "expected private, user-owned connection files and directories"
     );
     Ok(())
 }
 
-fn connection(name: &str, create: bool) -> Result<PathBuf> {
-    ensure!(name_ok(name), "invalid connection name");
+fn connections_dir(create: bool) -> Result<Option<PathBuf>> {
     let mut root = PathBuf::from(env::var_os("HOME").context("HOME is unset")?);
     ensure!(root.is_absolute(), "HOME must be absolute");
     root.push(".config");
@@ -85,12 +87,59 @@ fn connection(name: &str, create: bool) -> Result<PathBuf> {
     }
     for part in ["zipci", "connections"] {
         root.push(part);
-        if create && !root.try_exists()? {
+        if matches!(root.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            if !create {
+                return Ok(None);
+            }
             fs::DirBuilder::new().mode(0o700).create(&root)?;
         }
         protected(&root, true)?;
     }
-    Ok(root.join(name))
+    Ok(Some(root))
+}
+
+fn connection(name: &str, create: bool) -> Result<PathBuf> {
+    ensure!(name_ok(name), "invalid connection name");
+    Ok(connections_dir(create)?
+        .context("missing client connection, run zipci client setup --host SSH_ALIAS")?
+        .join(name))
+}
+
+pub(crate) fn saved(name: &str) -> Result<(Pool, Profile)> {
+    let dir = connection(name, false)?;
+    protected(&dir, true)?;
+    let inventory = dir.join("workers.toml");
+    let profile = dir.join("profile.toml");
+    protected(&inventory, false)?;
+    protected(&profile, false)?;
+    let pool = Pool::load(&inventory)?;
+    pool.single(name)?;
+    Ok((pool, Profile::load(&profile)?))
+}
+
+fn connections() -> Result<Value> {
+    let mut entries = BTreeMap::new();
+    if let Some(dir) = connections_dir(false)? {
+        for entry in fs::read_dir(dir)? {
+            let Some(name) = entry?.file_name().into_string().ok().filter(|n| name_ok(n)) else {
+                continue;
+            };
+            // An unsafe or damaged pin should neither hide healthy connections
+            // nor expose parser excerpts from private files.
+            let item = match saved(&name) {
+                Ok((pool, profile)) => {
+                    let worker = pool.single(&name)?.bind(None, &profile.id);
+                    json!({"valid":true,"host":worker.host,"program":worker.program,
+                        "profile":worker.profile,"profile_id":profile.id,"slots":pool.limit()})
+                }
+                Err(_) => {
+                    json!({"valid":false,"error":"Check connection ownership, permissions and pinned files."})
+                }
+            };
+            entries.insert(name, item);
+        }
+    }
+    Ok(json!({"ok":true,"connections":entries}))
 }
 
 pub fn select(cfg: &mut BTreeMap<String, String>, repo: &Path) -> Result<()> {
@@ -239,6 +288,7 @@ pub fn run(action: &str, args: impl Iterator<Item = String>, namespaced: bool) -
     let legacy = structured && !namespaced;
     let prefix = if legacy { "zipci" } else { "zipci client" };
     let help = match (legacy, action) {
+        (_, "connections") => "zipci client connections [--json]\nList saved workers and pinned snapshots locally without SSH or a checkout.".to_owned(),
         (true, "init") => INIT.to_owned(),
         (true, _) => CLIENT.to_owned(),
         (false, "init") => INIT.replacen("zipci init", "zipci client init", 1),
@@ -261,7 +311,7 @@ pub fn run(action: &str, args: impl Iterator<Item = String>, namespaced: bool) -
                 seen = true;
                 continue;
             }
-            if action == "init"
+            if matches!(action, "init" | "connections")
                 || !matches!(
                     k,
                     "--name" | "--slots" | "--host" | "--program" | "--profile"
@@ -275,16 +325,28 @@ pub fn run(action: &str, args: impl Iterator<Item = String>, namespaced: bool) -
                 .with_context(|| format!("{k} needs a value"))?;
             ensure!(opts.insert(k, v).is_none(), "duplicate option {k}");
         }
-        if action == "init" {
-            init(prefix)
-        } else {
-            setup(opts, prefix)
+        match action {
+            "connections" => connections(),
+            "init" => init(prefix),
+            _ => setup(opts, prefix),
         }
     })();
     match result {
         Ok(v) => {
             if structured {
                 println!("{v}");
+            } else if action == "connections" {
+                for (name, entry) in v["connections"].as_object().unwrap() {
+                    if let Some(host) = entry["host"].as_str() {
+                        println!(
+                            "{name}\t{host}\t{} slots\t{}",
+                            entry["slots"],
+                            entry["profile_id"].as_str().unwrap()
+                        );
+                    } else {
+                        println!("{name}\tinvalid");
+                    }
+                }
             } else {
                 if action == "init" {
                     println!("Created zipci.toml. Review it and commit it when ready.");
