@@ -1376,6 +1376,7 @@ const CLIENT_HELP: &str = "ZipCI client
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
   zipci client connections [--json]
+  zipci client github <check|list|show|logs|cancel|rerun> --connection NAME --config FILE [--id ID] [--json]
   zipci client onboard [--workflow FILE] [--host SSH_ALIAS [--slots N]] [--verify] [--dry-run] [--json]
                        [--environment | --no-provision] [--dependencies]
   zipci client verify [--connection NAME] [--json]
@@ -1452,7 +1453,7 @@ fn cli() -> Result<()> {
             (true, "optimize") => return optimize::run(args),
             (true, "migration") => return migration::run(args),
             (true, "benchmark") => return benchmark::run(args),
-            (false, "github") => return github::run(args),
+            (_, "github") => return github::run(args, client),
             (false, "environment") => return environment::run(args),
             (true, "setup") => action = "setup-client".into(),
             (true, "connections") => return onboard::run(&action, args, true),

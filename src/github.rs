@@ -1003,19 +1003,28 @@ impl Config {
     }
 }
 
-pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
+const CLIENT_HELP: &str = "zipci client github <check|list|show|logs|cancel|rerun>
+    --connection NAME --config /absolute/worker/FILE [--id ID] [--json]
+Use a saved SSH connection and a service-user config path on the worker.
+Use check [--online] for configuration and list for run IDs. Show, logs,
+cancel and rerun require --id. Rerun accepts --target JOB. Returns JSON.
+Use zipci server github --help on the worker for setup and registration.";
+
+pub fn run(args: impl Iterator<Item = String>, client: bool) -> Result<()> {
     let args: Vec<_> = args.collect();
     let structured = args.iter().any(|a| a == "--json");
-    dispatch(args.into_iter()).inspect_err(|err| {
-        if structured {
+    dispatch(args.into_iter(), client).inspect_err(|err| {
+        if structured || client {
             println!("{}", json!({"ok":false, "error":err.to_string()}));
         }
     })
 }
 
-fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
+fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> {
+    let usage = if client { CLIENT_HELP } else { HELP };
+    let mut connection = None;
     let action = args.next().unwrap_or_default();
-    if action == "init" {
+    if !client && action == "init" {
         return init::run(args);
     }
     let mut url = None;
@@ -1039,6 +1048,13 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
                     args.next().context("--admin-token-file requires FILE")?,
                 ))
             }
+            "--connection" if client && connection.is_none() => {
+                connection = Some(
+                    args.next()
+                        .filter(|n| crate::name_ok(n) && !n.starts_with('-'))
+                        .context("--connection requires NAME")?,
+                );
+            }
             "--config" if config.is_none() => {
                 config = Some(args.next().context("--config requires FILE")?)
             }
@@ -1054,14 +1070,14 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--json" if !structured => structured = true,
             "-h" | "--help" => help = true,
-            _ => bail!("{HELP}"),
+            _ => bail!("{usage}"),
         }
     }
     if help {
         if structured {
-            println!("{}", json!({"ok":true,"usage":HELP}))
+            println!("{}", json!({"ok":true,"usage":usage}))
         } else {
-            println!("{HELP}")
+            println!("{usage}")
         }
         return Ok(());
     }
@@ -1070,9 +1086,21 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
             action.as_str(),
             "connect" | "check" | "serve" | "show" | "logs" | "list" | "cancel" | "rerun"
         ) && id.is_some() == matches!(action.as_str(), "show" | "logs" | "cancel" | "rerun"),
-        "{HELP}"
+        "{usage}"
     );
-    let cfg = Config::load(Path::new(&config.context(HELP)?))?;
+    let config = config.context(usage)?;
+    if client {
+        ensure!(!matches!(action.as_str(), "connect" | "serve"), "{usage}");
+        return remote(
+            &connection.context(usage)?,
+            &config,
+            &action,
+            id,
+            job.as_deref(),
+            online,
+        );
+    }
+    let cfg = Config::load(Path::new(&config))?;
     if action == "connect" {
         let result = cfg.connect(&url.context("--url required")?, admin.as_deref(), dry)?;
         println!("{result}");
@@ -1122,7 +1150,7 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         return Ok(());
     }
-    let id = id.context(HELP)?;
+    let id = id.context(usage)?;
     if action == "show" {
         let result = cfg.update(|q| {
             let run = q.get(id)?;
@@ -1182,5 +1210,69 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
     } else {
         println!("Run #{}: {:?}", run.id, run.phase);
     }
+    Ok(())
+}
+
+// OpenSSH passes argv through a shell. Only forward validated flags and
+// values. Never retry a mutation after a transport failure.
+fn remote(
+    name: &str,
+    config: &str,
+    action: &str,
+    id: Option<u64>,
+    job: Option<&str>,
+    online: bool,
+) -> Result<()> {
+    ensure!(
+        crate::remote::path_ok(config),
+        "use a simple absolute config path on the worker"
+    );
+    let (pool, profile) = crate::onboard::saved(name)
+        .map_err(|_| anyhow::anyhow!("invalid connection, check zipci client connections"))?;
+    let worker = pool.single(name)?.bind(None, &profile.id);
+    let mut cmd = crate::remote::ssh_command(worker.host, worker.program);
+    cmd.args(["server", "github", action, "--config", config, "--json"]);
+    if let Some(id) = id {
+        cmd.arg("--id").arg(id.to_string());
+    }
+    if let Some(job) = job {
+        cmd.args(["--target", job]);
+    }
+    if online {
+        cmd.arg("--online");
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("starting SSH")?;
+    let mut bytes = vec![];
+    const MAX: u64 = 64 * 1024 * 1024;
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(MAX + 1)
+        .read_to_end(&mut bytes);
+    if read.is_err() || bytes.len() as u64 > MAX {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    read?;
+    ensure!((bytes.len() as u64) <= MAX, "worker reply too large");
+    let mut reply: Value = serde_json::from_slice(&bytes)
+        .context("expected worker JSON, check SSH and matching ZipCI versions")?;
+    ensure!(
+        status.success() && reply["ok"] == true,
+        "{}",
+        reply["error"]
+            .as_str()
+            .unwrap_or("worker command failed, inspect list before retrying")
+    );
+    if action == "check" {
+        reply["matches_connection"] =
+            json!(reply["profile_id"] == profile.id && reply["profile"] == worker.profile);
+    }
+    println!("{reply}");
     Ok(())
 }

@@ -444,3 +444,62 @@ fn server_setup_dry_run_needs_no_privileges_or_host_tools() -> Result<()> {
     assert!(!home.join("ssh.log").exists());
     Ok(())
 }
+
+#[test]
+fn github_controls_route_only_validated_arguments_over_enrolled_ssh() -> Result<()> {
+    let tmp = fixture()?;
+    let home = tmp.path();
+    let invoke = |action: &str, options: &[&str], reply: Value, ok: bool| {
+        report(
+            cli(home, &["client", "github", action])
+                .args(options)
+                .env("SERVER_REPLY", reply.to_string()),
+            ok,
+        )
+    };
+    let args = ["--connection", "default", "--config", "/private/ci.toml"];
+    let success = json!({"ok":true,"runs":[]});
+    invoke("list", &args, success.clone(), false)?;
+    assert!(!home.join("ssh.log").exists());
+    report(&mut cli(home, SETUP), true)?;
+    let path = home.join("ssh.log");
+    let before = fs::read(&path)?;
+    for (action, opts) in [
+        ("list", vec!["--config", "/private/ci.toml"]),
+        ("serve", args.to_vec()),
+        ("connect", args.to_vec()),
+        (
+            "list",
+            vec!["--connection", "default", "--config", "/ci;false"],
+        ),
+        (
+            "rerun",
+            [args.as_slice(), &["--id", "1", "--target", "a;false"]].concat(),
+        ),
+        ("cancel", [args.as_slice(), &["--id", "1;false"]].concat()),
+    ] {
+        invoke(action, &opts, success.clone(), false)?;
+    }
+    assert_eq!(before, fs::read(&path)?);
+    let check =
+        json!({"ok":true,"profile":"/srv/zipci/bundle/profile.toml","profile_id":"a".repeat(64)});
+    assert_eq!(
+        invoke("check", &args, check, true)?["matches_connection"],
+        true
+    );
+    assert_eq!(invoke("list", &args, success.clone(), true)?, success);
+    for action in ["show", "cancel", "logs"] {
+        let options = [args.as_slice(), &["--id", "2"]].concat();
+        invoke(action, &options, success.clone(), true)?;
+        assert!(fs::read_to_string(&path)?.ends_with(&format!(
+            "server\ngithub\n{action}\n--config\n/private/ci.toml\n--json\n--id\n2\n"
+        )));
+    }
+    let retry = [args.as_slice(), &["--id", "1", "--target", "unit__case"]].concat();
+    let error = json!({"ok":false,"error":"unknown run ID"});
+    assert_eq!(invoke("rerun", &retry, error.clone(), false)?, error);
+    let calls = fs::read_to_string(&path)?;
+    assert_eq!(calls.matches("\nrerun\n").count(), 1);
+    assert!(calls.ends_with("--\nci-test\n/usr/bin/zipci\nserver\ngithub\nrerun\n--config\n/private/ci.toml\n--json\n--id\n1\n--target\nunit__case\n"));
+    Ok(())
+}
