@@ -172,8 +172,11 @@ approvers=[42]
         result = subprocess.run([binary, "server", "github", action, "--config", config,
                                  "--json", *map(str, args)], text=True, capture_output=True)
         assert bool(result.returncode) == fail, (result.stderr, result.stdout)
-        if not fail:
-            return json.loads(result.stdout)
+        document = json.loads(result.stdout)
+        assert document["ok"] != fail, document
+        if fail:
+            assert document["error"] and key not in result.stdout and token not in result.stdout
+        return document
 
     def phase(run_id, expected, sent=True):
         def ready():
@@ -215,6 +218,24 @@ approvers=[42]
     config.chmod(0o644)
     cli("list", fail=True)
     config.chmod(0o600)
+    if not kvm_profile:
+        # A check must not create even the state directory.
+        original = config.read_text()
+        config.write_text(original.replace(str(state), str(root / "absent-state")))
+        checked = cli("check")
+        assert checked["profile_id"] == "a" * 64 and not checked["online"]
+        assert checked["events"] == ["push", "pull_request_review"]
+        assert key not in str(checked) and token not in str(checked)
+        assert not (root / "absent-state").exists()
+        config.write_text(original)
+        (root / "secret").write_text(token)
+        cli("check", fail=True)
+        (root / "secret").write_text(key)
+        (root / "token").chmod(0o644)
+        cli("check", fail=True)
+        (root / "token").chmod(0o600)
+        assert not (state / "runs.json").exists()
+    cli("logs", "--id", 42, fail=True)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = adapters(root, server.server_port)

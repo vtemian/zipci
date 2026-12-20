@@ -26,7 +26,8 @@ use std::{
 };
 
 const HELP: &str =
-    "zipci server github <serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+    "zipci server github <check|serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+Use check to validate local policy and credentials offline without starting the listener.
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
 the configured branch. PRs require same-repo code and explicit approval of the SHA.
@@ -70,6 +71,11 @@ impl Config {
         );
         let cfg: Self = toml::from_str(&fs::read_to_string(path)?)
             .map_err(|_| anyhow::anyhow!("invalid GitHub config"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
         let valid = |s: &str| {
             !matches!(s, "" | "." | "..")
                 && s.len() <= 100
@@ -77,48 +83,59 @@ impl Config {
                     .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
         };
         ensure!(
-            cfg.repo
+            self.repo
                 .split_once('/')
                 .is_some_and(|(o, r)| valid(o) && valid(r)),
             "expected OWNER/REPO"
         );
         ensure!(
-            !cfg.branch.starts_with('-')
-                && cfg.branch.split('/').all(valid)
+            !self.branch.starts_with('-')
+                && self.branch.split('/').all(valid)
                 && git()
-                    .args(["check-ref-format", &format!("refs/heads/{}", cfg.branch)])
+                    .args(["check-ref-format", &format!("refs/heads/{}", self.branch)])
                     .status()?
                     .success(),
             "invalid branch"
         );
-        hook::loopback(&cfg.listen)?;
+        hook::loopback(&self.listen)?;
         ensure!(
-            (1..=64).contains(&cfg.jobs.unwrap_or(2)),
+            (1..=64).contains(&self.jobs.unwrap_or(2)),
             "jobs must be 1..64"
         );
         ensure!(
-            cfg.approvers.iter().all(|&id| id > 0),
+            self.approvers.iter().all(|&id| id > 0),
             "invalid approver ID"
         );
-        for file in [&cfg.state, &cfg.secret_file, &cfg.token_file]
+        for file in [&self.state, &self.secret_file, &self.token_file]
             .into_iter()
-            .chain(cfg.profile.iter())
-            .chain(cfg.pipeline.iter())
+            .chain(self.profile.iter())
+            .chain(self.pipeline.iter())
         {
             ensure!(
                 file.is_absolute(),
                 "use absolute paths in the GitHub config"
             );
         }
-        if !cfg.state.exists() {
-            fs::DirBuilder::new().mode(0o700).create(&cfg.state)?;
+        if self.state.try_exists()? {
+            ensure!(
+                private_meta(&self.state)?.is_dir(),
+                "expected a private state directory"
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_state(&self) -> Result<()> {
+        if !self.state.try_exists()? {
+            fs::DirBuilder::new().mode(0o700).create(&self.state)?;
         }
         ensure!(
-            private_meta(&cfg.state)?.is_dir(),
+            private_meta(&self.state)?.is_dir(),
             "expected a private state directory"
         );
-        Ok(cfg)
+        Ok(())
     }
+
     fn pr_matches(&self, pr: &Value, n: u64, sha: &str) -> bool {
         pr["number"] == n
             && pr["state"] == "open"
@@ -805,10 +822,7 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 impl Config {
-    fn serve(self) -> Result<()> {
-        let _owner = lock(&self.state.join("serve.lock"), true)
-            .context("another GitHub listener owns this state")?;
-        self.update(|_| Ok(()))?;
+    fn credentials(&self) -> Result<Vec<u8>> {
         self.check_policy()?;
         ensure!(
             private_meta(&self.secret_file)?.is_file(),
@@ -819,6 +833,46 @@ impl Config {
             secret.len() >= 32 && secret != token(&self.token_file)?.as_bytes(),
             "use an independent webhook secret of at least 32 bytes"
         );
+        Ok(secret)
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        let mut events = vec!["push"];
+        if !self.approvers.is_empty() {
+            events.push("pull_request_review");
+        }
+        events
+    }
+
+    fn check(&self) -> Result<Value> {
+        self.credentials()?;
+        let profile = crate::vm::Profile::load(self.profile_path())
+            .map_err(|_| anyhow::anyhow!("invalid worker profile, run zipci server doctor"))?;
+        if let Some(path) = self.pipeline.as_deref() {
+            let file = path.to_str().context("invalid pipeline path")?;
+            crate::Pipeline::from_file(file, &crate::agent::read(file)?)
+                .map_err(|_| anyhow::anyhow!("invalid pinned pipeline"))?;
+        }
+        let ledger = self.state.join("runs.json");
+        if ledger.try_exists()? {
+            let q: Ledger = serde_json::from_slice(&fs::read(ledger)?)?;
+            ensure!(
+                q.repo == self.repo && q.branch == self.branch,
+                "use separate state for each repository and branch"
+            );
+        }
+        Ok(json!({"ok":true,"repo":self.repo,"branch":self.branch,
+            "listen":self.listen,"state":self.state,"profile":self.profile_path(),
+            "profile_id":profile.id,"pipeline":self.pipeline,"jobs":self.jobs.unwrap_or(2),
+            "approvers":self.approvers,"events":self.events(),"path":"/github",
+            "online":false}))
+    }
+
+    fn serve(self) -> Result<()> {
+        let _owner = lock(&self.state.join("serve.lock"), true)
+            .context("another GitHub listener owns this state")?;
+        self.update(|_| Ok(()))?;
+        let secret = self.credentials()?;
         let listener = TcpListener::bind(hook::loopback(&self.listen)?)?;
         listener.set_nonblocking(true)?;
         // SAFETY: this process only serves this listener. The C handler just
@@ -857,7 +911,17 @@ impl Config {
     }
 }
 
-pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
+pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
+    let args: Vec<_> = args.collect();
+    let structured = args.iter().any(|a| a == "--json");
+    dispatch(args.into_iter()).inspect_err(|err| {
+        if structured {
+            println!("{}", json!({"ok":false, "error":err.to_string()}));
+        }
+    })
+}
+
+fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
     let action = args.next().unwrap_or_default();
     let mut config = None;
     let mut id = None;
@@ -887,11 +951,24 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     ensure!(
         matches!(
             action.as_str(),
-            "serve" | "logs" | "list" | "cancel" | "rerun"
+            "check" | "serve" | "logs" | "list" | "cancel" | "rerun"
         ) && id.is_some() == matches!(action.as_str(), "logs" | "cancel" | "rerun"),
         "{HELP}"
     );
     let cfg = Config::load(Path::new(&config.context(HELP)?))?;
+    if action == "check" {
+        let result = cfg.check()?;
+        if structured {
+            println!("{result}");
+        } else {
+            println!(
+                "Local configuration valid for {} ({}) on {}. GitHub access and delivery untested.",
+                cfg.repo, cfg.branch, cfg.listen
+            );
+        }
+        return Ok(());
+    }
+    cfg.ensure_state()?;
     if action == "serve" {
         return cfg.serve();
     }
