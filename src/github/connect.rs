@@ -97,3 +97,37 @@ impl Config {
         Ok(report)
     }
 }
+
+impl Config {
+    pub(super) fn check_access(&self) -> Result<String> {
+        let repo = self
+            .api("", None)
+            .context("check status token access to the GitHub repository")?;
+        ensure!(
+            repo["full_name"] == self.repo,
+            "repository identity differs, check owner/name capitalization"
+        );
+        let reference = format!("refs/heads/{}", self.branch);
+        let remote = git_ssh()
+            .current_dir("/")
+            .args([
+                "ls-remote",
+                "--exit-code",
+                "--refs",
+                &format!("git@github.com:{}.git", self.repo),
+                &reference,
+            ])
+            .stderr(Stdio::null())
+            .output()?;
+        let text = std::str::from_utf8(&remote.stdout)?;
+        let (sha, name) = text.trim_end().split_once('\t').unwrap_or_default();
+        ensure!(
+            remote.status.success()
+                && name == reference
+                && sha.len() == 40
+                && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "check the GitHub SSH deploy key, verified host key and configured branch"
+        );
+        Ok(sha.to_owned())
+    }
+}

@@ -43,6 +43,10 @@ if "GH_TOKEN" in os.environ or "GITHUB_TOKEN" in os.environ:
 """
     (bin_dir / "git").write_text(preamble + f"""
 import time
+if "ls-remote" in args:
+    assert args[-2:] == ["git@github.com:demo/app.git", "refs/heads/main"]
+    assert "StrictHostKeyChecking=yes" in os.environ["GIT_SSH_COMMAND"]
+    args[-2] = str(root / "repo")
 if "fetch" in args:
     assert args[-2] == "git@github.com:demo/app.git"
     assert args[-1] in ("+refs/heads/main:refs/zipci/incoming", "+refs/pull/7/head:refs/zipci/incoming")
@@ -58,7 +62,7 @@ os.execv({shutil.which("git")!r}, ["git", *args])
     (bin_dir / "curl").write_text(preamble + f"""
 assert args[0] == "--disable" and args[args.index("--config")+1] == "-" and "-L" not in args
 assert args[args.index("--proto")+1] == "=https"
-assert args[-1].startswith("https://api.github.com/repos/demo/app/")
+assert args[-1].startswith("https://api.github.com/repos/demo/app")
 for name in ("token", "admin", "secret"):
     assert all((root / name).read_text().strip() not in a for a in args)
 # Use the actual curl config parser and HTTP body transport against loopback.
@@ -151,6 +155,8 @@ approvers=[42]
             self.wfile.write(json.dumps(body).encode())
 
         def do_GET(self):
+            if self.path == "/repos/demo/app":
+                return self.reply(identity, 200)
             if self.path == "/repos/demo/app/hooks?per_page=100&page=1":
                 return self.reply(hooks, 200)
             seen.append(self.path)
@@ -249,6 +255,9 @@ approvers=[42]
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = adapters(root, server.server_port)
+        online = cli("check", "--online", environ=env)
+        assert online["branch_sha"] == sha and online["online"]
+        assert online["last_ping"] is None
         endpoint = "https://ci.example.org/github"
         for bad in ["http://ci.example.org/github", "https://me:password@ci.example.org/github",
                     endpoint + "?secret=bad", endpoint + "/.."]:
@@ -264,6 +273,12 @@ approvers=[42]
         cli(*connect, fail=True, environ=env)
         assert len(hooks) == 1 and not hooks[0]["active"]
         with listener() as port:
+            ping = dict(repository=identity, hook_id=22)
+            send(ping, 401, "ping", changed=True)
+            send(dict(ping, repository={"full_name": "other/repo"}), 400, "ping")
+            assert cli("check")["last_ping"] is None
+            send(ping, 204, "ping")
+            assert cli("check")["last_ping"]["hook_id"] == 22
             send(push, 401, changed=True)
             send(dict(push, repository={"full_name": "other/app"}), 204)
             send(dict(push, ref="refs/heads/feature"), 204)

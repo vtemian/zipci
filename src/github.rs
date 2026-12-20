@@ -32,7 +32,8 @@ const HELP: &str =
 Use init --help for noninteractive setup and preview.
 Use connect --url https://HOST/github [--admin-token-file FILE] [--dry-run]
 to register a webhook. Apply requires a separate private Webhooks write token.
-Use check to validate local policy and credentials offline without starting the listener.
+Use check for offline validation and the latest signed ping. Add --online to
+verify GitHub API repository access and the configured branch over SSH.
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
 the configured branch. PRs require same-repo code and explicit approval of the SHA.
@@ -267,7 +268,15 @@ impl Run {
 }
 
 #[derive(Serialize, Deserialize)]
+struct Ping {
+    hook_id: u64,
+    received_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Ledger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_ping: Option<Ping>,
     repo: String,
     branch: String,
     runs: Vec<Run>,
@@ -355,6 +364,7 @@ impl Config {
             Ledger {
                 repo: self.repo.clone(),
                 branch: self.branch.clone(),
+                last_ping: None,
                 runs: vec![],
             }
         };
@@ -387,6 +397,26 @@ impl Config {
         Ok(result)
     }
     fn enqueue(&self, event: &str, id: &str, tag: [u8; 32], body: &[u8]) -> u16 {
+        if event == "ping" {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return 400;
+            };
+            let Some(hook_id) = v["hook_id"].as_u64().filter(|id| *id > 0) else {
+                return 400;
+            };
+            if v["repository"]["full_name"] != self.repo {
+                return 400;
+            }
+            return self
+                .update(|q| {
+                    q.last_ping = Some(Ping {
+                        hook_id,
+                        received_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                    });
+                    Ok(204)
+                })
+                .unwrap_or(503);
+        }
         let target = match self.event(event, body) {
             Ok(Some(t)) => t,
             Ok(None) => return 204,
@@ -428,6 +458,15 @@ fn command(name: impl AsRef<std::ffi::OsStr>) -> Command {
 fn git() -> Command {
     let mut cmd = command("git");
     cmd.args(["-c", "core.hooksPath=/dev/null"]);
+    cmd
+}
+
+fn git_ssh() -> Command {
+    let mut cmd = git();
+    cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2");
+    if let Some(sock) = env::var_os("SSH_AUTH_SOCK") {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
     cmd
 }
 
@@ -479,10 +518,10 @@ impl Config {
             input.push_str(&format!("data-binary = {}\n", json!(data.to_string())));
         }
         let mut child = cmd
-            .arg(format!(
-                "https://api.github.com/repos/{}/{}",
-                self.repo, path
-            ))
+            .arg(
+                format!("https://api.github.com/repos/{}/{}", self.repo, path)
+                    .trim_end_matches('/'),
+            )
             .stderr(Stdio::null())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -603,7 +642,7 @@ impl Config {
             Some(pr) => format!("refs/pull/{}/head", pr.number),
             None => format!("refs/heads/{}", self.branch),
         };
-        let mut fetch = git();
+        let mut fetch = git_ssh();
         fetch
             .arg("-C")
             .arg(repo)
@@ -615,15 +654,8 @@ impl Config {
                 &format!("git@github.com:{}.git", self.repo),
                 &format!("+{reference}:refs/zipci/incoming"),
             ])
-            .env(
-                "GIT_SSH_COMMAND",
-                "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10",
-            )
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(sock) = env::var_os("SSH_AUTH_SOCK") {
-            fetch.env("SSH_AUTH_SOCK", sock);
-        }
         match self.supervise(r.id, &mut fetch, Duration::from_secs(300))? {
             Phase::Success => {}
             Phase::Cancelled => return Ok(Phase::Cancelled),
@@ -865,6 +897,8 @@ impl Config {
             crate::Pipeline::from_file(file, &crate::agent::read(file)?)
                 .map_err(|_| anyhow::anyhow!("invalid pinned pipeline"))?;
         }
+        let mut report = self.settings();
+        report["last_ping"] = Value::Null;
         let ledger = self.state.join("runs.json");
         if ledger.try_exists()? {
             let q: Ledger = serde_json::from_slice(&fs::read(ledger)?)?;
@@ -872,8 +906,8 @@ impl Config {
                 q.repo == self.repo && q.branch == self.branch,
                 "use separate state for each repository and branch"
             );
+            report["last_ping"] = json!(q.last_ping);
         }
-        let mut report = self.settings();
         report["profile_id"] = profile.id.into();
         Ok(report)
     }
@@ -907,7 +941,7 @@ impl Config {
             .spawn(move || runner.worker())?;
         let wake = worker.thread().clone();
         let rx = hook::Receiver::new(
-            &["push", "pull_request_review"],
+            &["push", "pull_request_review", "ping"],
             secret,
             move |event, id, tag, body| {
                 let code = cfg.enqueue(event, id, tag, body);
@@ -948,12 +982,14 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut url = None;
     let mut admin = None;
     let mut dry = false;
+    let mut online = false;
     let mut config = None;
     let mut id = None;
     let mut structured = false;
     let mut help = matches!(action.as_str(), "" | "-h" | "--help");
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--online" if action == "check" && !online => online = true,
             "--dry-run" if action == "connect" && !dry => dry = true,
             "--url" if action == "connect" && url.is_none() => {
                 url = Some(args.next().context("--url requires HTTPS endpoint")?)
@@ -996,9 +1032,18 @@ fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
         return Ok(());
     }
     if action == "check" {
-        let result = cfg.check()?;
+        let mut result = cfg.check()?;
+        if online {
+            result["branch_sha"] = cfg.check_access()?.into();
+            result["online"] = true.into();
+        }
         if structured {
             println!("{result}");
+        } else if online {
+            println!(
+                "Verified repository {} and branch {} at {}",
+                cfg.repo, cfg.branch, result["branch_sha"]
+            );
         } else {
             println!(
                 "Local configuration valid for {} ({}) on {}. GitHub access and delivery untested.",
