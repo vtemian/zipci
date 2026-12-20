@@ -1,5 +1,6 @@
 //! GitHub is a trigger and status sink. A delivery never supplies a remote,
 //! host command, worker, credential, pipeline path or cache namespace.
+mod init;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,8 @@ use std::{
 };
 
 const HELP: &str =
-    "zipci server github <check|serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+    "zipci server github <init|check|serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+Use init --help for noninteractive setup and preview.
 Use check to validate local policy and credentials offline without starting the listener.
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
@@ -36,7 +38,7 @@ const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Config {
     repo: String,
@@ -823,7 +825,6 @@ extern "C" fn stop(_: libc::c_int) {
 
 impl Config {
     fn credentials(&self) -> Result<Vec<u8>> {
-        self.check_policy()?;
         ensure!(
             private_meta(&self.secret_file)?.is_file(),
             "expected a private secret file"
@@ -846,6 +847,11 @@ impl Config {
 
     fn check(&self) -> Result<Value> {
         self.credentials()?;
+        self.policy_report()
+    }
+
+    fn policy_report(&self) -> Result<Value> {
+        self.check_policy()?;
         let profile = crate::vm::Profile::load(self.profile_path())
             .map_err(|_| anyhow::anyhow!("invalid worker profile, run zipci server doctor"))?;
         if let Some(path) = self.pipeline.as_deref() {
@@ -861,17 +867,24 @@ impl Config {
                 "use separate state for each repository and branch"
             );
         }
-        Ok(json!({"ok":true,"repo":self.repo,"branch":self.branch,
+        let mut report = self.settings();
+        report["profile_id"] = profile.id.into();
+        Ok(report)
+    }
+
+    fn settings(&self) -> Value {
+        json!({"ok":true,"repo":self.repo,"branch":self.branch,
             "listen":self.listen,"state":self.state,"profile":self.profile_path(),
-            "profile_id":profile.id,"pipeline":self.pipeline,"jobs":self.jobs.unwrap_or(2),
+            "pipeline":self.pipeline,"jobs":self.jobs.unwrap_or(2),
             "approvers":self.approvers,"events":self.events(),"path":"/github",
-            "online":false}))
+            "online":false})
     }
 
     fn serve(self) -> Result<()> {
         let _owner = lock(&self.state.join("serve.lock"), true)
             .context("another GitHub listener owns this state")?;
         self.update(|_| Ok(()))?;
+        self.check_policy()?;
         let secret = self.credentials()?;
         let listener = TcpListener::bind(hook::loopback(&self.listen)?)?;
         listener.set_nonblocking(true)?;
@@ -923,6 +936,9 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
 
 fn dispatch(mut args: impl Iterator<Item = String>) -> Result<()> {
     let action = args.next().unwrap_or_default();
+    if action == "init" {
+        return init::run(args);
+    }
     let mut config = None;
     let mut id = None;
     let mut structured = false;
