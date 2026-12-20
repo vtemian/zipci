@@ -876,6 +876,17 @@ fn plan(
     Ok(report)
 }
 
+#[derive(Debug)]
+struct GuestExit(i32);
+
+impl std::fmt::Display for GuestExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "guest exited with {}", self.0)
+    }
+}
+
+impl std::error::Error for GuestExit {}
+
 impl Run<'_> {
     fn job(
         &self,
@@ -947,7 +958,7 @@ impl Run<'_> {
         if !log.is_empty() {
             eprintln!("[{n}]\n{}", log.trim_end());
         }
-        ensure!(reply.code == 0, "guest exited with {}", reply.code);
+        ensure!(reply.code == 0, GuestExit(reply.code));
         // Only final outputs, not the VM disk or temporary state, enter cache.
         let observation = if job.auto_inputs {
             trace::take(&output)?
@@ -1264,6 +1275,15 @@ impl Run<'_> {
                         "elapsed_ms": (end-begin).as_millis(),
                         "digest": result.as_ref().ok().map(|p|&p.digest)
                     });
+                    if let Err(error) = &result {
+                        // Keep guest output and transport diagnostics out of structured reports.
+                        if let Some(exit) = error.downcast_ref::<GuestExit>() {
+                            row["reason"] = "guest_exit".into();
+                            row["exit_code"] = exit.0.into();
+                        } else {
+                            row["reason"] = "execution_error".into();
+                        }
+                    }
                     if size > 1 {
                         row["batch_id"] = id.into();
                         row["batch_size"] = size.into();
@@ -1289,10 +1309,27 @@ impl Run<'_> {
             }
             blobs.report();
             if report_file.is_some() || self.options.print_json {
+                let hits = report.len() - launched;
+                let skipped = pipeline.jobs.len() - report.len();
+                for (_, name) in waiting {
+                    let missing: Vec<_> = pipeline.jobs[name]
+                        .needs
+                        .iter()
+                        .filter(|dep| !done.contains_key(*dep))
+                        .collect();
+                    report.insert(
+                        name.clone(),
+                        serde_json::json!({
+                            "status":"skipped",
+                            "reason":if missing.is_empty() {"fail_fast"} else {"dependency"},
+                            "waiting_for":missing,
+                        }),
+                    );
+                }
                 let mut summary = serde_json::json!({
                     "commit":self.repo.commit,"jobs":report,"executed":launched,
                     "executor_calls":executor_calls,"batches":batches,
-                    "hits":report.len()-launched,"shared_hits":shared,"observed_hits":observed,
+                    "hits":hits,"skipped":skipped,"shared_hits":shared,"observed_hits":observed,
                     "waited_hits":coalesced,"elapsed_ms":started.elapsed().as_millis(),
                     "passed":failed.is_none() && done.len()==pipeline.jobs.len()
                 });
