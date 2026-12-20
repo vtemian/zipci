@@ -170,7 +170,7 @@ async function start() {
   picker.onchange = () => location.assign(historyPath(picker.value));
   const project = el("label", {class: "project"}, icon("repo"), picker, icon("down"));
   nav.prepend(project);
-  if (!repo.write) project.after(el("span", {class: "readonly"}, icon("lock"), "Read only"));
+  if (!repo.write) project.after(el("span", {class: "readonly", title: "Read only"}, icon("lock"), "Read only"));
   if (alias && alias !== repo.alias || !alias && query.get("view") === "deployments") {
     main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
   } else if (route) showRun(repo, route[2]);
@@ -483,8 +483,33 @@ function jobReason(job) {
   return job.reason.split(", ").map(reason => decisions.get(reason) || reason).join(" · ");
 }
 
+// Reflow can hide the selection on rotation. Stop tracking if the reader
+// has scrolled away, and never move the surrounding page.
+function keepInView(viewport, signal, align) {
+  let target, top;
+  function reveal() {
+    const area = viewport.getBoundingClientRect();
+    const bounds = target.getBoundingClientRect();
+    if (align != null || bounds.top < area.top || bounds.bottom > area.bottom) {
+      viewport.scrollTop += bounds.top - area.top - Math.max(0, area.height - bounds.height) * (align ?? 0.5);
+    }
+    top = viewport.scrollTop;
+  }
+  window.addEventListener("resize", () => {
+    if (!target || !viewport.contains(target)) return;
+    const limit = viewport.scrollHeight - viewport.clientHeight;
+    if (Math.abs(viewport.scrollTop - Math.min(top, limit)) < 1) reveal();
+    else target = null;
+  }, {signal});
+  return node => {
+    target = node;
+    if (node) reveal();
+  };
+}
+
 function jobsPanel(repo, id, host) {
   const jobs = el("div", {class: "job-list"});
+  const revealJob = keepInView(jobs, session.signal);
   const count = el("span", {class: "muted"});
   const search = el("input", {type: "search", placeholder: "Find a job or status", "aria-label": "Find a job or status"});
   const empty = el("p", {class: "muted", role: "status"});
@@ -530,13 +555,7 @@ function jobsPanel(repo, id, host) {
     const changed = visible !== job.name;
     visible = job.name;
     for (const [name, node] of controls) node.setAttribute("aria-pressed", String(visible === name));
-    if (changed && !target.hidden) {
-      const area = jobs.getBoundingClientRect();
-      const bounds = target.getBoundingClientRect();
-      if (bounds.top < area.top || bounds.bottom > area.bottom) {
-        jobs.scrollTop += bounds.top - area.top - (area.height - bounds.height) / 2;
-      }
-    }
+    if (changed && !target.hidden) revealJob(target);
     const key = JSON.stringify([job, expired]);
     if (headingKey === key) return;
     headingKey = key;
@@ -638,6 +657,7 @@ function logPart(host, path, name, index, part, previous, advance, following) {
   parts.hidden = !index && !part.length;
   next.hidden = true;
   const viewport = el("div", {class: "output", role: "region", "aria-label": "Log output", tabindex: "0"});
+  const revealFailure = keepInView(viewport, request.signal, 0.25);
   const state = el("span", {role: "status", class: "muted"}, "Loading log…");
   const count = el("span", {class: "muted"});
   const earlier = button("Earlier", () => page(-1));
@@ -717,8 +737,7 @@ function logPart(host, path, name, index, part, previous, advance, following) {
     if (focus !== -1) {
       // Wrapped lines can push the failure below the fold even with eight
       // preceding rows. Position it within the log without moving the page.
-      const line = viewport.querySelector(".line.error");
-      viewport.scrollTop = line ? Math.max(0, line.offsetTop - viewport.clientHeight / 4) : 0;
+      revealFailure(viewport.querySelector(".line.error"));
     } else viewport.scrollTop = following ? viewport.scrollHeight : scroll;
   }
   search.oninput = () => {

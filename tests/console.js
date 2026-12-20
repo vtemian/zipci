@@ -153,6 +153,7 @@
   };
   async function test() {
     await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result") || $(".deployment") || $("#github-token") || $("#source") || $(".expired"));
+    if (scenario === "reader") check($("nav .readonly").offsetWidth >= 13, "read-only indicator visible");
     if (scenario === "auth") {
       check($(".signin a").getAttribute("href") === "/auth/github?next=%2F%3Ftest%3Dauth", "return URL");
       $("#token").value = "bad";
@@ -242,6 +243,10 @@
       check(!$(".jobs").hidden && current.height > 0, "job list is visible");
       const bounds = list.getBoundingClientRect();
       check(current.top >= bounds.top && current.bottom <= bounds.bottom && scrollY === 0, "selection visible");
+      list.style.maxHeight = "64px";
+      window.dispatchEvent(new Event("resize"));
+      const selected = $(".job[aria-pressed=true]").getBoundingClientRect();
+      check(selected.top >= bounds.top && selected.bottom <= list.getBoundingClientRect().bottom, "visible after resizing");
       $(".jobs input").value = "missing";
       $(".jobs input").dispatchEvent(new Event("input"));
       check($(".jobs p").textContent === "No matching jobs.", "empty search");
@@ -365,6 +370,13 @@
       const error = $(".line.error").getBoundingClientRect();
       const log = $(".output").getBoundingClientRect();
       check(error.top >= log.top && error.bottom <= log.bottom && scrollY === 0, "wrapped error in log viewport");
+      $(".output").style.width = "240px";
+      window.dispatchEvent(new Event("resize"));
+      const wrapped = $(".line.error").getBoundingClientRect();
+      check(wrapped.top >= log.top && wrapped.bottom <= log.top + log.height / 2, "keep failure near top after reflow");
+      $(".output").scrollTop = 0;
+      window.dispatchEvent(new Event("resize"));
+      check($(".output").scrollTop === 0, "keep manual scroll position");
       check(document.querySelectorAll(".line").length === 200, "bounded rows");
       $(".log-foot button:last-child").click();
       check($(".output").textContent.includes("Line 299"), "paginate");

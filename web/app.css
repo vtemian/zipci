@@ -63,7 +63,8 @@ h1 { font-size: clamp(24px, 2.5vw, 30px); font-weight: 620; letter-spacing: -.04
   .project { padding-left: 1px }
   .project::before, .project .icon-repo { display: none }
   .project select { font-size: 13px; padding-left: 5px }
-  .readonly { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden }
+  .readonly { font-size: 0; gap: 0 }
+  .readonly .icon { width: 15px }
   .logout { font-size: 0; gap: 0; min-width: 38px }
 }
 .signin, .signin form { display: grid; gap: 14px }
