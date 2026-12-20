@@ -201,6 +201,8 @@
       check($("nav select").value === "app" && document.querySelectorAll(".run").length === 50, "load first page");
       check($(".run-link").pathname === "/runs/app/101" && !$(".run img"), "escaped title and run link");
       check($(".refs a").href.endsWith("/org/application/pull/12"), "review target");
+      check($(".refs a.mono").href.endsWith("/commit/01020304abcd"), "commit reference");
+      check($(".run .badge").textContent === "Failed" && $(".run-link").title === sample.title, "readable result and title");
       check($(".duration").textContent === "1m 10s", "elapsed");
       $(".filters select").value = "failure";
       $(".filters select").dispatchEvent(new Event("change"));

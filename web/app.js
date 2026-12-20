@@ -34,6 +34,13 @@ const paths = {
   waiting: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
   active: "M21 12a9 9 0 1 1-9-9",
   minus: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12h8",
+  branch: "M6 3v12m0 6a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm0 6c0 6-7 3-10 7",
+  review: "M6 9v6M6 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm0 18a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 15V9a3 3 0 0 0-3-3h-3m3-3-3 3 3 3m3 12a3 3 0 1 0 0-6 3 3 0 1 0 0 6Z",
+  commit: "M2 12h5m10 0h5M7 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0Z",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
+  refresh: "M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6",
+  next: "m9 6 6 6-6 6",
+  layers: "m12 3 10 5-10 5L2 8zM2 13l10 5 10-5M2 17l10 5 10-5",
 };
 
 function icon(name) {
@@ -46,6 +53,10 @@ function icon(name) {
   path.setAttribute("d", paths[name]);
   svg.append(path);
   return svg;
+}
+
+function searchField(input) {
+  return el("label", {class: "search"}, icon("search"), input);
 }
 
 function report(error) {
@@ -209,19 +220,23 @@ function refs(repo, run) {
   const {sha, review} = run.target;
   const target = review ? el("a", {href: url + "/pull/" + review.number}, "PR #" + review.number) :
     el("a", {href: url + "/tree/" + encodeURIComponent(repo.branch)}, repo.branch);
+  target.prepend(icon(review ? "review" : "branch"));
   return el("div", {class: "refs"}, target,
-    el("a", {href: url + "/commit/" + encodeURIComponent(sha), class: "mono", title: sha}, sha.slice(0, 8)),
+    el("a", {href: url + "/commit/" + encodeURIComponent(sha), class: "mono", title: sha}, icon("commit"), sha.slice(0, 8)),
     run.attempt > 1 ? el("span", {}, "Attempt " + run.attempt) : null);
 }
 
 function showHistory(repo, onboarding) {
   document.title = repo.repo + " · Runs · ZipCI";
-  const search = el("input", {type: "search", placeholder: "Search loaded runs", "aria-label": "Search loaded runs"});
+  const search = el("input", {type: "search", placeholder: "Search runs or commits", "aria-label": "Search loaded runs"});
   const filter = el("select", {"aria-label": "Filter by status"}, el("option", {value: ""}, "All statuses"),
     ...Object.entries(states).map(([key, [label]]) => el("option", {value: key}, label)));
   const refresh = button("Refresh", () => load(false));
+  refresh.prepend(icon("refresh"));
   const more = button("Load older runs", () => load(true));
-  const list = el("ol", {class: "card runs", "aria-label": "Run history"});
+  const list = el("ol", {class: "runs", "aria-label": "Run history"});
+  const columns = el("div", {class: "columns", "aria-hidden": "true"},
+    ...["Status", "Run", "Source", "Duration", "Started"].map(label => el("span", {}, label)));
   const count = el("span", {role: "status", class: "muted"}, "Loading…");
   let runs = [];
   function render() {
@@ -233,14 +248,17 @@ function showHistory(repo, onboarding) {
     });
     count.textContent = matches.length === runs.length ? runs.length + " loaded" :
       matches.length + " of " + runs.length;
-    list.replaceChildren(...matches.map(run => el("li", {class: "run"},
-      badge(run.phase),
-      el("div", {},
-        el("a", {href: runPath(repo, run.id), class: "run-link"},
-          el("span", {class: "mono"}, "#" + run.id), " ", runTitle(repo, run)),
-        refs(repo, run)),
-      el("span", {class: "duration", title: "Run duration"}, elapsed(run)),
-      timestamp(run.created))));
+    columns.hidden = !matches.length;
+    list.replaceChildren(...matches.map(run => {
+      const label = runTitle(repo, run);
+      return el("li", {class: "run"},
+        badge(run.phase),
+        el("a", {href: runPath(repo, run.id), class: "run-link", title: label},
+          el("span", {class: "mono"}, "#" + run.id), el("span", {}, label)),
+        refs(repo, run),
+        el("span", {class: "duration", title: "Run duration"}, elapsed(run)),
+        timestamp(run.created), icon("next"));
+    }));
     if (!matches.length) list.append(el("li", {class: "empty"},
       runs.length ? "No loaded runs match these filters." : "This repository has no runs yet."));
   }
@@ -266,8 +284,8 @@ function showHistory(repo, onboarding) {
     el("div", {class: "row spread"}, el("h1", {}, "Runs"),
       el("div", {class: "row"},
         onboarding ? el("a", {class: "button primary", href: "/?setup=1"}, "Add repository") : null,
-        el("a", {class: "button", href: deploymentsPath(repo)}, "Deployments"), refresh)),
-    el("div", {class: "filters row"}, search, filter, count), list,
+        el("a", {class: "button", href: deploymentsPath(repo)}, icon("layers"), "Deployments"))),
+    el("div", {class: "filters run-filters row"}, searchField(search), filter, count, refresh), columns, list,
     el("div", {class: "center"}, more));
   load(false);
 }

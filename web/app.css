@@ -81,18 +81,61 @@ h1 { font-size: clamp(24px, 2.5vw, 30px); font-weight: 620; letter-spacing: -.04
 time, .duration { font-variant-numeric: tabular-nums }
 .mono { font-family: var(--mono); font-size: .94em }
 .refs { font-size: 13px; gap: 6px 15px; margin-top: 5px }
-.refs a, .run-link { text-decoration: none }
-.refs a:hover, .run-link:hover { text-decoration: underline }
+.refs a { display: inline-flex; gap: 5px; align-items: center; min-width: 0; text-decoration: none }
+.refs a:hover { color: var(--link); text-decoration: underline }
+.refs .icon { width: 15px; height: 15px }
 .filters { margin: 24px 0 16px }
 .filters input { flex: 1; max-width: 390px }
 .filters .muted { font-size: 13px; margin-left: auto }
+.search { display: flex; position: relative; align-items: center; min-width: 0 }
+.search .icon { position: absolute; left: 10px; color: var(--muted); pointer-events: none }
+.search input { width: 100%; padding-left: 32px }
+.run-filters .search { flex: 0 1 310px }
+.run-filters .muted { font-size: 12px; padding-right: 4px }
+.run-filters button:disabled .icon { opacity: .6 }
 .runs { margin: 0; padding: 0; list-style: none }
-.run { padding: 18px 22px; display: grid; align-items: center; grid-template-columns: 102px 1fr auto auto; gap: 20px }
-.run + .run { border-top: 1px solid var(--border) }
-.run:hover { background: color-mix(in srgb, var(--link) 4%, transparent) }
-.run-link { color: inherit; font-size: 16px; font-weight: 610; line-height: 1.4 }
-.run-link .mono { color: var(--muted); font-size: 13px; margin-right: 5px; font-weight: normal }
-.run time { font-size: 13px; text-align: end; min-width: 165px }
+.columns, .run {
+  display: grid; align-items: center; gap: 16px; padding-inline: 12px;
+  grid-template-columns: 90px minmax(0, 1fr) minmax(170px, 23%) 86px 164px 16px;
+}
+.columns {
+  border-block: 1px solid var(--border); padding-block: 9px;
+  color: var(--muted); font: 11px/1.3 var(--mono); letter-spacing: .055em; text-transform: uppercase;
+}
+.columns :nth-last-child(-n+2), .run .duration, .run time { text-align: right }
+.run { position: relative; padding-block: 15px; border-bottom: 1px solid var(--rule) }
+.run:hover, .run:focus-within { background: var(--soft) }
+.run-link { display: flex; align-items: baseline; gap: 12px; color: var(--ink); text-decoration: none; font-weight: 540 }
+.run-link::after { content: ""; position: absolute; inset: 0 }
+.run .refs { margin: 0; gap: 2px 14px; font-size: 12px }
+.run .refs a { position: relative; max-width: 100% }
+.run-link .mono { color: var(--muted); font-size: 12px; font-weight: normal; flex: none }
+.run .duration { font: 12px var(--mono) }
+.run time { font-size: 12px }
+.run .next { color: var(--muted); width: 14px; pointer-events: none }
+.run:hover .next { color: var(--ink) }
+@media (min-width: 981px) {
+  .run-link, .run-link span:last-child { min-width: 0 }
+  .run-link span:last-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+}
+@media (max-width: 980px) {
+  .columns { display: none }
+  .runs { border-top: 1px solid var(--border) }
+  .run { grid-template-columns: auto 1fr auto; gap: 6px 12px; padding-inline: 2px }
+  .run-link, .run .refs { grid-column: 1 / -1 }
+  .run time { grid-column: 2; grid-row: 1; text-align: left }
+  .run .duration { grid-column: 3; grid-row: 1 }
+  .run .next { display: none }
+}
+@media (max-width: 700px) {
+  .run-filters .search { flex: 1 1 100% }
+  .run-filters input { max-width: none }
+  .run-filters .muted { flex: 1; padding: 0; text-align: right }
+  .run-filters select { flex: none; width: auto }
+  .run-filters button { font-size: 0; gap: 0 }
+  .run { column-gap: 7px }
+  .run time, .run .duration { font-size: 11px }
+}
 .empty { padding: 30px; text-align: center; color: var(--muted) }
 .badge {
   display: inline-flex; gap: 7px; justify-self: start; color: var(--muted);
@@ -107,12 +150,6 @@ time, .duration { font-variant-numeric: tabular-nums }
 [data-state=failure], [data-state=error] { color: var(--danger) }
 [data-state=success] { color: var(--action) }
 [data-state=running] { color: var(--link) }
-@media (max-width: 790px) {
-  .run { padding: 14px; grid-template-columns: auto 1fr auto; gap: 10px }
-  .run div:first-of-type { grid-column: 1 / -1; grid-row: 2 }
-  .run time { font-size: 12px; min-width: 0; grid-column: 2; grid-row: 1 }
-  .duration { font-size: 13px; text-align: right }
-}
 @media (max-width: 540px) {
   .filters .muted { flex-basis: 100% }
   .filters select { width: 130px }
