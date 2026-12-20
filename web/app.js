@@ -22,6 +22,32 @@ function button(label, click, cls) {
   return node;
 }
 
+// Fixed geometry only. Repository and build data always stay in text nodes.
+const paths = {
+  repo: "M5 3h14v18H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2Zm-2 16a2 2 0 0 1 2-2h14M8 7v5",
+  down: "m6 9 6 6 6-6",
+  logout: "M10 4H4v16h6m-1-8h12m-5-5 5 5-5 5",
+  lock: "M5 10h14v11H5zM8 10V7a4 4 0 1 1 8 0v3m-4 4v3",
+  check: "m6.5 12 3.8 3.8L18 8",
+  cross: "m7.5 7.5 9 9m-9 0 9-9",
+  cache: "m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5",
+  waiting: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l3 2",
+  active: "M21 12a9 9 0 1 1-9-9",
+  minus: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M8 12h8",
+};
+
+function icon(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "icon " + name);
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", paths[name]);
+  svg.append(path);
+  return svg;
+}
+
 function report(error) {
   if (error.name !== "AbortError") notice.textContent = error.message;
 }
@@ -105,6 +131,8 @@ async function start() {
       logout.disabled = false;
     }
   });
+  logout.prepend(icon("logout"));
+  logout.className = "logout";
   nav.replaceChildren(logout);
   main.replaceChildren(el("h1", {}, "Runs"));
   if (onboarding === true && (!repos.length || (location.pathname === "/" && query.get("setup") === "1"))) {
@@ -122,7 +150,9 @@ async function start() {
   const repo = repos.find(r => r.alias === alias) || repos[0];
   picker.value = repo.alias;
   picker.onchange = () => location.assign(historyPath(picker.value));
-  nav.prepend(picker);
+  const project = el("label", {class: "project"}, icon("repo"), picker, icon("down"));
+  nav.prepend(project);
+  if (!repo.write) project.after(el("span", {class: "readonly"}, icon("lock"), "Read only"));
   if (alias && alias !== repo.alias || !alias && query.get("view") === "deployments") {
     main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
   } else if (route) showRun(repo, route[2]);
@@ -135,15 +165,14 @@ const deploymentsPath = repo => historyPath(repo.alias) + "&view=deployments";
 const runPath = (repo, id) => `/runs/${encodeURIComponent(repo.alias)}/${id}`;
 const endpoint = repo => `/api/repos/${encodeURIComponent(repo.alias)}/runs`;
 const states = {
-  success: ["Passed", "✓"], failure: ["Failed", "×"], error: ["Error", "!"],
-  cancelled: ["Cancelled", "−"], cancelling: ["Cancelling", "…"], stale: ["Stale", "−"],
-  running: ["Running", "▶"], queued: ["Queued", "◷"]
+  success: ["Passed", "check"], failure: ["Failed", "cross"], error: ["Error", "cross"],
+  cancelled: ["Cancelled", "minus"], cancelling: ["Cancelling", "active"], stale: ["Stale", "minus"],
+  running: ["Running", "active"], queued: ["Queued", "waiting"]
 };
 
 function badge(state) {
-  const [text, icon] = states[state] || jobStates[state] || deploymentStates[state] || [state, "·"];
-  return el("span", {class: "badge", "data-state": state},
-    el("span", {"aria-hidden": "true"}, icon), text);
+  const [text, glyph] = states[state] || jobStates[state] || deploymentStates[state] || [state, "minus"];
+  return el("span", {class: "badge", "data-state": state}, icon(glyph), el("span", {}, text));
 }
 
 function duration(ms) {
@@ -244,8 +273,8 @@ function showHistory(repo, onboarding) {
 }
 
 const jobStates = {
-  passed: states.success, failed: states.failure, cached: ["Cached", "↺"],
-  pending: ["Pending", "◷"], blocked: ["Blocked", "−"], skipped: ["Skipped", "−"]
+  passed: states.success, failed: states.failure, cached: ["Cached", "cache"],
+  pending: ["Pending", "waiting"], blocked: ["Blocked", "minus"], skipped: ["Skipped", "minus"]
 };
 const live = phase => ["running", "queued", "cancelling"].includes(phase);
 const jobPath = (repo, id, name) => runPath(repo, id) + "?job=" + encodeURIComponent(name);
@@ -798,9 +827,9 @@ function artifactRow(repo, id, job, record) {
 }
 
 const deploymentStates = {
-  rejected: ["Rejected", "−"], interrupted: ["Never started", "−"],
-  uncertain: ["Needs verification", "!"], unchanged: ["Unchanged", "−"],
-  approval: ["Awaiting approval", "◷"], deployed: ["Deployed", "✓"]
+  rejected: ["Rejected", "minus"], interrupted: ["Never started", "minus"],
+  uncertain: ["Needs verification", "cross"], unchanged: ["Unchanged", "minus"],
+  approval: ["Awaiting approval", "waiting"], deployed: ["Deployed", "check"]
 };
 
 function showDeployments(repo) {

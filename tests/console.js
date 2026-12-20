@@ -197,6 +197,7 @@
         check(!$("#webhook-secret").value, "clear secret");
       }
     } else if (scenario === "history") {
+      check(!$("nav .readonly") && $("nav select").getAttribute("aria-label") === "Repository", "writer workspace");
       check($("nav select").value === "app" && document.querySelectorAll(".run").length === 50, "load first page");
       check($(".run-link").pathname === "/runs/app/101" && !$(".run img"), "escaped title and run link");
       check($(".refs a").href.endsWith("/org/application/pull/12"), "review target");
@@ -258,6 +259,7 @@
       check(operation?.path.endsWith("/cancel") && !$("button.cancel"), "cancel");
     } else if (scenario === "reader" && !$(".deployment")) {
       check($(".pane h2").textContent === "Runner diagnostics" && !$(".actions button"), "reader");
+      check($("nav .readonly").textContent === "Read only" && $("nav button").textContent === "Sign out", "reader workspace");
     } else if (scenario.startsWith("recover-")) {
       const card = $(".environment");
       check(card.textContent.includes("Current deployment unknown") && card.textContent.includes("#8"),
