@@ -257,6 +257,8 @@ struct Run {
     rerun_of: Option<u64>,
     #[serde(default)]
     job: Option<String>,
+    #[serde(default)]
+    failure_stage: Option<String>,
     delivery: Option<String>,
     tag: Option<String>,
     status_sent: bool,
@@ -280,7 +282,7 @@ impl Run {
 
     fn summary(&self) -> Value {
         json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,
-            "job":self.job,"context":self.context(),"rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
+            "failure_stage":self.failure_stage,"job":self.job,"context":self.context(),"rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
     }
 }
 
@@ -340,6 +342,7 @@ impl Ledger {
             tag,
             rerun_of,
             job: None,
+            failure_stage: None,
             phase: Phase::Queued,
             created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             status_sent: false,
@@ -732,11 +735,13 @@ impl Config {
         Ok(())
     }
 
-    fn execute(&self, run: &Run) -> Result<Phase> {
+    fn execute(&self, run: &Run, stage: &mut &'static str) -> Result<Phase> {
+        *stage = "approval";
         if !self.trusted(&run.target)? {
             return Ok(Phase::Stale);
         }
         let repo = self.state.join("mirror.git");
+        *stage = "fetch";
         let fetched = self.fetch(run, &repo)?;
         if fetched != Phase::Success {
             return Ok(fetched);
@@ -744,13 +749,16 @@ impl Config {
         if self.cancelled(run.id)? {
             return Ok(Phase::Cancelled);
         }
+        *stage = "approval";
         if !self.trusted(&run.target)? {
             return Ok(Phase::Stale);
         }
+        *stage = "pending_status";
         ensure!(self.post(run), "cannot publish pending status");
         if self.cancelled(run.id)? {
             return Ok(Phase::Cancelled);
         }
+        *stage = "approval";
         // Publishing can take several attempts. A review dismissed while
         // GitHub was responding must stop execution and close pending.
         ensure!(
@@ -760,7 +768,9 @@ impl Config {
         if self.cancelled(run.id)? {
             return Ok(Phase::Cancelled);
         }
+        *stage = "policy";
         self.check_policy()?;
+        *stage = "runner";
         let scope = run
             .target
             .review
@@ -820,6 +830,7 @@ impl Config {
             for run in &mut q.runs {
                 if matches!(run.phase, Phase::Running | Phase::Cancelling) {
                     run.phase = Phase::Error;
+                    run.failure_stage = Some("interrupted".into());
                 }
                 // Also recover terminal records from ledgers predating
                 // status_pending. Queued cancellations and stale runs never post.
@@ -855,7 +866,8 @@ impl Config {
                 continue;
             };
             if r.phase == Phase::Running {
-                r.phase = match self.execute(&r) {
+                let mut stage = "listener";
+                r.phase = match self.execute(&r, &mut stage) {
                     Ok(p) => p,
                     Err(err) => {
                         eprintln!("GitHub run #{}: {err}", r.id);
@@ -869,6 +881,11 @@ impl Config {
                         r.phase = Phase::Cancelled;
                     }
                     r.status_pending = r.phase != Phase::Stale;
+                    // Persist only fixed categories. Never copy API or process errors
+                    // into the ledger or require parsing the service journal.
+                    if matches!(r.phase, Phase::Error | Phase::Failure | Phase::Stale) {
+                        stored.failure_stage = Some(stage.into());
+                    }
                     stored.phase = r.phase;
                     stored.status_pending = r.status_pending;
                     q.discard_superseded();
@@ -927,6 +944,30 @@ impl Config {
         self.policy_report()
     }
 
+    fn listener_active(&self) -> Result<bool> {
+        let path = self.state.join("serve.lock");
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        // SAFETY: this live descriptor owns the probe lock only until drop.
+        // An existing lock file survives shutdown, only a held lock counts.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(false);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(true)
+        } else {
+            Err(err.into())
+        }
+    }
+
     fn policy_report(&self) -> Result<Value> {
         self.check_policy()?;
         let profile = crate::vm::Profile::load(self.profile_path())
@@ -937,6 +978,7 @@ impl Config {
                 .map_err(|_| anyhow::anyhow!("invalid pinned pipeline"))?;
         }
         let mut report = self.settings();
+        report["listener_active"] = self.listener_active()?.into();
         report["last_ping"] = Value::Null;
         let ledger = self.state.join("runs.json");
         if ledger.try_exists()? {

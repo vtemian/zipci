@@ -261,7 +261,7 @@ approvers=[42]
         env = adapters(root, server.server_port)
         online = cli("check", "--online", environ=env)
         assert online["branch_sha"] == sha and online["online"]
-        assert online["last_ping"] is None
+        assert online["last_ping"] is None and not online["listener_active"]
         endpoint = "https://ci.example.org/github"
         for bad in ["http://ci.example.org/github", "https://me:password@ci.example.org/github",
                     endpoint + "?secret=bad", endpoint + "/.."]:
@@ -282,7 +282,8 @@ approvers=[42]
             send(dict(ping, repository={"full_name": "other/repo"}), 400, "ping")
             assert cli("check")["last_ping"] is None
             send(ping, 204, "ping")
-            assert cli("check")["last_ping"]["hook_id"] == 22
+            health = cli("check")
+            assert health["last_ping"]["hook_id"] == 22 and health["listener_active"]
             send(push, 401, changed=True)
             send(dict(push, repository={"full_name": "other/app"}), 204)
             send(dict(push, ref="refs/heads/feature"), 204)
@@ -312,7 +313,7 @@ approvers=[42]
                 assert "cache hit" in push_log
             assert statuses == [("zipci/push", "pending"), ("zipci/push", "success")]
             send(dict(push, after="b" * 40), 202)
-            phase(2, "stale", sent=False)
+            assert phase(2, "stale", sent=False)["failure_stage"] == "fetch"
             assert cli("show", "--id", 2)["report"] is None
             send(event, 202, review)
             # A PR cannot consume a push cache hit even for the same SHA.
@@ -350,12 +351,13 @@ approvers=[42]
             else:
                 raise AssertionError("cancelled fetch still running")
             phase(7, "cancelled", sent=False)
+        assert not cli("check")["listener_active"]
         with listener() as port:
             send(push, 204)
             assert len(cli("list")["runs"]) == 7
             (root / "outage").touch()
             cli("rerun", "--id", 4)
-            phase(8, "error")
+            assert phase(8, "error")["failure_stage"] == "approval"
             assert statuses[-1] == ("zipci/pull-request", "error")
             assert not (state / "run-8.log").exists()
             (root / "outage").unlink()
@@ -405,6 +407,7 @@ approvers=[42]
         ledger.write_text(json.dumps(saved))
         before = len(statuses)
         with listener() as port:
+            assert phase(11, "error")["failure_stage"] == "interrupted"
             assert not phase(11, "error")["status_pending"]
         assert statuses[before:] == [("zipci/push", "error")]
         assert (root / "fetches").read_bytes() == fetches
@@ -414,7 +417,7 @@ approvers=[42]
             with listener() as port:
                 profile.chmod(0o666)
                 cli("rerun", "--id", 1)
-                phase(12, "error")
+                assert phase(12, "error")["failure_stage"] == "policy"
                 assert not (state / "run-12.log").exists()
                 profile.chmod(0o600)
                 cli("rerun", "--id", 1, "--target", "missing", fail=True)
