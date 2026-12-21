@@ -19,9 +19,21 @@ def private(path, data):
     return path
 
 
-def oauth_only(binary, root, settings):
-    config = private(root / "oauth-server", settings.split("[[tokens]]", 1)[0])
-    with subprocess.Popen([binary, "server", "start", "--config", config],
+def oauth_only(binary, root, settings, viewer=False):
+    standalone = settings.split("[[tokens]]", 1)[0]
+    config = root / "oauth-server"
+    cmd = [binary, "server", "start", "--config", config]
+    if viewer:
+        cmd.append("--viewer-only")
+        readonly = standalone.replace("write=['other']", "read=['other']")
+        for invalid in [settings, standalone, readonly.replace("dispatch=false","dispatch=true"),
+                        readonly.replace("id=42","id=42\nadmin=true")]:
+            private(config, invalid)
+            result = subprocess.run(cmd, capture_output=True, timeout=5)
+            assert result.returncode and b"--viewer-only" in result.stderr
+        standalone = readonly
+    private(config, standalone)
+    with subprocess.Popen(cmd,
                           env=dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"]),
                           stderr=subprocess.PIPE, text=True) as proc:
         try:
@@ -44,13 +56,19 @@ def oauth_only(binary, root, settings):
 
             link = "/runs/other/42?job=%40runner&next=%2F%2Finvalid.example"
             visit("/")
+            if viewer:
+                visit("/api/repos", 401, headers={"Cf-Access-Authenticated-User-Email":"test@example.org"})
+                visit("/api/setup", 404)
+                for path in ["/api/repos/other/runs/42/rerun", "/auth/token", "/github/other"]:
+                    visit(path, 404, method="POST", headers={"X-ZipCI-Request":"1"})
             visit("/api/repos/other/runs/42", 401)
             visit(link, method="HEAD")
             for headers in ({"Purpose": "prefetch"}, {"Sec-Purpose": "prefetch;prerender"},
                             {"Sec-Fetch-Dest": "iframe"}, {"Sec-Fetch-Mode": "cors"},
                             {"Accept": "*/*"}, {"Accept": "application/json, text/html;q=0"},
                             {"Authorization": "Bearer invalid"}):
-                assert not visit(link, headers=headers).getheader("Set-Cookie")
+                status = 401 if viewer and "Authorization" in headers else 200
+                assert not visit(link, status, headers=headers).getheader("Set-Cookie")
 
             challenge = visit(link, 303, headers={"Sec-Fetch-Mode": "navigate", "Sec-Fetch-Dest": "document"})
             location = challenge.getheader("Location")
@@ -76,6 +94,9 @@ def oauth_only(binary, root, settings):
             visit("/runs/studio/1", headers=cookie)
             visit("/api/repos/studio/runs", 404, headers=cookie)
             visit("/api/repos/other/runs", headers=cookie)
+            if viewer:
+                visit("/api/repos/other/runs", 401, headers={**cookie,"Authorization":"Bearer dummy"})
+                visit("/api/repos/other/deployments", 404, method="POST", headers={**cookie,"X-ZipCI-Request":"1"})
             visit("/auth/logout", method="POST", headers={**cookie, "X-ZipCI-Request": "1"})
             visit("/", headers=cookie)
             visit(link, 303, headers=cookie)
@@ -138,6 +159,7 @@ file='{root}/writer'
 write=['studio']
 """)
     oauth_only(binary, root, config.read_text())
+    oauth_only(binary, root, config.read_text(), viewer=True)
     with subprocess.Popen([binary, "server", "start", "--config", config],
                           env=dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"]),
                           stderr=subprocess.PIPE, text=True) as proc:

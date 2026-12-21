@@ -58,7 +58,31 @@ struct Settings {
     environments: Vec<deploy::Environment>,
 }
 
+impl Settings {
+    fn read(path: &std::path::Path) -> Result<Self> {
+        ensure!(
+            private_meta(path)?.is_file(),
+            "expected a private server config"
+        );
+        toml::from_str(&fs::read_to_string(path)?)
+            .map_err(|_| anyhow::anyhow!("invalid server config"))
+    }
+
+    fn check_viewer(&self) -> Result<()> {
+        ensure!(
+            self.dispatch == Some(false)
+                && self.onboarding.is_none()
+                && self.environments.is_empty()
+                && self.tokens.is_empty()
+                && self.github.as_ref().is_some_and(oauth::Settings::read_only),
+            "--viewer-only requires dispatch=false, read-only GitHub grants, no tokens, onboarding or deployments"
+        );
+        Ok(())
+    }
+}
+
 struct Server {
+    viewer_only: bool,
     onboarding_profile: PathBuf,
     onboarding: Option<PathBuf>,
     oauth: Option<Arc<oauth::OAuth>>,
@@ -90,7 +114,10 @@ impl Server {
             .cloned()
             .ok_or(Code::NOT_FOUND)
     }
-    fn load(mut cfg: Settings) -> Result<Self> {
+    fn load(mut cfg: Settings, viewer_only: bool) -> Result<Self> {
+        if viewer_only {
+            cfg.check_viewer()?;
+        }
         if let Some(path) = &cfg.onboarding {
             ensure!(
                 cfg.dispatch != Some(false) && path.is_absolute() && private_meta(path)?.is_dir(),
@@ -182,6 +209,7 @@ impl Server {
             .transpose()?
             .map(Arc::new);
         Ok(Self {
+            viewer_only,
             onboarding_profile: cfg
                 .onboarding_profile
                 .unwrap_or_else(|| crate::onboard::DEFAULT_PROFILE.into()),
@@ -456,8 +484,27 @@ async fn run_page(
     Ok(index().await.into_response())
 }
 
+// Enforce the public viewer boundary at the origin, even without an edge proxy.
+// Access headers never confer a ZipCI session or repository grant.
+async fn viewer(req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    let allowed = match req.method().as_str() {
+        "GET" | "HEAD" => !path.starts_with("/api/setup") && !path.starts_with("/github/"),
+        "POST" => path == "/auth/logout",
+        _ => false,
+    };
+    let status = if !allowed {
+        Code::NOT_FOUND
+    } else if req.headers().contains_key("authorization") {
+        Code::UNAUTHORIZED
+    } else {
+        return next.run(req).await;
+    };
+    (status, [("cache-control", "private, no-store")]).into_response()
+}
+
 fn routes(app: App) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/api/repos", get(projects))
         .route("/api/setup", get(setup::status).post(setup::connect))
         .route("/api/setup/repos", get(setup::list))
@@ -513,27 +560,37 @@ fn routes(app: App) -> Router {
             "/github/{alias}",
             post(dispatch::receive).layer(axum::extract::DefaultBodyLimit::max(25 * 1024 * 1024)),
         )
-        .with_state(app)
+        .with_state(app.clone());
+    if app.viewer_only {
+        router.layer(middleware::from_fn(viewer))
+    } else {
+        router
+    }
 }
 
 pub(crate) fn start(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let usage = "zipci server start [--config FILE]";
-    let path = match args.next().as_deref() {
+    let usage = "zipci server start [--config FILE] [--viewer-only]";
+    let mut path = None;
+    let mut viewer_only = false;
+    while let Some(flag) = args.next() {
+        match flag.as_str() {
+            "--config" if path.is_none() => {
+                path = Some(args.next().ok_or_else(|| anyhow::anyhow!(usage))?)
+            }
+            "--viewer-only" if !viewer_only => viewer_only = true,
+            _ => anyhow::bail!(usage),
+        }
+    }
+    let path = match path {
+        Some(path) => path,
         None if !std::path::Path::new("/etc/zipci/server.toml").try_exists()? => {
             "/srv/zipci/dashboard/server.toml".into()
         }
         None => "/etc/zipci/server.toml".into(),
-        Some("--config") => args.next().ok_or_else(|| anyhow::anyhow!(usage))?,
-        _ => anyhow::bail!(usage),
     };
-    ensure!(
-        args.next().is_none() && private_meta(path.as_ref())?.is_file(),
-        "{usage}"
-    );
-    let cfg: Settings = toml::from_str(&fs::read_to_string(path)?)
-        .map_err(|_| anyhow::anyhow!("invalid server config"))?;
+    let cfg = Settings::read(path.as_ref())?;
     let addr = hook::loopback(&cfg.listen)?;
-    let app = Arc::new(Server::load(cfg)?);
+    let app = Arc::new(Server::load(cfg, viewer_only)?);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?

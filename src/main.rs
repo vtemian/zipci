@@ -1540,7 +1540,7 @@ Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
 
 const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
-  zipci server start [--config FILE]
+  zipci server start [--config FILE] [--viewer-only]
   zipci server setup [--dry-run] [--json]
   zipci server source-disk --output FILE [--group NAME] [--repo DIR] [--rev COMMIT] [--pipeline FILE] [--json]
   zipci server environment --tools python,node [--dry-run] [--json]
