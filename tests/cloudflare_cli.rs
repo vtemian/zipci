@@ -35,9 +35,10 @@ fn plan(cfg: &str, args: &[&str]) -> Output {
 fn plans_remote_and_local_tunnels_with_dashboard_only_access() {
     let aud = "a".repeat(64);
     let id = "550e8400-e29b-41d4-a716-446655440000";
+    let upper = id.to_ascii_uppercase();
     let args = [
         "--tunnel",
-        id,
+        &upper,
         "--access-team",
         "my-team",
         "--access-aud",
@@ -81,6 +82,32 @@ fn plans_remote_and_local_tunnels_with_dashboard_only_access() {
         json!({"ingress":[{"hostname":"ci.example.org",
         "service":"http://127.0.0.1:18744"},{"service":"http_status:404"}]})
     );
+}
+
+#[test]
+fn reports_invalid_origins_and_cloudflared_diagnostics() {
+    use std::os::unix::fs::PermissionsExt;
+    let out = plan(CONFIG, &["--public-app", "app.example.org=0.0.0.0:80"]);
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid --public-app"));
+    let dir = tempfile::tempdir().unwrap();
+    let validator = dir.path().join("cloudflared");
+    let config = dir.path().join("viewer.toml");
+    std::fs::write(&config, CONFIG).unwrap();
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(
+        &validator,
+        "#!/bin/sh\necho 'invalid ingress rule' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&validator, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_zipci"))
+        .env("PATH", dir.path())
+        .args(["server", "cloudflare", "plan", "--validate", "--config"])
+        .arg(config)
+        .output()
+        .unwrap();
+    assert!(!result.status.success() && result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("invalid ingress rule"));
 }
 
 #[test]

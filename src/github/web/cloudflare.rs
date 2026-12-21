@@ -33,7 +33,8 @@ fn route(host: &str, addr: &str, names: &mut BTreeSet<String>) -> Result<(Value,
             && names.insert(host.to_owned()),
         "expected a unique lowercase DNS hostname"
     );
-    let addr = hook::loopback(addr)?;
+    let addr = hook::loopback(addr)
+        .map_err(|_| anyhow::anyhow!("origin for {host} must be a loopback IP:port"))?;
     ensure!(
         addr.port() != 0 && !matches!(addr, SocketAddr::V6(v6) if v6.scope_id() != 0),
         "use a fixed loopback port without a zone ID"
@@ -104,7 +105,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut ingress = vec![rule];
     for app in apps {
         let (host, addr) = app.split_once('=').context("expected HOST=IP:PORT")?;
-        let (rule, origin) = route(host, addr, &mut names)?;
+        let (rule, origin) = route(host, addr, &mut names).context("invalid --public-app")?;
         ensure!(
             origin != listener,
             "cannot publish the viewer as a public app"
@@ -116,6 +117,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut dns = vec![];
     if let Some(id) = tunnel {
         ensure!(tunnel_id(&id), "expected a Tunnel UUID");
+        let id = id.to_ascii_lowercase();
         if json {
             for name in names {
                 dns.push(json!({"type":"CNAME","name":name,"proxied":true,
@@ -132,10 +134,18 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             .arg(config.to_string())
             .output()
             .context("running cloudflared ingress validation")?;
-        ensure!(
-            result.status.success(),
-            "cloudflared rejected the ingress rules"
-        );
+        if !result.status.success() {
+            let reason = if result.stderr.is_empty() {
+                &result.stdout
+            } else {
+                &result.stderr
+            };
+            anyhow::bail!(
+                "cloudflared rejected the ingress rules ({}): {}",
+                result.status,
+                String::from_utf8_lossy(reason).trim()
+            );
+        }
     }
     if json {
         println!(
