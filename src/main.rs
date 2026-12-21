@@ -1541,6 +1541,8 @@ Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
 const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
   zipci server start [--config FILE] [--viewer-only]
+  zipci server cloudflare plan --config FILE [--tunnel UUID] [--access-team SLUG --access-aud AUD]
+      [--public-app HOST=IP:PORT ...] [--validate] [--json]
   zipci server setup [--dry-run] [--json]
   zipci server source-disk --output FILE [--group NAME] [--repo DIR] [--rev COMMIT] [--pipeline FILE] [--json]
   zipci server environment --tools python,node [--dry-run] [--json]
@@ -1576,6 +1578,7 @@ fn cli() -> Result<()> {
         match (client, action.as_str()) {
             (false, "setup") => return provision::run(args),
             (false, "start") => return github::web::start(args),
+            (false, "cloudflare") => return github::web::cloudflare::run(args),
             (false, "results") => return results::run(args),
             (false, "source-disk") => return source_disk::build(args),
             (false, "doctor") => {

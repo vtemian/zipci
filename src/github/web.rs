@@ -1,4 +1,5 @@
 //! Loopback API. Repository aliases are operator-defined, never filesystem paths.
+pub(crate) mod cloudflare;
 mod deploy;
 mod dispatch;
 mod oauth;
