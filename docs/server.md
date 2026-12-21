@@ -34,6 +34,7 @@ Use `dispatch = false`, an HTTPS `public_url`, and GitHub sign-in with read gran
 Omit tokens, onboarding and deployment environments. The server refuses incompatible
 settings before opening the archive. It denies authorization headers, setup, webhooks
 and mutations except sign-out. Keep the dispatch listener and operator API private.
+For a complete example, see [Cloudflare Tunnel with optional Access](cloudflare.md).
 
 Put a TLS reverse proxy in front of the loopback listener. Set top-level `public_url` to the external HTTPS origin without a trailing slash. Open the console through that origin so the browser can send Secure cookies. Preserve the request body and signature headers at `POST /github/ALIAS`. Allow JSON webhook bodies up to 25 MiB. Disable response buffering on log streams ending in `/events` and allow long-lived connections. Avoid logging authorization headers, cookies and OAuth callback query strings.
 
