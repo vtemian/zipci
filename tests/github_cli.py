@@ -28,7 +28,7 @@ def wait_for(predicate):
     raise AssertionError("timed out waiting for the worker")
 
 
-def adapters(root, port):
+def adapters(root, port, *, local_token):
     # No production URL or protocol override. Replace only the command-line
     # transports. All Git operations use a real repository with networking off.
     bin_dir = root / "bin"
@@ -81,7 +81,7 @@ assert args[-1] in (base, "https://api.github.com/app/installations/77/access_to
 config = sys.stdin.buffer.read()
 auth = config.split(b'Authorization: Bearer ', 1)[1].split(b'"', 1)[0].decode()
 assert auth and all(auth not in a for a in args)
-for name in ("token", "admin", "secret"):
+for name in ("token", {local_token!r}, "secret"):
     assert all((root / name).read_text().strip() not in a for a in args)
 # Use the actual curl config parser and HTTP body transport against loopback.
 args[args.index("--proto")+1] = "=http"
@@ -349,7 +349,7 @@ write=["demo"]
     cli("logs", "--id", 42, fail=True)
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        env = adapters(root, server.server_port)
+        env = adapters(root, server.server_port, local_token="admin")
         online = cli("check", "--online", environ=env)
         assert online["branch_sha"] == sha and online["online"]
         assert online["last_ping"] is None and not online["listener_active"]

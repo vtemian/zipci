@@ -108,7 +108,8 @@ write=["demo"]
     with http.server.ThreadingHTTPServer(("127.0.0.1", 0), Api) as fake:
         threading.Thread(target=fake.serve_forever, daemon=True).start()
         with subprocess.Popen([binary, "server", "start", "--config", server],
-                              stderr=subprocess.PIPE, env=adapters(root, fake.server_port)) as proc:
+                              stderr=subprocess.PIPE,
+                              env=adapters(root, fake.server_port, local_token="owner")) as proc:
             try:
                 assert select.select([proc.stderr], [], [], 10)[0]
                 line = proc.stderr.readline()
