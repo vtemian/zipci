@@ -2009,7 +2009,8 @@ fn pipeline_cli(
 }
 fn main() {
     if let Err(e) = cli() {
-        eprintln!("zipci: {e:#}");
+        // A worker can share stderr with its coordinator.
+        let _ = io::stderr().write_all(format!("zipci: {e:#}\n").as_bytes());
         process::exit(1);
     }
 }
