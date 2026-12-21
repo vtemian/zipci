@@ -26,8 +26,16 @@ def oauth_only(binary, root, settings, viewer=False):
     if viewer:
         cmd.append("--viewer-only")
         readonly = standalone.replace("write=['other']", "read=['other']")
-        for invalid in [settings, standalone, readonly.replace("dispatch=false","dispatch=true"),
-                        readonly.replace("id=42","id=42\nadmin=true")]:
+        for invalid in [
+            standalone,
+            settings.replace("write=['other']", "read=['other']"),
+            readonly.replace("dispatch=false", "dispatch=true"),
+            "onboarding='/tmp/setup'\n" + readonly,
+            readonly + "[[environments]]\nrepo='other'\nname='prod'\ncommand='/bin/true'\n",
+            readonly.replace("id=42", "id=42\nadmin=true"),
+            readonly.replace("id=42", "id=42\ndeploy=['other']"),
+            readonly.replace("id=42", "id=42\napprove=['other']"),
+        ]:
             private(config, invalid)
             result = subprocess.run(cmd, capture_output=True, timeout=5)
             assert result.returncode and b"--viewer-only" in result.stderr
