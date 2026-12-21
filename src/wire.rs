@@ -10,7 +10,7 @@ use std::{
 
 pub const VERSION: u32 = 1;
 pub const PORT: u32 = 5252;
-const MAX_HEADER: usize = 8 * 1024 * 1024;
+pub(crate) const MAX_HEADER: usize = 8 * 1024 * 1024;
 const MAX_FILES: usize = 100_000;
 pub(crate) const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const LOG_LIMIT: u64 = 256 * 1024;
@@ -30,6 +30,33 @@ pub struct Request {
 pub struct Reply {
     pub code: i32,
     pub log: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub failed_outputs: bool,
+}
+
+impl Reply {
+    pub fn receive_outputs(
+        &self,
+        input: &mut impl Read,
+        out: &Path,
+        requested: bool,
+        keys: Option<&crate::secrets::Values>,
+    ) -> Result<()> {
+        ensure!(
+            !self.failed_outputs || (requested && self.code != 0),
+            "unexpected failed outputs"
+        );
+        if self.code == 0 || self.failed_outputs {
+            receive_checked(input, out, keys)?;
+        }
+        Ok(())
+    }
+}
+
+// Diagnostics are best effort. Unsafe or oversized files must not replace
+// the command's original failure with a transfer error.
+pub fn diagnostic_files(out: &Path) -> bool {
+    scan(out).is_ok_and(|entries| !entries.is_empty() && send(&mut io::sink(), &entries).is_ok())
 }
 
 pub fn send<W: Write + ?Sized, T: Serialize>(out: &mut W, value: &T) -> Result<()> {
@@ -94,12 +121,32 @@ pub fn reader_to_file<R: Read>(input: &mut R, path: &Path, e: &Entry) -> Result<
     }))?;
     Ok(())
 }
+#[cfg(test)]
 pub fn receive_files<R: Read>(input: &mut R, root: &Path) -> Result<()> {
+    receive_checked(input, root, None)
+}
+
+fn receive_checked(
+    input: &mut impl Read,
+    root: &Path,
+    keys: Option<&crate::secrets::Values>,
+) -> Result<()> {
     let entries: Vec<Entry> = recv(input)?;
+    if let Some(keys) = keys {
+        ensure!(
+            entries.iter().all(|e| keys.allows(&e.path)),
+            "protected artifact path rejected"
+        );
+    }
     validate_entries(&entries)?;
     crate::benchmark::received(&entries);
     for e in entries {
-        reader_to_file(input, &root.join(&e.path), &e)?;
+        let path = root.join(&e.path);
+        if let Some(keys) = keys {
+            reader_to_file(&mut keys.checked(input), &path, &e)?;
+        } else {
+            reader_to_file(input, &path, &e)?;
+        }
     }
     Ok(())
 }
@@ -202,8 +249,11 @@ pub fn copy_tree_cache(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 pub fn limit_log(path: PathBuf) -> Result<String> {
+    read_log(File::open(path)?)
+}
+pub fn read_log(file: File) -> Result<String> {
     let mut buf = vec![];
-    File::open(path)?.take(LOG_LIMIT).read_to_end(&mut buf)?;
+    file.take(LOG_LIMIT).read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 

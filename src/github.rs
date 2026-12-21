@@ -1,14 +1,24 @@
 //! GitHub is a trigger and status sink. A delivery never supplies a remote,
 //! host command, worker, credential, pipeline path or cache namespace.
+mod archive;
+mod auth;
+mod checks;
 mod connect;
+mod delivery;
+mod execution;
 mod init;
+pub(crate) mod jobs;
+pub(crate) mod logs;
+mod record;
+mod retention;
+pub(crate) mod web;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     env,
     fs::{self, File},
     io::{Read, Write},
@@ -24,40 +34,57 @@ use std::{
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 const HELP: &str =
-    "zipci server github <init|check|connect|serve|list|show|logs|cancel|rerun> --config FILE [--id ID] [--json]
+    "zipci server github <init|check|connect|serve|list|history|show|logs|cancel|rerun> --config FILE [--id ID] [--json]
 Use init --help for noninteractive setup and preview.
 Use connect --url https://HOST/github [--admin-token-file FILE] [--dry-run]
 to register a webhook. Apply requires a separate private Webhooks write token.
 Use check for offline validation and the latest signed ping. Add --online to
-verify GitHub API repository access and the configured branch over SSH.
-Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
+verify GitHub API repository access and the configured branch using the configured Git transport.
+zipci server github record --config FILE (--recover | --sha SHA -- COMMAND [ARG...])
+Use a private TOML file with repo, branch, listen and state. For local recording set
+record_only=true. For dispatch add secret_file and token_file.
+For App authentication replace token_file with checks_app_id, installation_id and app_private_key_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
-the configured branch. PRs require same-repo code and explicit approval of the SHA.
-Use list to find run IDs. Show, logs, cancel and rerun use --id.
-Show includes completed job results. Use rerun --target JOB to select one reported
-job and its dependencies. Reruns preserve the selection and recheck trust.";
+the configured branch. PRs require same-repo code and a trusted review or explicit trusted_pr_authors opt-in.
+Logs accept --job NAME and --follow. History accepts --before ID or --id ID. Show, logs, cancel and rerun use --id. Use rerun --target JOB to select a reported job and its dependencies. Reruns check trust again. Use rerun --failed to reuse verified successes.";
 const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
 
-#[derive(Deserialize, Serialize, PartialEq)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
+    #[serde(skip)]
+    details_base: Option<String>,
     repo: String,
     branch: String,
     listen: String,
     state: PathBuf,
-    secret_file: PathBuf,
-    token_file: PathBuf,
+    #[serde(default)]
+    record_only: bool,
+    secret_file: Option<PathBuf>,
+    #[serde(default)]
+    https_fetch: bool,
+    #[serde(default)]
+    execution: execution::Policy,
+    token_file: Option<PathBuf>,
+    app_private_key_file: Option<PathBuf>,
+    installation_id: Option<u64>,
+    #[serde(skip)]
+    installation_token: auth::Cache,
+    checks_app_id: Option<u64>,
     profile: Option<PathBuf>,
     pipeline: Option<PathBuf>,
     jobs: Option<usize>,
+    retention_attempts: Option<u16>,
     #[serde(default)]
     approvers: Vec<u64>,
+    #[serde(default)]
+    trusted_pr_authors: Vec<u64>,
 }
 
 fn private_meta(path: &Path) -> Result<fs::Metadata> {
@@ -72,7 +99,31 @@ fn private_meta(path: &Path) -> Result<fs::Metadata> {
 }
 
 impl Config {
-    fn load(path: &Path) -> Result<Self> {
+    fn validate_target(repo: &str, branch: &str) -> Result<()> {
+        let valid = |s: &str| {
+            !matches!(s, "" | "." | "..")
+                && s.len() <= 100
+                && s.bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        };
+        ensure!(
+            repo.split_once('/')
+                .is_some_and(|(o, r)| valid(o) && valid(r)),
+            "expected OWNER/REPO"
+        );
+        ensure!(
+            !branch.starts_with('-')
+                && branch.split('/').all(valid)
+                && git()
+                    .args(["check-ref-format", &format!("refs/heads/{branch}")])
+                    .status()?
+                    .success(),
+            "invalid branch"
+        );
+        Ok(())
+    }
+
+    fn read(path: &Path) -> Result<Self> {
         ensure!(
             private_meta(path)?.is_file(),
             "expected a regular config file"
@@ -83,39 +134,44 @@ impl Config {
         Ok(cfg)
     }
 
+    fn load(path: &Path) -> Result<Self> {
+        let cfg = Self::read(path)?;
+        cfg.ensure_state()?;
+        Ok(cfg)
+    }
+
     fn validate(&self) -> Result<()> {
-        let valid = |s: &str| {
-            !matches!(s, "" | "." | "..")
-                && s.len() <= 100
-                && s.bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
-        };
-        ensure!(
-            self.repo
-                .split_once('/')
-                .is_some_and(|(o, r)| valid(o) && valid(r)),
-            "expected OWNER/REPO"
-        );
-        ensure!(
-            !self.branch.starts_with('-')
-                && self.branch.split('/').all(valid)
-                && git()
-                    .args(["check-ref-format", &format!("refs/heads/{}", self.branch)])
-                    .status()?
-                    .success(),
-            "invalid branch"
-        );
+        Self::validate_target(&self.repo, &self.branch)?;
+        ensure!(self.checks_app_id != Some(0), "invalid checks_app_id");
         hook::loopback(&self.listen)?;
         ensure!(
             (1..=64).contains(&self.jobs.unwrap_or(2)),
             "jobs must be 1..64"
         );
         ensure!(
-            self.approvers.iter().all(|&id| id > 0),
-            "invalid approver ID"
+            self.approvers
+                .iter()
+                .chain(&self.trusted_pr_authors)
+                .all(|&id| id > 0),
+            "invalid trusted GitHub user ID"
         );
-        for file in [&self.state, &self.secret_file, &self.token_file]
-            .into_iter()
+        if self.record_only {
+            ensure!(
+                self.secret_file.is_none()
+                    && self.token_file.is_none()
+                    && self.app_private_key_file.is_none()
+                    && self.installation_id.is_none()
+                    && self.checks_app_id.is_none(),
+                "omit GitHub credentials for record_only state"
+            );
+        } else {
+            ensure!(self.secret_file.is_some(), "missing secret_file");
+            self.validate_auth()?;
+        }
+        for file in std::iter::once(&self.state)
+            .chain(self.secret_file.iter())
+            .chain(self.token_file.iter())
+            .chain(self.app_private_key_file.iter())
             .chain(self.profile.iter())
             .chain(self.pipeline.iter())
         {
@@ -124,6 +180,7 @@ impl Config {
                 "use absolute paths in the GitHub config"
             );
         }
+        self.execution.validate()?;
         if self.state.try_exists()? {
             ensure!(
                 private_meta(&self.state)?.is_dir(),
@@ -141,7 +198,8 @@ impl Config {
             private_meta(&self.state)?.is_dir(),
             "expected a private state directory"
         );
-        Ok(())
+        // Repair a crash between replacing the dispatch ledger and indexing it.
+        self.update(|q| archive::record(&self.state, q))
     }
 
     fn pr_matches(&self, pr: &Value, n: u64, sha: &str) -> bool {
@@ -177,6 +235,35 @@ impl Config {
                     review: None,
                 }
             }
+            "pull_request"
+                if !self.trusted_pr_authors.is_empty()
+                    && matches!(v["action"].as_str(), Some("opened" | "synchronize")) =>
+            {
+                let pr = &v["pull_request"];
+                let Some(author) = pr["user"]["id"].as_u64() else {
+                    return Ok(None);
+                };
+                let Some(number) = pr["number"].as_u64() else {
+                    return Ok(None);
+                };
+                let sha = pr["head"]["sha"].as_str().context("missing head")?;
+                if number == 0
+                    || !self.trusted_pr_authors.contains(&author)
+                    || v["sender"]["id"] != author
+                    || !self.pr_matches(pr, number, sha)
+                    || (v["action"] == "synchronize" && v["after"] != sha)
+                {
+                    return Ok(None);
+                }
+                Target {
+                    sha: sha.into(),
+                    review: Some(Review {
+                        number,
+                        id: None,
+                        author: Some(author),
+                    }),
+                }
+            }
             "pull_request_review" if v["action"] == "submitted" && !self.approvers.is_empty() => {
                 let pr = &v["pull_request"];
                 let n = pr["number"]
@@ -193,7 +280,11 @@ impl Config {
                 }
                 Target {
                     sha: sha.into(),
-                    review: Some(Review { number: n, id }),
+                    review: Some(Review {
+                        number: n,
+                        id: Some(id),
+                        author: None,
+                    }),
                 }
             }
             _ => return Ok(None),
@@ -214,7 +305,10 @@ impl Config {
 #[derive(Clone, Serialize, Deserialize)]
 struct Review {
     number: u64,
-    id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    id: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    author: Option<u64>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 struct Target {
@@ -254,6 +348,16 @@ struct Run {
     target: Target,
     phase: Phase,
     created: u64,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    started: Option<u64>,
+    #[serde(default)]
+    finished: Option<u64>,
+    #[serde(default)]
+    attempt: u64,
+    #[serde(default)]
+    failed_only: bool,
     rerun_of: Option<u64>,
     #[serde(default)]
     job: Option<String>,
@@ -261,6 +365,8 @@ struct Run {
     failure_stage: Option<String>,
     delivery: Option<String>,
     tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    check: Option<checks::Check>,
     status_sent: bool,
     #[serde(default)]
     status_pending: bool,
@@ -281,8 +387,11 @@ impl Run {
     }
 
     fn summary(&self) -> Value {
-        json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,
-            "failure_stage":self.failure_stage,"job":self.job,"context":self.context(),"rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
+        json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,"title":self.title,
+            "failure_stage":self.failure_stage,"job":self.job,"context":self.context(),
+            "check_run_id": self.check.as_ref().and_then(|c|c.id),
+            "failed_only":self.failed_only,"started":self.started,"finished":self.finished,"attempt":self.attempt.max(1),
+            "rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
     }
 }
 
@@ -296,17 +405,28 @@ struct Ping {
 struct Ledger {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_ping: Option<Ping>,
+    #[serde(default)]
+    record_only: bool,
     repo: String,
     branch: String,
     runs: Vec<Run>,
 }
 impl Ledger {
+    fn seen(&self, id: &str, digest: &str) -> bool {
+        self.runs
+            .iter()
+            .any(|r| r.delivery.as_deref() == Some(id) || r.tag.as_deref() == Some(digest))
+    }
+
     // A GitHub status belongs to a SHA and context, not a local run ID.
     // Once a newer run writes this context, never replay its predecessor.
     fn discard_superseded(&mut self) {
         let mut seen = BTreeSet::new();
         for r in self.runs.iter_mut().rev() {
-            if (r.status_pending || r.status_sent) && !seen.insert((&r.target.sha, r.context())) {
+            if r.check.is_none()
+                && (r.status_pending || r.status_sent)
+                && !seen.insert((&r.target.sha, r.context()))
+            {
                 r.status_pending = false;
             }
         }
@@ -344,7 +464,15 @@ impl Ledger {
             job: None,
             failure_stage: None,
             phase: Phase::Queued,
-            created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+            created: archive::now()?,
+            title: None,
+            started: None,
+            failed_only: false,
+            finished: None,
+            attempt: archive::attempt(
+                rerun_of.and_then(|id| self.runs.iter().find(|r| r.id == id)),
+            ),
+            check: None,
             status_sent: false,
             status_pending: false,
         });
@@ -392,6 +520,63 @@ impl Config {
         Ok(report)
     }
 
+    fn control(&self, id: u64, rerun: bool, failed_only: bool) -> Result<Run> {
+        self.control_target(id, rerun, failed_only, None)
+    }
+
+    fn control_target(
+        &self,
+        id: u64,
+        rerun: bool,
+        failed_only: bool,
+        job: Option<String>,
+    ) -> Result<Run> {
+        ensure!(
+            !(failed_only && job.is_some()),
+            "choose --failed or --target"
+        );
+        ensure!(!self.record_only, "local recordings are read-only");
+        self.update(|q| {
+            if rerun {
+                // Older attempts can outlive the dispatch ledger. The worker
+                // still rechecks the head and approval for the original SHA.
+                let saved = archive::detail(&self.state, id)?;
+                let phase: Phase = serde_json::from_value(saved["phase"].clone())?;
+                ensure!(!phase.active(), "cannot rerun an active job");
+                if failed_only {
+                    ensure!(
+                        saved["jobs"]
+                            .as_array()
+                            .is_some_and(|jobs| jobs.iter().any(|j| j["status"] == "failed")),
+                        "no failed job to retry"
+                    );
+                }
+                if let Some(name) = &job {
+                    ensure!(
+                        self.report(q.get(id)?)?["jobs"].get(name).is_some(),
+                        "target missing from original job report"
+                    );
+                }
+                let selected: Option<String> = serde_json::from_value(saved["job"].clone())?;
+                let target = serde_json::from_value(saved["target"].clone())?;
+                let next = q.add(target, None, None, Some(id))?;
+                let r = q.get(next)?;
+                r.attempt = saved["attempt"].as_u64().unwrap_or(1).saturating_add(1);
+                r.failed_only = failed_only;
+                r.job = job.or(selected);
+                return Ok(r.clone());
+            }
+            ensure!(!failed_only, "cancel takes no retry option");
+            let run = q.get(id)?;
+            run.phase = match run.phase {
+                Phase::Queued => Phase::Cancelled,
+                Phase::Running | Phase::Cancelling => Phase::Cancelling,
+                _ => bail!("run already finished"),
+            };
+            Ok(run.clone())
+        })
+    }
+
     fn log(&self, id: u64) -> PathBuf {
         self.state.join(format!("run-{id}.log"))
     }
@@ -402,6 +587,7 @@ impl Config {
             serde_json::from_slice(&fs::read(&file)?)?
         } else {
             Ledger {
+                record_only: self.record_only,
                 repo: self.repo.clone(),
                 branch: self.branch.clone(),
                 last_ping: None,
@@ -412,17 +598,24 @@ impl Config {
             ledger.repo == self.repo && ledger.branch == self.branch,
             "use separate state for each repository and branch"
         );
+        ensure!(
+            ledger.record_only == self.record_only,
+            "use separate state for local recordings and GitHub dispatch"
+        );
         let before = serde_json::to_vec(&ledger)?;
+        let active: BTreeSet<_> = ledger
+            .runs
+            .iter()
+            .filter(|r| r.phase.active())
+            .map(|r| r.id)
+            .collect();
         let result = change(&mut ledger)?;
-        let mut retired = vec![];
-        while ledger.runs.len() > HISTORY {
-            let i = ledger
-                .runs
-                .iter()
-                .position(|r| !r.phase.active())
-                .context("queue full")?;
-            retired.push(ledger.runs.remove(i).id);
+        for r in &mut ledger.runs {
+            if !r.phase.active() && active.contains(&r.id) {
+                r.finished = Some(archive::now()?);
+            }
         }
+        let retired = ledger.retire()?;
         let bytes = serde_json::to_vec(&ledger)?;
         if before != bytes || !file.exists() {
             let mut tmp = tempfile::NamedTempFile::new_in(&self.state)?;
@@ -430,6 +623,7 @@ impl Config {
             tmp.as_file().sync_all()?;
             tmp.persist(file)?;
             File::open(&self.state)?.sync_all()?;
+            archive::record(&self.state, &ledger)?;
             for id in retired {
                 let _ = fs::remove_file(self.log(id));
                 let _ = fs::remove_file(self.report_path(id));
@@ -452,23 +646,34 @@ impl Config {
                 .update(|q| {
                     q.last_ping = Some(Ping {
                         hook_id,
-                        received_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                        received_at: archive::now()?,
                     });
                     Ok(204)
                 })
                 .unwrap_or(503);
+        }
+        let digest = format!("{:x}", Sha256::digest(tag));
+        if event == "check_run" {
+            return checks::rerequest(self, id, digest, body);
         }
         let target = match self.event(event, body) {
             Ok(Some(t)) => t,
             Ok(None) => return 204,
             Err(_) => return 400,
         };
-        let digest = format!("{:x}", Sha256::digest(tag));
         self.update(|q| {
-            if q.runs
-                .iter()
-                .any(|r| r.delivery.as_deref() == Some(id) || r.tag.as_deref() == Some(&digest))
-            {
+            // The same PR head can arrive via multiple webhook deliveries.
+            // Retrying that revision requires an explicit control action.
+            let repeat = target.review.as_ref().is_some_and(|pr| {
+                pr.author.is_some()
+                    && q.runs.iter().any(|r| {
+                        r.target.sha == target.sha
+                            && r.target.review.as_ref().is_some_and(|prior| {
+                                prior.number == pr.number && prior.author == pr.author
+                            })
+                    })
+            });
+            if repeat || q.seen(id, &digest) {
                 return Ok(204);
             }
             q.add(target, Some(id.into()), Some(digest), None)?;
@@ -518,23 +723,44 @@ fn token(path: &Path) -> Result<String> {
     );
     let s = String::from_utf8(hook::read_secret(path)?)
         .map_err(|_| anyhow::anyhow!("invalid GitHub token"))?;
-    ensure!(
-        s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)),
-        "invalid GitHub token"
-    );
+    auth::validate_token(&s)?;
     Ok(s)
 }
 
 impl Config {
     fn api(&self, path: &str, payload: Option<&Value>) -> Result<Value> {
-        self.api_as(&token(&self.token_file)?, path, payload)
+        self.github(
+            if payload.is_some() { "POST" } else { "GET" },
+            path,
+            payload,
+        )
     }
 
     fn api_as(&self, auth: &str, path: &str, payload: Option<&Value>) -> Result<Value> {
+        Self::request(
+            if payload.is_some() { "POST" } else { "GET" },
+            &format!("repos/{}/{path}", self.repo),
+            payload,
+            auth,
+        )
+    }
+
+    fn github(&self, method: &str, path: &str, payload: Option<&Value>) -> Result<Value> {
+        let auth = self.api_token()?;
+        Self::request(
+            method,
+            &format!("repos/{}/{path}", self.repo),
+            payload,
+            &auth,
+        )
+    }
+
+    fn request(method: &str, path: &str, payload: Option<&Value>, auth: &str) -> Result<Value> {
         let mut cmd = command("curl");
         cmd.args([
             "--disable",
+            "--request",
+            method,
             "--silent",
             "--proto",
             "=https",
@@ -559,10 +785,7 @@ impl Config {
             input.push_str(&format!("data-binary = {}\n", json!(data.to_string())));
         }
         let mut child = cmd
-            .arg(
-                format!("https://api.github.com/repos/{}/{}", self.repo, path)
-                    .trim_end_matches('/'),
-            )
+            .arg(format!("https://api.github.com/{path}").trim_end_matches('/'))
             .stderr(Stdio::null())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -577,11 +800,11 @@ impl Config {
             .rsplit_once('\n')
             .context("missing GitHub response status")?;
         ensure!(
-            status == if payload.is_some() { "201" } else { "200" },
+            status == if method == "POST" { "201" } else { "200" },
             "GitHub request failed (HTTP {})",
             status.parse::<u16>().unwrap_or_default()
         );
-        if path.starts_with("statuses/") {
+        if path.split('/').nth(3) == Some("statuses") && method == "POST" {
             Ok(Value::Null)
         } else {
             Ok(serde_json::from_str(body)?)
@@ -589,13 +812,19 @@ impl Config {
     }
 
     fn post(&self, r: &Run) -> bool {
-        let payload = json!({"context":r.context(),"state":r.phase.github(),
+        let mut payload = json!({"context":r.context(),"state":r.phase.github(),
             "description":format!("ZipCI run #{}: {:?}",r.id,r.phase)});
+        if let Some(base) = &self.details_base {
+            payload["target_url"] = format!("{base}/{}", r.id).into();
+        }
         for i in 0..3 {
-            if self
-                .api(&format!("statuses/{}", r.target.sha), Some(&payload))
-                .is_ok()
-            {
+            let sent = if r.check.is_some() {
+                checks::publish(self, r)
+            } else {
+                self.api(&format!("statuses/{}", r.target.sha), Some(&payload))
+                    .map(|_| ())
+            };
+            if sent.is_ok() {
                 return true;
             }
             if STOP.load(Ordering::Relaxed) {
@@ -617,8 +846,16 @@ impl Config {
         if !self.pr_matches(&current, pr.number, &target.sha) {
             return Ok(false);
         }
-        let review = self.api(&format!("pulls/{}/reviews/{}", pr.number, pr.id), None)?;
-        Ok(self.approved(&review, pr.id, &target.sha))
+        match (pr.id, pr.author) {
+            (Some(id), None) => {
+                let review = self.api(&format!("pulls/{}/reviews/{id}", pr.number), None)?;
+                Ok(self.approved(&review, id, &target.sha))
+            }
+            (None, Some(author)) => {
+                Ok(self.trusted_pr_authors.contains(&author) && current["user"]["id"] == author)
+            }
+            _ => Ok(false),
+        }
     }
 
     fn cancelled(&self, id: u64) -> Result<bool> {
@@ -664,6 +901,25 @@ impl Config {
         }
     }
 
+    fn git_remote(&self) -> Result<(Command, String)> {
+        if self.https_fetch {
+            let mut fetch = git();
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let auth = STANDARD.encode(format!("x-access-token:{}", self.api_token()?));
+            // Scoped to this fetch. Never put credentials in the URL, process
+            // arguments, mirror config or a job, and never follow a rename.
+            fetch
+                .args(["-c", "http.followRedirects=false"])
+                .env("GIT_ALLOW_PROTOCOL", "https")
+                .env("GIT_CONFIG_COUNT", "1")
+                .env("GIT_CONFIG_KEY_0", "http.https://github.com/.extraHeader")
+                .env("GIT_CONFIG_VALUE_0", format!("Authorization: Basic {auth}"));
+            Ok((fetch, format!("https://github.com/{}.git", self.repo)))
+        } else {
+            Ok((git_ssh(), format!("git@github.com:{}.git", self.repo)))
+        }
+    }
+
     fn fetch(&self, r: &Run, repo: &Path) -> Result<Phase> {
         if !repo.exists() {
             ensure!(
@@ -679,7 +935,7 @@ impl Config {
             Some(pr) => format!("refs/pull/{}/head", pr.number),
             None => format!("refs/heads/{}", self.branch),
         };
-        let mut fetch = git_ssh();
+        let (mut fetch, url) = self.git_remote()?;
         fetch
             .arg("-C")
             .arg(repo)
@@ -688,7 +944,7 @@ impl Config {
                 "--no-tags",
                 "--no-recurse-submodules",
                 "--no-write-fetch-head",
-                &format!("git@github.com:{}.git", self.repo),
+                &url,
                 &format!("+{reference}:refs/zipci/incoming"),
             ])
             .stdout(Stdio::null())
@@ -753,6 +1009,28 @@ impl Config {
         if !self.trusted(&run.target)? {
             return Ok(Phase::Stale);
         }
+        let subject = git()
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "show",
+                "-s",
+                "--no-show-signature",
+                "--format=%s",
+                &run.target.sha,
+            ])
+            .output()?;
+        if subject.status.success() {
+            let title = String::from_utf8_lossy(&subject.stdout)
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(200)
+                .collect();
+            self.update(|q| {
+                q.get(run.id)?.title = Some(title);
+                Ok(())
+            })?;
+        }
         *stage = "pending_status";
         ensure!(self.post(run), "cannot publish pending status");
         if self.cancelled(run.id)? {
@@ -787,35 +1065,65 @@ impl Config {
             .arg("--state")
             .arg(self.state.join("caches").join(scope))
             .arg("--report")
-            .arg(self.report_path(run.id))
-            .arg("--jobs")
-            .arg(self.jobs.unwrap_or(2).to_string());
+            .arg(self.report_path(run.id));
+        self.execution
+            .apply(&mut cmd, run.target.review.is_none())?;
+        if let Some(jobs) = self.jobs {
+            cmd.arg("--jobs").arg(jobs.to_string());
+        }
         if let Some(name) = &run.job {
             cmd.arg("--target").arg(name);
         }
         if let Some(p) = &self.pipeline {
             cmd.arg("--pipeline").arg(p);
         }
+        self.capture(run.id, cmd, |cmd| {
+            self.supervise(run.id, cmd, Duration::from_secs(24 * 3600))
+        })
+    }
+
+    fn capture<T>(
+        &self,
+        run_id: u64,
+        mut cmd: Command,
+        execute: impl FnOnce(&mut Command) -> Result<T>,
+    ) -> Result<T> {
+        cmd.env("ZIPCI_LIVE", "1")
+            .env("ZIPCI_FAILED_OUTPUTS", "1")
+            .env("ZIPCI_RUN_STATE", &self.state)
+            .env("ZIPCI_RUN_ID", run_id.to_string());
         let mut log = File::options()
             .create_new(true)
             .write(true)
             .mode(0o600)
-            .open(self.log(run.id))?;
+            .open(self.log(run_id))?;
         let (mut output, writer) = std::os::unix::net::UnixStream::pair()?;
         let fd: std::os::fd::OwnedFd = writer.into();
         cmd.stdout(Stdio::from(fd.try_clone()?))
             .stderr(Stdio::from(fd));
-        let capture = thread::spawn(move || -> std::io::Result<()> {
-            std::io::copy(
-                &mut Read::by_ref(&mut output).take(MAX_LOG as u64),
-                &mut log,
-            )?;
-            if std::io::copy(&mut output, &mut std::io::sink())? > 0 {
-                writeln!(log, "\n[log truncated]")?;
+        let state = self.state.clone();
+        let capture = thread::spawn(move || -> Result<()> {
+            let mut buffer = [0; 16384];
+            let mut left = MAX_LOG;
+            let mut truncated = false;
+            loop {
+                let read = output.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                let bytes = &buffer[..read];
+                logs::append(&state, run_id, "@runner", &String::from_utf8_lossy(bytes))?;
+                let take = left.min(read);
+                log.write_all(&bytes[..take])?;
+                left -= take;
+                if take < read && !truncated {
+                    writeln!(log, "\n[log truncated]")?;
+                    truncated = true;
+                }
             }
             Ok(())
         });
-        let result = self.supervise(run.id, &mut cmd, Duration::from_secs(24 * 3600));
+        let result = execute(&mut cmd);
         drop(cmd);
         capture
             .join()
@@ -843,22 +1151,13 @@ impl Config {
             q.discard_superseded();
             Ok(())
         })?;
-        let mut delayed = BTreeMap::new();
+        let mut schedule = delivery::Schedule::default();
+        let mut maintenance = Instant::now() + Duration::from_secs(5);
         while !STOP.load(Ordering::Relaxed) {
-            let now = Instant::now();
-            delayed.retain(|_, until| now < *until);
-            let item = self.update(|q| {
-                if let Some(r) = q.runs.iter_mut().find(|r| r.phase == Phase::Queued) {
-                    r.phase = Phase::Running;
-                    return Ok(Some(r.clone()));
-                }
-                // Prefer queued work. Retry only statuses, never the job.
-                Ok(q.runs
-                    .iter()
-                    .rev()
-                    .find(|r| r.status_pending && !delayed.contains_key(&r.id))
-                    .cloned())
-            })?;
+            if Instant::now() >= maintenance {
+                maintenance = retention::tick(self);
+            }
+            let item = self.update(|q| schedule.pick(q, self.checks_app_id))?;
             let Some(mut r) = item else {
                 // Webhook acceptance unparks this thread immediately. Local
                 // reruns arrive through the ledger from a separate process.
@@ -891,22 +1190,20 @@ impl Config {
                     q.discard_superseded();
                     Ok(())
                 })?;
+                maintenance = Instant::now();
             }
             if !r.status_pending {
                 continue;
             }
             if self.post(&r) {
                 self.update(|q| {
-                    // Local rerun/cancel traffic can retire terminal records
-                    // while a request is in flight.
-                    if let Some(stored) = q.runs.iter_mut().find(|run| run.id == r.id) {
-                        stored.status_sent = true;
-                        stored.status_pending = false;
-                    }
+                    let stored = q.get(r.id)?;
+                    stored.status_sent = true;
+                    stored.status_pending = false;
                     Ok(())
                 })?;
             } else {
-                delayed.insert(r.id, Instant::now() + Duration::from_secs(60));
+                schedule.defer(r.id);
             }
         }
         Ok(())
@@ -918,14 +1215,19 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 impl Config {
-    fn credentials(&self) -> Result<Vec<u8>> {
+    fn webhook_key(&self) -> Result<Vec<u8>> {
+        let file = self
+            .secret_file
+            .as_ref()
+            .context("set dispatch=false for local recordings")?;
+        self.check_policy()?;
         ensure!(
-            private_meta(&self.secret_file)?.is_file(),
+            private_meta(file)?.is_file(),
             "expected a private secret file"
         );
-        let secret = hook::read_secret(&self.secret_file)?;
+        let secret = hook::read_secret(file)?;
         ensure!(
-            secret.len() >= 32 && secret != token(&self.token_file)?.as_bytes(),
+            secret.len() >= 32 && self.independent(&secret)?,
             "use an independent webhook secret of at least 32 bytes"
         );
         Ok(secret)
@@ -936,11 +1238,17 @@ impl Config {
         if !self.approvers.is_empty() {
             events.push("pull_request_review");
         }
+        if !self.trusted_pr_authors.is_empty() {
+            events.push("pull_request");
+        }
+        if self.checks_app_id.is_some() {
+            events.push("check_run");
+        }
         events
     }
 
     fn check(&self) -> Result<Value> {
-        self.credentials()?;
+        self.webhook_key()?;
         self.policy_report()
     }
 
@@ -987,6 +1295,10 @@ impl Config {
                 q.repo == self.repo && q.branch == self.branch,
                 "use separate state for each repository and branch"
             );
+            ensure!(
+                q.record_only == self.record_only,
+                "use separate state for local recordings and GitHub dispatch"
+            );
             report["last_ping"] = json!(q.last_ping);
         }
         report["profile_id"] = profile.id.into();
@@ -1005,8 +1317,7 @@ impl Config {
         let _owner = lock(&self.state.join("serve.lock"), true)
             .context("another GitHub listener owns this state")?;
         self.update(|_| Ok(()))?;
-        self.check_policy()?;
-        let secret = self.credentials()?;
+        let secret = self.webhook_key()?;
         let listener = TcpListener::bind(hook::loopback(&self.listen)?)?;
         listener.set_nonblocking(true)?;
         // SAFETY: this process only serves this listener. The C handler just
@@ -1022,7 +1333,13 @@ impl Config {
             .spawn(move || runner.worker())?;
         let wake = worker.thread().clone();
         let rx = hook::Receiver::new(
-            &["push", "pull_request_review", "ping"],
+            &[
+                "ping",
+                "push",
+                "pull_request",
+                "pull_request_review",
+                "check_run",
+            ],
             secret,
             move |event, id, tag, body| {
                 let code = cfg.enqueue(event, id, tag, body);
@@ -1073,9 +1390,15 @@ fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> 
     let mut admin = None;
     let mut dry = false;
     let mut online = false;
+    if !client && action == "record" {
+        return record::run(args);
+    }
     let mut config = None;
     let mut id = None;
+    let mut before = None;
     let mut job = None;
+    let mut follow = false;
+    let mut failed_only = false;
     let mut structured = false;
     let mut help = matches!(action.as_str(), "" | "-h" | "--help");
     while let Some(a) = args.next() {
@@ -1107,6 +1430,18 @@ fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> 
                         .context("--target requires a job name")?,
                 );
             }
+            "--failed" if !client && action == "rerun" && !failed_only => failed_only = true,
+            "--job" if !client && action == "logs" && job.is_none() => {
+                job = Some(args.next().context("--job requires NAME")?)
+            }
+            "--follow" if !client && action == "logs" && !follow => follow = true,
+            "--before" if !client && before.is_none() && action == "history" => {
+                before = Some(
+                    args.next()
+                        .context("--before requires ID")?
+                        .parse::<u64>()?,
+                )
+            }
             "--id" if id.is_none() => {
                 id = Some(args.next().context("--id requires ID")?.parse::<u64>()?)
             }
@@ -1124,10 +1459,11 @@ fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> 
         return Ok(());
     }
     ensure!(
-        matches!(
-            action.as_str(),
-            "connect" | "check" | "serve" | "show" | "logs" | "list" | "cancel" | "rerun"
-        ) && id.is_some() == matches!(action.as_str(), "show" | "logs" | "cancel" | "rerun"),
+        (!client && action == "history" && !(id.is_some() && before.is_some()))
+            || matches!(
+                action.as_str(),
+                "connect" | "check" | "serve" | "show" | "logs" | "list" | "cancel" | "rerun"
+            ) && id.is_some() == matches!(action.as_str(), "show" | "logs" | "cancel" | "rerun"),
         "{usage}"
     );
     let config = config.context(usage)?;
@@ -1142,7 +1478,7 @@ fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> 
             online,
         );
     }
-    let cfg = Config::load(Path::new(&config))?;
+    let cfg = Config::read(Path::new(&config))?;
     if action == "connect" {
         let result = cfg.connect(&url.context("--url required")?, admin.as_deref(), dry)?;
         println!("{result}");
@@ -1173,6 +1509,19 @@ fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> 
     if action == "serve" {
         return cfg.serve();
     }
+    if action == "history" {
+        if let Some(id) = id {
+            let mut detail = archive::detail(&cfg.state, id)?;
+            detail["ok"] = true.into();
+            println!("{detail}");
+        } else {
+            println!(
+                "{}",
+                json!({"ok":true,"runs":archive::page(&cfg.state,before)?})
+            );
+        }
+        return Ok(());
+    }
     if action == "list" {
         let runs = cfg.update(|q| Ok(q.runs.clone()))?;
         if structured {
@@ -1201,9 +1550,34 @@ fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> 
         println!("{result}");
         return Ok(());
     }
+    if action == "logs" && (job.is_some() || follow) {
+        let mut cursor = 0;
+        loop {
+            let page = logs::page(&cfg.state, id, job.as_deref().unwrap_or("@runner"), cursor)?;
+            if structured {
+                let mut result = serde_json::to_value(&page)?;
+                result["ok"] = true.into();
+                println!("{result}");
+            } else {
+                print!("{}", page.text);
+                std::io::stdout().flush()?;
+            }
+            if page.done || (!follow && page.offset == cursor) {
+                break;
+            }
+            if page.offset == cursor {
+                thread::sleep(Duration::from_millis(300))
+            }
+            cursor = page.offset;
+        }
+        return Ok(());
+    }
     if action == "logs" {
         let bytes = cfg.update(|q| {
             q.get(id)?;
+            if archive::detail(&cfg.state, id)?["data_expired"] == true {
+                return Ok(logs::EXPIRED.as_bytes().to_vec());
+            }
             let path = cfg.log(id);
             if path.exists() {
                 Ok(fs::read(path)?)
@@ -1223,30 +1597,7 @@ fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> 
         }
         return Ok(());
     }
-    let run = cfg.update(|q| {
-        let run = q.get(id)?;
-        if action == "rerun" {
-            ensure!(!run.phase.active(), "cannot rerun an active job");
-            if let Some(name) = &job {
-                ensure!(
-                    cfg.report(run)?["jobs"].get(name).is_some(),
-                    "target missing from original job report"
-                );
-            }
-            let job = job.or_else(|| run.job.clone());
-            let target = run.target.clone();
-            let next = q.add(target, None, None, Some(id))?;
-            let rerun = q.get(next)?;
-            rerun.job = job;
-            return Ok(rerun.clone());
-        }
-        run.phase = match run.phase {
-            Phase::Queued => Phase::Cancelled,
-            Phase::Running | Phase::Cancelling => Phase::Cancelling,
-            _ => bail!("run already finished"),
-        };
-        Ok(run.clone())
-    })?;
+    let run = cfg.control_target(id, action == "rerun", failed_only, job)?;
     if structured {
         println!("{}", json!({"ok":true,"run":run.summary()}))
     } else {

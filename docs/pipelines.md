@@ -21,6 +21,66 @@ TOML uses `[jobs.build]` and `command`. YAML uses `tasks` and `run`. Each job ru
 - `cache` defaults to false. Enable it for deterministic jobs. Keep it off for deployments, live checks and other side effects. Include scripts, fixtures, lockfiles and configuration when narrowing inputs.
 - `--repo DIR` and `--rev COMMIT` select a repository and revision. Uncommitted edits are excluded. `--pipeline FILE` overrides the workflow with a local TOML or YAML file. `--target JOB` selects the job and its prerequisites. `zipci graph` emits Graphviz DOT.
 
+## Follow job output
+
+A terminal running `zipci client run` receives job output on stderr as the
+guest writes it. Set `ZIPCI_LIVE=1` for live output through a pipe, or set
+`ZIPCI_LIVE=0` for completion logs. Secret jobs always use protected streaming.
+JSON summaries stay on stdout. A cache hit has no new command log.
+
+Matching coordinators, workers and guest snapshots support up to 16 MiB per
+live job, including each member of a batch. For larger logs ZipCI reserves
+the last 64 KiB for a truncation notice and the final output. That portion
+arrives at completion. Use a matching batch helper for extended batch logs.
+Older guests and completion logs retain the first 256 KiB. When live output
+falls back to a legacy limit, the coordinator warns that the log may be cut
+short. Protected jobs require compatible workers and guests.
+
+## Give a trusted job access to secrets
+
+List the environment variable names the job needs. Keep the values outside Git.
+A deployment script can read its token from the environment without putting it
+in the command line.
+
+```toml
+[jobs.deploy]
+inputs = ["scripts/deploy.sh"]
+secrets = ["DEPLOY_TOKEN"]
+command = 'sh scripts/deploy.sh'
+```
+
+In YAML, use `secrets: [DEPLOY_TOKEN]` under the task. Leave `cache` off and
+omit `batch_group`. Each protected job runs in its own guest. Other jobs can
+still use caching and batching.
+
+On the coordinator, set `ZIPCI_SECRETS_DIR` to an absolute directory outside
+the checkout and caches. Use an owned private directory (mode 0700) and one
+owned private regular file per name (mode 0600 or 0400). For the example,
+place the token in `DEPLOY_TOKEN` inside that directory. Links are rejected.
+Use dedicated directories for different trust scopes. Any trusted pipeline
+given access to the directory can request any key in it.
+
+- Use at most 16 distinct names, each 1–64 uppercase ASCII letters, digits
+  or underscores starting with a letter. Runtime and shell settings such as
+  `PATH`, `ZIPCI_*` and `LD_*` are reserved.
+- Values must be 1–4096 UTF-8 bytes after removal of one final LF or CRLF.
+  Tabs and newlines are allowed. Other control characters are rejected.
+- Checking and planning validate declarations without reading values. Missing
+  or unsafe secrets stop the job before submission. Update the worker and
+  rebuild its guest snapshot before enabling this feature. Protected jobs
+  refuse incompatible peers.
+- Values travel separately from the input manifest over the authenticated
+  worker connection and guest socket. Only the job process and its descendants
+  receive those variables. ZipCI masks literal matches in command logs and
+  rejects artifacts containing a literal match in a path or file. The same
+  checks apply to failure diagnostics.
+
+Run only trusted code with credentials, including its dependencies, build
+tools and scripts. Literal matching cannot prevent deliberate disclosure or
+identify arbitrary transformations such as encoding, splitting a value across
+files or printing fragments. Avoid command tracing and passing secrets to
+tools as command-line arguments.
+
 ## Share deterministic fixtures
 
 Declare a cacheable producer and give consumers a dependency on it.
@@ -67,6 +127,16 @@ command = "sh tests/writer.sh"
 ```
 
 ZipCI checks each cache entry first. With one slot and two misses, this example uses one guest. With two free slots, the jobs run in parallel. Editing only `tests/parser.sh` reruns just the parser. An unchanged replay starts no VM.
+
+For CPU-bound groups, try a snapshot with fewer vCPUs. Several single-slot
+jobs can otherwise start more runnable threads than the host can serve.
+Pass `--profiles DIR --batch-profile small` to `plan`, `run` or `benchmark`
+to select `DIR/small/profile.toml` for jobs with a `batch_group` and no
+explicit profile. Other jobs keep their existing profiles. The selection
+also applies to a lone miss and to targeted runs, so cache identity stays
+consistent as the number of misses changes. Use a snapshot with the same
+tools and enough memory, and compare the full workflow and test summaries.
+Small guests can slow down individually parallel tests.
 
 - Only cacheable, single-slot jobs with no downstream consumers can share a guest. They must have the same group, dependencies, profile, bundles and input observation mode. Each group uses one slot per active guest.
 - ZipCI adapts to remaining misses and the slot budget. It runs up to six jobs in sequence per guest, aiming to keep two waves available for parallel work. It uses local history to avoid grouping more than a minute of estimated work. Oversized input sets fall back to individual launches.

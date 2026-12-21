@@ -116,5 +116,51 @@ class DependencySnapshot(unittest.TestCase):
         self.assertEqual((self.root / "saved").read_bytes(), (guest / "init").read_bytes())
 
 
+class SourceDisk(unittest.TestCase):
+    def test_packs_pinned_blobs_and_refuses_untracked_inputs(self):
+        tool = SOURCE.with_name("source_disk.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            subprocess.run(["git", "init", "-q", tmp], check=True)
+            data = repo / "tool"
+            data.write_bytes(b"first")
+            data.chmod(0o755)
+            (repo / "alias").symlink_to(data)
+            subprocess.run(["git", "add", "tool", "alias"], cwd=repo, check=True)
+            subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=t@example.invalid",
+                            "commit", "-qm", "base"], cwd=repo, check=True)
+            data.write_bytes(b"uncommitted")
+            paths = repo / "paths.json"
+            dest = repo / "source.img"
+            cmd = [sys.executable, tool, "--repo", repo, "--rev", "HEAD",
+                   "--files", paths, "--output", dest]
+            for bad in ([], ["."], ["alias"], ["tool", "tool"], ["paths.json"]):
+                paths.write_text(json.dumps(bad))
+                self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+                self.assertFalse(dest.exists())
+            paths.write_text('["tool"]')
+            receipt = json.loads(subprocess.check_output(cmd))
+            self.assertEqual(receipt["sha256"], image.digest(dest))
+            snapshot = importlib.util.spec_from_file_location("snapshot", SOURCE.with_name("snapshot.py"))
+            capture = importlib.util.module_from_spec(snapshot)
+            snapshot.loader.exec_module(capture)
+            pin = capture.source_pin(dest, receipt["sha256"])
+            self.assertEqual(len(pin), 64)
+            with self.assertRaises(ValueError):
+                capture.source_pin(dest, "0" * 64)
+            self.assertEqual(stat.S_IMODE(dest.stat().st_mode), 0o400)
+            self.assertEqual(dest.stat().st_size % 512, 0)
+            with dest.open("rb") as f:
+                self.assertEqual(f.read(4096), bytes(4096))
+                length = int.from_bytes(f.read(4), "big")
+                index = json.loads(f.read(length))
+                _, size, executable, offset, _ = index["tool"]
+                self.assertTrue(executable)
+                f.seek(offset)
+                self.assertEqual(f.read(size), b"first")
+            self.assertNotEqual(subprocess.run(cmd, capture_output=True).returncode, 0)
+            self.assertEqual(receipt["sha256"], image.digest(dest))
+
+
 if __name__ == "__main__":
     unittest.main()

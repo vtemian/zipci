@@ -43,10 +43,10 @@ impl Config {
             "use an absolute --admin-token-file path"
         );
         let auth = token(file).context("check the private webhook administration token file")?;
-        let key = String::from_utf8(self.credentials()?)
+        let key = String::from_utf8(self.webhook_key()?)
             .map_err(|_| anyhow::anyhow!("use a UTF-8 webhook secret"))?;
         ensure!(
-            auth != token(&self.token_file)? && auth != key,
+            self.independent(auth.as_bytes())? && auth != key,
             "use a separate webhook administration credential"
         );
 
@@ -108,15 +108,10 @@ impl Config {
             "repository identity differs, check owner/name capitalization"
         );
         let reference = format!("refs/heads/{}", self.branch);
-        let remote = git_ssh()
+        let (mut git, url) = self.git_remote()?;
+        let remote = git
             .current_dir("/")
-            .args([
-                "ls-remote",
-                "--exit-code",
-                "--refs",
-                &format!("git@github.com:{}.git", self.repo),
-                &reference,
-            ])
+            .args(["ls-remote", "--exit-code", "--refs", &url, &reference])
             .stderr(Stdio::null())
             .output()?;
         let text = std::str::from_utf8(&remote.stdout)?;
@@ -126,7 +121,7 @@ impl Config {
                 && name == reference
                 && sha.len() == 40
                 && sha.bytes().all(|b| b.is_ascii_hexdigit()),
-            "check the GitHub SSH deploy key, verified host key and configured branch"
+            "check the GitHub repository credentials, configured transport and branch"
         );
         Ok(sha.to_owned())
     }

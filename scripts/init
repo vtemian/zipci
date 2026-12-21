@@ -5,4 +5,8 @@ set -eu
 if [ -e /bin/bash ]; then
     /usr/bin/env /bin/bash --noprofile --norc -eo pipefail -c '[[ -n "$BASH_VERSION" ]]'
 fi
+if [ "${ZIPCI_SOURCE_DISK:-}" = 1 ]; then
+    if [ ! -b /dev/vdb ]; then /bin/busybox mount -t devtmpfs devtmpfs /dev; fi
+    exec </dev/vdb
+fi
 exec /bin/zipci guest

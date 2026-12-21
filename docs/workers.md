@@ -39,6 +39,20 @@ For named snapshots, supply `--profiles DIR` on the coordinator and `profiles = 
 
 A failed connection, mismatched profile or truncated transfer fails the job. The coordinator never resubmits an uncertain execution. Inspect a disconnected worker before rerunning side effects. Keep host-level limits on each worker. Slot budgets apply per coordinator invocation and cannot prevent oversubscription across separate invocations. Each miss pays for a fresh SSH session and file transfer. Benchmark your actual network and test durations before distributing small jobs.
 
+## CPU quotas on Linux
+
+When a worker can run on more CPUs than its cgroup quota allows continuously,
+parallel VMs can exhaust the quota early and stall together. Try
+`ZIPCI_CPU_AFFINITY=quota` in the worker's environment. For local execution,
+set it on `zipci run`. For SSH, set it in the remote `zipci worker`
+environment. The GitHub service clears this variable when starting a run.
+
+ZipCI narrows its existing CPU mask to Rust's available parallelism estimate,
+preferring one hardware thread per core when Linux exposes the topology.
+The default keeps the inherited mask. The setting leaves quotas and job slots
+unchanged. Benchmark the full workflow on your host, especially if other
+workers share the same CPUs or the quota permits useful short bursts.
+
 ## Reuse inputs on a worker
 
 For a high-latency link or large shared files, add this optional entry to each applicable `[[workers]]` block.

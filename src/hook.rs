@@ -52,7 +52,7 @@ pub(crate) fn read_secret(path: &Path) -> Result<Vec<u8>> {
     Ok(secret)
 }
 
-fn authenticate(secret: &[u8], signature: &str, body: &[u8]) -> Option<[u8; 32]> {
+pub(crate) fn authenticate(secret: &[u8], signature: &str, body: &[u8]) -> Option<[u8; 32]> {
     let hex = signature.strip_prefix("sha256=")?;
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;

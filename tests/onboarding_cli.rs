@@ -438,6 +438,14 @@ fn server_setup_dry_run_needs_no_privileges_or_host_tools() -> Result<()> {
     assert_eq!(preview["dry_run"], true);
     assert_eq!(preview["role"], "server");
     assert_eq!(preview["profile"], "/srv/zipci/bundle/profile.toml");
+    assert_eq!(
+        preview["dashboard_config"],
+        "/srv/zipci/dashboard/server.toml"
+    );
+    assert_eq!(
+        preview["owner_token_file"],
+        "/srv/zipci/dashboard/owner.token"
+    );
     assert!(!preview["steps"].as_array().unwrap().is_empty());
     assert_eq!(fs::read_dir(home.join("repo"))?.count(), 0);
     assert!(!home.join(".config").exists());

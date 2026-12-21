@@ -16,6 +16,7 @@ const RECIPE: &str = r#"set -- parts/*
 test "$#" -eq 1
 test "$(cat common)" = clean
 test ! -e "$HOME/marker"
+test -z "$ZIPCI_BENCHMARK_METRICS"
 test ! -e "$ZIPCI_DEPS/.zipci/batch.json"
 test ! -e "$ZIPCI_DEPS/.zipci/batch-runner"
 echo dirty > common
@@ -67,9 +68,24 @@ src, deps, out = (home / name for name in ["src", "deps", "out"])
 for folder in [src, deps, out]:
     folder.mkdir()
 helper = Path(os.environ["TEST_CLI"])
-for entry in receive():
+frame = receive()
+extents = {}
+if isinstance(frame, dict):
+    assert "drive_overrides" not in load
+    extents = {i: (offset, sha) for i, offset, sha in frame["disk"]}
+    frame = frame["entries"]
+    assert [frame[i]["path"] for i in extents] == ["src/common"]
+for i, entry in enumerate(frame):
     name = entry["path"]
-    data = reader.read(entry["size"])
+    if i in extents:
+        import hashlib
+        offset, sha = extents[i]
+        with (root / "source.img").open("rb") as f:
+            f.seek(offset)
+            data = f.read(entry["size"])
+        assert hashlib.sha256(data).hexdigest() == sha
+    else:
+        data = reader.read(entry["size"])
     if name == "deps/.zipci/batch-runner":
         assert entry["executable"] and data == helper.read_bytes()
     else:
@@ -81,7 +97,7 @@ for entry in receive():
 recipe = (root / "recipe").read_text()
 manifest = deps / ".zipci" / "batch.json"
 if manifest.exists():
-    assert job["command"] == 'exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest'
+    assert job["command"] == 'ZIPCI_BENCHMARK_METRICS=1 exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest'
     members = json.loads(manifest.read_bytes())
     assert len(members) >= 2 and all(m["command"] == recipe for m in members)
     cmd = [helper, "batch-guest"]
@@ -91,6 +107,8 @@ else:
 with (root / "sizes").open("a") as f:
     print(len(members) if manifest.exists() else 1, file=f)
 env = dict(PATH="/usr/local/bin:/usr/bin:/bin", LC_ALL="C", HOME=home, ZIPCI_OUT=out, ZIPCI_DEPS=deps)
+if manifest.exists():
+    env["ZIPCI_BENCHMARK_METRICS"] = "1"
 proc = subprocess.run(cmd, cwd=src, env=env, stdin=subprocess.DEVNULL,
                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
 if manifest.exists() and (root / "malformed").exists():
@@ -164,6 +182,10 @@ fn cli() -> Result<PathBuf> {
 }
 
 fn run(root: &Path, phase: &str, success: bool) -> Result<Value> {
+    run_with_transport(root, phase, success, false)
+}
+
+fn run_with_transport(root: &Path, phase: &str, success: bool, inline: bool) -> Result<Value> {
     let cli = cli()?;
     let report = format!("{phase}.json");
     let launches = || {
@@ -176,6 +198,8 @@ fn run(root: &Path, phase: &str, success: bool) -> Result<Value> {
     let output = Command::new(&cli)
         .current_dir(root)
         .env("TEST_CLI", &cli)
+        .env("ZIPCI_BENCHMARK_METRICS", "1")
+        .env("ZIPCI_BENCHMARK_INLINE", if inline { "1" } else { "0" })
         .args([
             "run",
             "--jobs",
@@ -183,7 +207,7 @@ fn run(root: &Path, phase: &str, success: bool) -> Result<Value> {
             "--profile",
             "profile",
             "--state",
-            "state",
+            if inline { "inline-state" } else { "state" },
             "--artifacts",
             phase,
             "--report",
@@ -209,6 +233,22 @@ fn run(root: &Path, phase: &str, success: bool) -> Result<Value> {
     assert_eq!(sizes.len(), actual, "{err}");
     assert_eq!(result["batches"], sizes.iter().filter(|&&n| n > 1).count());
     assert_eq!(result["executed"], sizes.iter().sum::<usize>());
+    if success {
+        let timings: Vec<_> = err
+            .lines()
+            .filter_map(|line| line.strip_prefix("batch member timings (us): "))
+            .collect();
+        assert_eq!(
+            timings.len(),
+            sizes.iter().filter(|&&n| n > 1).sum::<usize>()
+        );
+        for line in timings {
+            let t: Value = serde_json::from_str(line)?;
+            for field in ["project", "command", "cleanup"] {
+                assert!(t[field].is_u64(), "{line}");
+            }
+        }
+    }
     Ok(result)
 }
 
@@ -376,12 +416,86 @@ while [ ! -s "$ZIPCI_OUT/pid" ]; do sleep 0.01; done"#;
     Ok(())
 }
 
+fn named_profile(root: &Path, name: &str, digit: &str) -> Result<()> {
+    let dir = root.join("profiles").join(name);
+    fs::create_dir_all(&dir)?;
+    let profile = fs::read_to_string(root.join("profile"))?
+        .replace(&"a".repeat(64), &digit.repeat(64))
+        .replace("'peer'", "'../../peer'");
+    fs::write(dir.join("profile.toml"), profile)?;
+    Ok(())
+}
+
+#[test]
+fn plan_resolves_batch_defaults_before_cache_lookup() -> Result<()> {
+    let dir = fixture()?;
+    let root = dir.path();
+    named_profile(root, "small", "b")?;
+    named_profile(root, "other", "c")?;
+    let pipeline = fs::read_to_string(root.join("zipci.toml"))?.replacen(
+        "batch_group = 'checks'",
+        "profile = 'other'\nbatch_group = 'checks'",
+        1,
+    );
+    fs::write(
+        root.join("test.toml"),
+        format!("{pipeline}\n[jobs.plain]\ninputs=[]\ncommand='true'\ncache=true\n"),
+    )?;
+    let bin = cli()?;
+    let plan = |args: &[&str]| {
+        Command::new(&bin)
+            .current_dir(root)
+            .args([
+                "plan",
+                "--state",
+                "state",
+                "--pipeline",
+                "test.toml",
+                "--profile",
+                "profile",
+                "--profiles",
+                "profiles",
+            ])
+            .args(args)
+            .output()
+    };
+    let jobs = |args: &[&str]| -> Result<Value> {
+        let output = plan(args)?;
+        ensure!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice::<Value>(&output.stdout)?["jobs"].take())
+    };
+    let default = jobs(&[])?;
+    let small = jobs(&["--batch-profile", "small"])?;
+    let target = jobs(&["--batch-profile", "small", "--target", "job1"])?;
+    assert_eq!(small["job0"]["profile"], "other");
+    assert_eq!(small["job0"]["key"], default["job0"]["key"]);
+    assert_eq!(small["plain"]["key"], default["plain"]["key"]);
+    assert_eq!(small["job1"]["profile"], "small");
+    assert_ne!(small["job1"]["key"], default["job1"]["key"]);
+    assert_eq!(small["job1"]["key"], target["job1"]["key"]);
+    for bad in ["../small", "missing"] {
+        assert!(!plan(&["--batch-profile", bad])?.status.success());
+    }
+    Ok(())
+}
+
 #[test]
 fn benchmark_distinguishes_logical_jobs_from_physical_launches() -> Result<()> {
     let dir = fixture()?;
     let root = dir.path();
     fs::write(root.join("parts/5"), "changed")?;
     git(root, &["commit", "-qam", "one changed input"])?;
+    named_profile(root, "small", "b")?;
+    // Both the cold groups and the single partial miss must use small.
+    let profile = root.join("profile");
+    fs::write(
+        &profile,
+        fs::read_to_string(&profile)?.replace("'peer'", "'missing'"),
+    )?;
     let bin = cli()?;
     let output = Command::new(&bin)
         .env("TEST_CLI", &bin)
@@ -399,6 +513,10 @@ fn benchmark_distinguishes_logical_jobs_from_physical_launches() -> Result<()> {
             "1",
             "--profile",
             "profile",
+            "--profiles",
+            "profiles",
+            "--batch-profile",
+            "small",
             "--json",
             "--batch-helper",
         ])
@@ -410,6 +528,7 @@ fn benchmark_distinguishes_logical_jobs_from_physical_launches() -> Result<()> {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(report["snapshot_sha256"]["small"].is_string());
     let samples = report["samples"].as_array().unwrap();
     assert_eq!(samples.len(), 3);
     let count = samples[0]["vm_launches"].as_u64().unwrap();
@@ -427,5 +546,102 @@ fn benchmark_distinguishes_logical_jobs_from_physical_launches() -> Result<()> {
     );
     assert_ne!(samples[0]["output_sha256"], samples[1]["output_sha256"]);
     assert_eq!(samples[1]["output_sha256"], samples[2]["output_sha256"]);
+    Ok(())
+}
+
+#[test]
+fn shared_source_disk_projects_only_selected_files_across_runs() -> Result<()> {
+    let dir = fixture()?;
+    let root = dir.path();
+    // A broad selector with exclusions must behave identically to the
+    // individual "parts/N" selectors in the original fixture.
+    let mut pipeline = fs::read_to_string(root.join("zipci.toml"))?;
+    for i in 0..JOBS {
+        let omit: Vec<_> = (0..JOBS)
+            .filter(|n| *n != i)
+            .map(|n| format!("parts/{n}"))
+            .collect();
+        pipeline = pipeline.replace(
+            &format!("inputs = ['common', 'parts/{i}']"),
+            &format!(
+                "inputs = ['common', 'parts']\nexclude_inputs = {}",
+                serde_json::to_string(&omit)?
+            ),
+        );
+    }
+    fs::write(root.join("zipci.toml"), pipeline)?;
+    git(root, &["commit", "-qam", "reviewed inputs"])?;
+    let output = Command::new(cli()?)
+        .current_dir(root)
+        .args([
+            "server",
+            "source-disk",
+            "--group",
+            "checks",
+            "--output",
+            "source.img",
+            "--json",
+        ])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let receipt: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(receipt["files"], 1);
+    let pin = receipt["index_sha256"].as_str().context("missing pin")?;
+    let profile = root.join("profile");
+    let source = serde_json::to_string(&root.join("source.img"))?;
+    let config = fs::read_to_string(&profile)?;
+    fs::write(
+        profile,
+        format!("{config}fixed_root=true\nsource_disk={{path={source},index_sha256='{pin}'}}\n"),
+    )?;
+    let cold = run(root, "disk-cold", true)?;
+    assert_eq!(cold["executed"], JOBS);
+    assert_eq!(
+        cold["benchmark"]["source_disk_bytes"],
+        6 * cold["executor_calls"].as_u64().unwrap()
+    );
+    let inline = run_with_transport(root, "inline-cold", true, true)?;
+    assert_eq!(inline["executed"], JOBS);
+    assert_eq!(inline["benchmark"]["source_disk_bytes"], 0);
+    assert_eq!(
+        inline["benchmark"]["input_bytes"],
+        cold["benchmark"]["input_bytes"].as_u64().unwrap()
+            + cold["benchmark"]["source_disk_bytes"].as_u64().unwrap()
+    );
+    for (name, job) in cold["jobs"].as_object().unwrap() {
+        assert_eq!(inline["jobs"][name]["digest"], job["digest"]);
+    }
+    fs::write(root.join("parts/3"), "edited")?;
+    git(root, &["commit", "-qam", "edit one file"])?;
+    let diff = Command::new(cli()?)
+        .current_dir(root)
+        .args(["client", "diff", "--base", "HEAD~1", "--json"])
+        .output()?;
+    ensure!(
+        diff.status.success(),
+        "{}",
+        String::from_utf8_lossy(&diff.stderr)
+    );
+    let report: Value = serde_json::from_slice(&diff.stdout)?;
+    let jobs = report["current_selector_changes"]
+        .as_object()
+        .context("missing diff")?;
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs.contains_key("job3"));
+    let partial = run(root, "disk-partial", true)?;
+    assert_eq!(partial["executor_calls"], 1);
+    assert_eq!(partial["hits"], JOBS - 1);
+    assert_eq!(partial["benchmark"]["source_disk_bytes"], 6);
+    assert_eq!(fs::read(root.join("disk-partial/job3/value"))?, b"edited");
+    // All hits must bypass even opening the disk index.
+    fs::remove_file(root.join("source.img"))?;
+    let warm = run(root, "disk-warm", true)?;
+    assert_eq!(warm["hits"], JOBS);
+    assert_eq!(warm["executor_calls"], 0);
+    assert_eq!(warm["benchmark"]["source_disk_bytes"], 0);
     Ok(())
 }

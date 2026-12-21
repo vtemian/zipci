@@ -1,7 +1,7 @@
 //! One job per trusted worker process. The operator supplies the executable
 //! and profile paths. Only a profile name crosses the wire before verification.
 use crate::{
-    name_ok,
+    live, name_ok,
     vm::{Executor, Profile},
     wire::{self, Entry, Reply},
 };
@@ -20,6 +20,11 @@ use std::{
 
 const PROTOCOL: u32 = 1;
 const CACHED_PROTOCOL: u32 = 2;
+const LIVE: u32 = 4;
+const FAILED_OUTPUTS: u32 = 8;
+const PROTECTED: u32 = 16;
+const EXTENDED: u32 = 32;
+const MISMATCH: &str = "worker protocol mismatch";
 
 fn protocol(cache: Option<&str>) -> u32 {
     if cache.is_some() {
@@ -49,6 +54,8 @@ enum Response {
 struct Job {
     command: String,
     timeout_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    live: Option<usize>,
 }
 
 pub(crate) fn path_ok(s: &str) -> bool {
@@ -117,8 +124,15 @@ fn serve(
     output: &mut impl Write,
 ) -> Result<()> {
     let hello: Hello = wire::recv(input)?;
-    let version = protocol(cache);
-    ensure!(hello.version == version, "worker protocol mismatch");
+    let version = hello.version;
+    let failed_outputs = version & FAILED_OUTPUTS != 0;
+    let protected = version & PROTECTED != 0;
+    let extended = version & EXTENDED != 0;
+    ensure!(
+        version & !(LIVE | FAILED_OUTPUTS | PROTECTED | EXTENDED) == protocol(cache)
+            && (!(failed_outputs || protected || extended) || version & LIVE != 0),
+        MISMATCH
+    );
     let vm = select(profile, profiles, hello.named.as_deref())?;
     wire::send(
         output,
@@ -138,7 +152,18 @@ fn serve(
         (1..=86_400_000).contains(&job.timeout_ms),
         "invalid worker timeout"
     );
+    let members = match (version & LIVE != 0, job.live) {
+        (false, None) => 0,
+        (true, Some(n @ 1..=8)) => n,
+        _ => bail!("invalid worker log negotiation"),
+    };
     let deadline = Instant::now() + Duration::from_millis(job.timeout_ms);
+    let keys = if protected {
+        ensure!(members == 1, "protected jobs cannot share a guest");
+        Some(crate::secrets::Values::receive(input)?)
+    } else {
+        None
+    };
     let batch = cache
         .map(|root| crate::input_cache::receive(Path::new(root), input, output))
         .transpose()?;
@@ -153,10 +178,11 @@ fn serve(
             Some(batch) => batch.relay(guest),
             None => relay(input, guest),
         },
+        &mut live::Output::relay(members, failed_outputs, output, keys.as_ref(), extended),
     )?;
-    let success = reply.code == 0;
+    let has_files = reply.code == 0 || reply.failed_outputs;
     wire::send(output, &Response::Reply(reply))?;
-    if success {
+    if has_files {
         wire::send_files(output, &out)?;
     }
     output.flush()?;
@@ -259,7 +285,8 @@ impl Remote<'_> {
             ensure!(path_ok(path), "invalid worker input cache path");
             cmd.args(["--input-cache", path]);
         }
-        cmd.stdin(Stdio::piped())
+        cmd.env_remove("ZIPCI_SECRETS_DIR")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .process_group(0);
         Ok(cmd)
@@ -267,31 +294,48 @@ impl Remote<'_> {
 
     fn exchange(
         &self,
-        input: &mut impl Read,
-        mut output: impl Write,
+        (input, mut output): (&mut impl Read, impl Write),
         command: &str,
         deadline: Instant,
         out: &Path,
         send_inputs: &mut dyn FnMut(&mut dyn Write) -> Result<()>,
-    ) -> Result<Reply> {
+        logs: &mut live::Output,
+    ) -> Result<Option<Reply>> {
+        let members = logs.count();
+        let keys = logs.keys();
+        ensure!(
+            keys.is_none() || members == 1,
+            "protected jobs cannot share a guest"
+        );
+        let requested = protocol(self.input_cache)
+            | if members > 0 { LIVE } else { 0 }
+            | if keys.is_some() { PROTECTED } else { 0 }
+            | if logs.extended() { EXTENDED } else { 0 }
+            | if logs.failed_outputs() {
+                FAILED_OUTPUTS
+            } else {
+                0
+            };
         wire::send(
             &mut output,
             &Hello {
-                version: protocol(self.input_cache),
+                version: requested,
                 named: self.named.map(str::to_owned),
             },
         )?;
         output.flush()?;
         match wire::recv(input).context("worker handshake failed")? {
             Response::Ready { version, identity } => {
-                ensure!(
-                    version == protocol(self.input_cache),
-                    "worker protocol mismatch"
-                );
+                ensure!(version == requested, MISMATCH);
                 ensure!(
                     identity == self.identity,
                     "worker profile identity mismatch"
                 );
+            }
+            // Legacy workers reject the new hello before reading any job.
+            // Only this explicit refusal permits a second connection.
+            Response::Error(e) if members > 0 && keys.is_none() && e == MISMATCH => {
+                return Ok(None);
             }
             Response::Error(e) => bail!("worker handshake: {e}"),
             _ => bail!("expected worker handshake"),
@@ -305,8 +349,14 @@ impl Remote<'_> {
             &Job {
                 command: command.to_owned(),
                 timeout_ms,
+                live: (members > 0).then_some(members),
             },
         )?;
+        // This frame never goes through the staged file manifest, input
+        // cache, command line or the SSH process environment.
+        if let Some(keys) = keys {
+            keys.send(&mut output)?;
+        }
         if self.input_cache.is_some() {
             crate::input_cache::send(input, &mut output, send_inputs)
                 .context("negotiating worker input cache")?;
@@ -315,19 +365,23 @@ impl Remote<'_> {
         }
         output.flush()?;
         drop(output);
-        let reply = match wire::recv(input).context("missing worker reply")? {
+        let mut reply = match logs.receive(input).context("missing worker reply")? {
             Response::Reply(reply) => reply,
             Response::Error(e) => bail!("worker execution failed: {e}"),
             _ => bail!("expected worker reply"),
         };
-        if reply.code == 0 {
-            wire::receive_files(input, out)?;
-        }
+        logs.mask_reply(&mut reply);
+        reply.receive_outputs(
+            input,
+            out,
+            logs.failed_outputs() && members == 1,
+            logs.keys(),
+        )?;
         ensure!(
             input.read(&mut [0])? == 0,
             "unexpected trailing worker data"
         );
-        Ok(reply)
+        Ok(Some(reply))
     }
 
     pub fn execute(
@@ -336,34 +390,56 @@ impl Remote<'_> {
         timeout: Duration,
         out: &Path,
         send_inputs: &mut dyn FnMut(&mut dyn Write) -> Result<()>,
+        logs: &mut live::Output,
     ) -> Result<Reply> {
         ensure!(
             (1..=86_400_000).contains(&timeout.as_millis()),
             "invalid worker timeout"
         );
         let deadline = Instant::now() + timeout;
-        let mut child = self.process()?.spawn().context("start worker transport")?;
-        let stdin = child.stdin.take().unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        thread::scope(|scope| {
-            let (done, rx) = mpsc::channel();
-            let guard = scope.spawn(move || supervise(child, deadline, rx));
-            let result = self.exchange(
-                &mut stdout,
-                BufWriter::new(stdin),
-                command,
-                deadline,
-                out,
-                send_inputs,
+        let mut connect = |logs: &mut live::Output| -> Result<Option<Reply>> {
+            let mut transport = self.process()?;
+            if logs.keys().is_some() {
+                transport.stderr(Stdio::null());
+            }
+            let mut child = transport.spawn().context("start worker transport")?;
+            let stdin = child.stdin.take().unwrap();
+            let mut stdout = child.stdout.take().unwrap();
+            thread::scope(|scope| {
+                let (done, rx) = mpsc::channel();
+                let guard = scope.spawn(move || supervise(child, deadline, rx));
+                let result = self.exchange(
+                    (&mut stdout, BufWriter::new(stdin)),
+                    command,
+                    deadline,
+                    out,
+                    send_inputs,
+                    logs,
+                );
+                let _ = done.send(result.is_ok());
+                let status = guard
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("worker watchdog panicked"))??;
+                let reply = result?;
+                ensure!(
+                    reply.is_none() || status.success(),
+                    "worker transport exited with {status}"
+                );
+                Ok(reply)
+            })
+        };
+        if logs.keys().is_some() {
+            // SSH diagnostics and peer errors can contain arbitrary text.
+            // Never replay or expose a peer-provided error for a protected job.
+            return connect(logs).ok().flatten().context(
+                "protected worker execution failed, check worker and guest support and artifact policy"
             );
-            let _ = done.send(result.is_ok());
-            let status = guard
-                .join()
-                .map_err(|_| anyhow::anyhow!("worker watchdog panicked"))??;
-            let reply = result?;
-            ensure!(status.success(), "worker transport exited with {status}");
-            Ok(reply)
-        })
+        }
+        if let Some(reply) = connect(logs)? {
+            return Ok(reply);
+        }
+        eprintln!("Worker does not support live output. Using completion logs.");
+        connect(&mut live::Output::Off)?.context(MISMATCH)
     }
 }
 
@@ -466,18 +542,207 @@ mod tests {
         let mut sent = vec![];
         let error = remote()
             .exchange(
-                &mut &reply[..],
-                &mut sent,
+                (&mut &reply[..], &mut sent),
                 "must stay local",
                 Instant::now() + Duration::from_secs(5),
                 dir.path(),
                 &mut |_| panic!("sent inputs"),
+                &mut live::Output::Off,
             )
             .unwrap_err();
         assert!(error.to_string().contains("profile identity mismatch"));
         let mut bytes = &sent[..];
         let hello: Hello = wire::recv(&mut bytes)?;
         assert_eq!(hello.named.as_deref(), Some("test"));
+        assert!(bytes.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_workers_retry_only_an_explicit_pre_submission_refusal() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("peer");
+        fs::write(
+            &path,
+            r#"#!/usr/bin/env python3
+import json, sys
+from pathlib import Path
+root = Path(__file__).parent
+mode = (root / "mode").read_text()
+reader, writer = sys.stdin.buffer, sys.stdout.buffer
+def recv():
+    return json.loads(reader.read(int.from_bytes(reader.read(4), "big")))
+def send(obj):
+    body = json.dumps(obj).encode()
+    writer.write(len(body).to_bytes(4, "big") + body)
+    writer.flush()
+
+version = recv()["version"]
+with (root / "versions").open("a") as calls:
+    calls.write(str(version))
+refuse = {"Error": "worker protocol mismatch"}
+if mode == "legacy" and version == 5:
+    send(refuse)
+    assert not reader.read()
+    sys.exit(1)
+send({"Ready": {"version": version, "identity": "expected"}})
+job = recv()
+assert job.get("live") == (1 if version & 4 else None)
+assert recv() == []
+if mode == "late":
+    send(refuse)
+elif mode in ("diagnostics", "unsolicited"):
+    send({"Reply": {"code": 7, "log": "", "failed_outputs": True}})
+    send([{"path": "report", "size": 4, "executable": False}])
+    writer.write(b"file")
+else:
+    if mode == "live":
+        writer.write(b"\x80\x00\x00\x03now")
+    send({"Reply": {"code": 7, "log": "later" if mode == "legacy" else ""}})
+"#,
+        )?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700))?;
+        let worker = Remote {
+            host: "local",
+            program: path.to_str().unwrap(),
+            ..remote()
+        };
+        for (mode, versions) in [
+            ("legacy", "51"),
+            ("live", "5"),
+            ("late", "5"),
+            ("unsolicited", "5"),
+            ("diagnostics", "13"),
+        ] {
+            fs::write(dir.path().join("mode"), mode)?;
+            fs::write(dir.path().join("versions"), "")?;
+            let mut chunks = vec![];
+            let mut submissions = 0;
+            let result = worker.execute(
+                "true",
+                Duration::from_secs(10),
+                dir.path(),
+                &mut |out| {
+                    submissions += 1;
+                    wire::send(out, &Vec::<Entry>::new())
+                },
+                &mut live::Output::relay(1, mode == "diagnostics", &mut chunks, None, false),
+            );
+            assert_eq!(submissions, 1);
+            assert_eq!(fs::read_to_string(dir.path().join("versions"))?, versions);
+            if mode == "unsolicited" {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("unexpected failed outputs")
+                );
+                assert!(!dir.path().join("report").exists());
+            } else if mode == "diagnostics" {
+                assert_eq!(result?.code, 7);
+                assert_eq!(fs::read(dir.path().join("report"))?, b"file");
+            } else if mode == "late" {
+                assert!(result.unwrap_err().to_string().contains("execution failed"));
+            } else {
+                let reply = result?;
+                assert_eq!(reply.code, 7);
+                if mode == "live" {
+                    assert!(reply.log.is_empty());
+                    assert_eq!(chunks, b"\x80\0\0\x03now");
+                } else {
+                    assert_eq!(reply.log, "later");
+                    assert!(chunks.is_empty());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn protected_handshake_never_downgrades_or_discloses_before_identity() -> Result<()> {
+        let keys = crate::secrets::Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        let root = tempfile::tempdir()?;
+        let version = PROTOCOL | LIVE | PROTECTED | EXTENDED;
+        for response in [
+            Response::Error(MISMATCH.into()),
+            Response::Ready {
+                version,
+                identity: "other".into(),
+            },
+            Response::Ready {
+                version: PROTOCOL | LIVE,
+                identity: "expected".into(),
+            },
+        ] {
+            let mut received = vec![];
+            wire::send(&mut received, &response)?;
+            let mut sent = vec![];
+            assert!(
+                remote()
+                    .exchange(
+                        (&mut &received[..], &mut sent),
+                        "true",
+                        Instant::now() + Duration::from_secs(5),
+                        root.path(),
+                        &mut |_| panic!("sent inputs"),
+                        &mut live::Output::Local(&["one"], Some(&keys))
+                    )
+                    .is_err()
+            );
+            let mut bytes = &sent[..];
+            let hello: Hello = wire::recv(&mut bytes)?;
+            assert_eq!(hello.version, version);
+            assert!(bytes.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn protected_job_uses_a_separate_frame_before_cached_inputs() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let keys = crate::secrets::Values::new(vec![("TOKEN".into(), "fixture".into())])?;
+        let worker = Remote {
+            input_cache: Some("/cache"),
+            ..remote()
+        };
+        let mut received = vec![];
+        wire::send(
+            &mut received,
+            &Response::Ready {
+                version: CACHED_PROTOCOL | LIVE | PROTECTED | EXTENDED,
+                identity: "expected".into(),
+            },
+        )?;
+        wire::send(&mut received, &Vec::<usize>::new())?;
+        wire::send(
+            &mut received,
+            &Response::Reply(Reply {
+                code: 7,
+                log: "failure: fixture".into(),
+                failed_outputs: false,
+            }),
+        )?;
+        let mut sent = vec![];
+        let reply = worker
+            .exchange(
+                (&mut &received[..], &mut sent),
+                "test -n \"$TOKEN\"",
+                Instant::now() + Duration::from_secs(5),
+                root.path(),
+                &mut |out| wire::send(out, &Vec::<Entry>::new()),
+                &mut live::Output::Local(&["one"], Some(&keys)),
+            )?
+            .unwrap();
+        assert_eq!(reply.log, "failure: ***");
+        let mut bytes = &sent[..];
+        let _: Hello = wire::recv(&mut bytes)?;
+        let job: Job = wire::recv(&mut bytes)?;
+        assert_eq!(job.command, "test -n \"$TOKEN\"");
+        let credentials = crate::secrets::Values::receive(&mut bytes)?;
+        assert!(!credentials.allows("fixture"));
+        assert!(wire::recv::<_, Vec<Entry>>(&mut bytes)?.is_empty());
+        assert!(wire::recv::<_, Vec<String>>(&mut bytes)?.is_empty());
         assert!(bytes.is_empty());
         Ok(())
     }

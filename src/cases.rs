@@ -337,6 +337,12 @@ pub(crate) fn expand(
         let cases = std::mem::take(&mut job.cases);
         let copies = suites.get(&name).map_or(1, Vec::len);
         charge(&mut inputs, job.inputs.len(), copies, "input count")?;
+        charge(
+            &mut inputs,
+            job.exclude_inputs.len(),
+            copies,
+            "exclusion count",
+        )?;
         charge(&mut bytes, serde_json::to_vec(&job)?.len(), copies, "size")?;
         for parent in std::mem::take(&mut job.needs) {
             let deps = suites

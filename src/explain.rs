@@ -222,8 +222,12 @@ impl<'a> History<'a> {
             return;
         };
         let selectors: BTreeSet<_> = job.inputs.iter().map(String::as_str).collect();
+        let excluded: BTreeSet<_> = job.exclude_inputs.iter().collect();
         let mut changes = Changes::default();
         for (kind, path) in rows {
+            if excluded.contains(path) {
+                continue;
+            }
             if !selectors.contains(".")
                 && !selectors.contains(path.as_str())
                 && !path
@@ -263,6 +267,12 @@ impl<'a> History<'a> {
         let mut selection = Sha256::new();
         for path in &job.inputs {
             mix(&mut selection, path.as_bytes());
+        }
+        if !job.exclude_inputs.is_empty() {
+            mix(&mut selection, b"\0exclude_inputs");
+            for path in &job.exclude_inputs {
+                mix(&mut selection, path.as_bytes());
+            }
         }
         let mut upstream = Sha256::new();
         for (key, product) in &item.deps {
