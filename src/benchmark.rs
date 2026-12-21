@@ -20,18 +20,53 @@ use std::{
 
 const METRICS: &str = "ZIPCI_BENCHMARK_METRICS";
 static INPUT: AtomicU64 = AtomicU64::new(0);
+static DISK: AtomicU64 = AtomicU64::new(0);
 static OUTPUT: AtomicU64 = AtomicU64::new(0);
 static LAUNCHES: AtomicU64 = AtomicU64::new(0);
 static SETUP_US: AtomicU64 = AtomicU64::new(0);
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| env::var(METRICS).is_ok_and(|v| v == "1"))
 }
 
-pub fn sent(entries: &[Entry]) {
+// Keep the same sealed profile for both sides of a transport comparison.
+pub(crate) fn force_inline() -> bool {
+    enabled() && env::var("ZIPCI_BENCHMARK_INLINE").is_ok_and(|v| v == "1")
+}
+
+#[derive(Default, Deserialize, Serialize)]
+pub(crate) struct GuestTimings {
+    pub read: Duration,
+    pub verify: Duration,
+    pub materialize: Duration,
+    pub command: Duration,
+}
+
+pub(crate) fn record_guest(t: GuestTimings) {
+    // One record per guest. Durations from concurrently running VMs overlap.
     if enabled() {
-        INPUT.fetch_add(entries.iter().map(|e| e.size).sum(), Relaxed);
+        eprintln!(
+            "guest timings (us): {}",
+            json!({
+                "read":t.read.as_micros(), "verify":t.verify.as_micros(),
+                "materialize":t.materialize.as_micros(), "command":t.command.as_micros(),
+            })
+        );
+    }
+}
+
+pub fn sent_sources(entries: &[Entry], from_disk: &[bool]) {
+    if enabled() {
+        let total: u64 = entries.iter().map(|e| e.size).sum();
+        let disk: u64 = entries
+            .iter()
+            .zip(from_disk)
+            .filter(|(_, d)| **d)
+            .map(|(e, _)| e.size)
+            .sum();
+        INPUT.fetch_add(total - disk, Relaxed);
+        DISK.fetch_add(disk, Relaxed);
     }
 }
 pub fn received(entries: &[Entry]) {
@@ -53,6 +88,7 @@ pub fn add_metrics(summary: &mut Value) {
     if enabled() {
         summary["benchmark"] = json!({
             "input_bytes":INPUT.load(Relaxed),
+            "source_disk_bytes":DISK.load(Relaxed),
             "output_bytes":OUTPUT.load(Relaxed),
             "vm_launches":LAUNCHES.load(Relaxed),
             "vm_setup_ms":SETUP_US.load(Relaxed) as f64/1000.0
@@ -63,7 +99,7 @@ pub fn add_metrics(summary: &mut Value) {
 const HELP: &str = r#"zipci client benchmark (--profile FILE [--workers FILE] | --connection NAME)
                        [--allow-remote] [--example | --repo DIR --rev BASE --change REV ...]
                        [--target JOB] [--jobs N] [--pipeline FILE] [--profiles DIR]
-                       [--observer FILE] [--bundles DIR] [--batch-helper FILE]
+                       [--observer FILE] [--bundles DIR] [--batch-helper FILE] [--batch-profile NAME]
                        [--trials N] [--json]
                        [--hardware DESCRIPTION] [--toolchain FILE]
                        [--hourly-usd RATE --utilization FRACTION]
@@ -92,9 +128,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--example" | "--allow-remote" | "--json" => String::new(),
             "--rev" | "--change" | "--repo" | "--pipeline" | "--target" | "--observer"
-            | "--bundles" | "--batch-helper" | "--profile" | "--profiles" | "--workers"
-            | "--connection" | "--trials" | "--jobs" | "--toolchain" | "--hardware" | "--from"
-            | "--compare" | "--hourly-usd" | "--utilization" => {
+            | "--bundles" | "--batch-helper" | "--batch-profile" | "--profile" | "--profiles"
+            | "--workers" | "--connection" | "--trials" | "--jobs" | "--toolchain"
+            | "--hardware" | "--from" | "--compare" | "--hourly-usd" | "--utilization" => {
                 args.next().with_context(|| format!("{k} needs a value"))?
             }
             _ => bail!("unknown benchmark flag {k}"),
@@ -198,6 +234,9 @@ fn pipeline(repo: &Repository, cfg: &Options) -> Result<Pipeline> {
     };
     let suites = crate::cases::expand(&mut p, repo)?;
     p.validate()?;
+    if let Some(name) = cfg.get("--batch-profile") {
+        p.batch_profile(name)?;
+    }
     if let Some(target) = cfg.get("--target") {
         ensure!(
             p.jobs.contains_key(target) || suites.contains_key(target),
@@ -277,6 +316,8 @@ struct Runner {
 #[derive(Deserialize)]
 struct Metrics {
     input_bytes: u64,
+    #[serde(default)]
+    source_disk_bytes: u64,
     output_bytes: u64,
     vm_launches: u64,
     vm_setup_ms: f64,
@@ -317,6 +358,8 @@ struct Sample {
     critical_path_ms: u64,
     local_cpu_ms: f64,
     input_bytes: u64,
+    #[serde(default)]
+    source_disk_bytes: u64,
     output_bytes: u64,
     vm_launches: Option<u64>,
     vm_setup_ms: Option<f64>,
@@ -439,6 +482,7 @@ fn timed(
         scheduler_ms: result.elapsed_ms,
         critical_path_ms: path.into_values().max().unwrap_or(0),
         input_bytes: metrics.input_bytes,
+        source_disk_bytes: metrics.source_disk_bytes,
         output_bytes: metrics.output_bytes,
         vm_launches: measured.then_some(metrics.vm_launches),
         vm_setup_ms: measured.then_some(metrics.vm_setup_ms),
@@ -749,7 +793,10 @@ fn validate(report: &Report) -> Result<()> {
         let calls = validate_dispatches(s)? as u64;
         ensure!(
             if s.executed == 0 {
-                s.vm_launches == Some(0) && s.input_bytes == 0 && s.output_bytes == 0
+                s.vm_launches == Some(0)
+                    && s.input_bytes == 0
+                    && s.source_disk_bytes == 0
+                    && s.output_bytes == 0
             } else if report.remote {
                 s.vm_launches.is_none() && s.vm_setup_ms.is_none()
             } else {

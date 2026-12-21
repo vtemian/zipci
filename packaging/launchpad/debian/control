@@ -2,7 +2,7 @@ Source: zipci
 Section: devel
 Priority: optional
 Maintainer: Vlad Temian <vladtemian@gmail.com>
-Build-Depends: debhelper-compat (= 13), @CARGO@, @RUSTC@, git, python3
+Build-Depends: debhelper-compat (= 13), @CARGO@, @RUSTC@, curl, git, openssl, python3
 Standards-Version: 4.7.0
 Rules-Requires-Root: no
 Homepage: https://github.com/vtemian/zipci
@@ -11,9 +11,9 @@ Vcs-Browser: https://github.com/vtemian/zipci
 
 Package: zipci
 Architecture: amd64 arm64
-Depends: ${misc:Depends}, ${shlibs:Depends}, git, openssh-client, python3 (>= 3.10)
-Suggests: curl, ca-certificates, tar, gzip, e2fsprogs, busybox-static, util-linux,
- passwd, sudo, strace
+Depends: ${misc:Depends}, ${shlibs:Depends}, ca-certificates, curl, git,
+ openssh-client, python3 (>= 3.10)
+Suggests: openssl, tar, gzip, e2fsprogs, busybox-static, util-linux, passwd, sudo, strace
 Description: self-hosted CI client and Firecracker worker
  ZipCI schedules a dependency graph of jobs, checks cached results and
  dispatches misses to workers over SSH or to a local KVM host. The same

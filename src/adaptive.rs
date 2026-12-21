@@ -154,7 +154,7 @@ pub(super) fn probe(
     )
 }
 
-fn result_frames(root: &std::path::Path, count: usize) -> Result<Vec<Delivered>> {
+fn result_frames(root: &std::path::Path, count: usize, capture: bool) -> Result<Vec<Delivered>> {
     // All frames must be present and correctly framed before publishing any
     // individual result. wire::receive_files already enforces paths and sizes.
     ensure!(
@@ -171,6 +171,11 @@ fn result_frames(root: &std::path::Path, count: usize) -> Result<Vec<Delivered>>
             );
             let outcome: Outcome = serde_json::from_slice(&fs::read(meta)?)?;
             let output = dir.join("outputs");
+            let failed_outputs = outcome.code != 0 && output.try_exists()?;
+            ensure!(
+                !failed_outputs || capture,
+                "unexpected failed batch outputs"
+            );
             fs::create_dir_all(&output)?;
             ensure!(
                 fs::read_dir(&dir)?.count() == 2,
@@ -181,9 +186,18 @@ fn result_frames(root: &std::path::Path, count: usize) -> Result<Vec<Delivered>>
                     && outcome.elapsed_ms <= 86_400_000 + 60_000,
                 "invalid batch outcome"
             );
+            if crate::benchmark::enabled() {
+                if let Some(timings) = outcome.timings_us {
+                    eprintln!(
+                        "batch member timings (us): {}",
+                        serde_json::to_string(&timings)?
+                    );
+                }
+            }
             Ok(Delivered {
                 output,
                 reply: wire::Reply {
+                    failed_outputs,
                     code: outcome.code,
                     log: outcome.log,
                 },
@@ -300,17 +314,25 @@ impl Run<'_> {
         let first = &tasks[0];
         let extra = batch.extras();
         let timeout = batch.timeout;
-        let cmd = r#"exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest"#;
-        let selected = first.selected.cache.select(&batch.union);
-        let mut send = |s: &mut dyn std::io::Write| {
-            crate::transfer(self.repo, selected, &first.item.deps, &extra, s)
+        // The helper clears its environment before it launches each member.
+        let cmd = if crate::benchmark::enabled() {
+            r#"ZIPCI_BENCHMARK_METRICS=1 exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest"#
+        } else {
+            r#"exec "$ZIPCI_DEPS/.zipci/batch-runner" batch-guest"#
         };
+        let selected = first.selected.cache.select(&batch.union);
         let executor = self.options.executor(first.job, self.vm)?;
+        let disk = worker.is_none().then(|| executor.source_disk()).flatten();
+        let mut send = |s: &mut dyn std::io::Write| {
+            crate::transfer(self.repo, selected, &first.item.deps, &extra, disk, s)
+        };
+        let names: Vec<_> = tasks.iter().map(|t| t.name.as_str()).collect();
+        let mut logs = crate::live::Output::local(&names);
         let reply = match worker {
             Some(w) => w
                 .bind(first.job.profile.as_deref(), executor.identity())
-                .execute(cmd, timeout, out, &mut send)?,
-            None => executor.execute(cmd, timeout, out, &mut |s| send(s))?,
+                .execute(cmd, timeout, out, &mut send, &mut logs)?,
+            None => executor.execute(cmd, timeout, out, &mut |s| send(s), &mut logs)?,
         };
         ensure!(
             reply.code == 0,
@@ -318,7 +340,7 @@ impl Run<'_> {
             reply.code,
             reply.log.escape_debug()
         );
-        result_frames(out, tasks.len())
+        result_frames(out, tasks.len(), logs.failed_outputs())
     }
 
     pub(super) fn dispatch<'a>(
@@ -392,6 +414,24 @@ impl Run<'_> {
 mod tests {
     use super::*;
     use std::cmp::Reverse;
+
+    #[test]
+    fn accept_failure_artifacts_only_when_requested_and_keep_member_failed() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("0");
+        fs::create_dir_all(dir.join("outputs"))?;
+        fs::write(dir.join("outputs/report"), "details")?;
+        fs::write(
+            dir.join("result.json"),
+            r#"{"code":7,"elapsed_ms":1,"log":""}"#,
+        )?;
+        assert!(result_frames(root.path(), 1, false).is_err());
+        let received = result_frames(root.path(), 1, true)?;
+        assert_eq!(received[0].reply.code, 7);
+        assert!(received[0].reply.failed_outputs);
+        assert_eq!(fs::read(received[0].output.join("report"))?, b"details");
+        Ok(())
+    }
 
     #[test]
     fn oversized_union_falls_back_before_dispatch() {

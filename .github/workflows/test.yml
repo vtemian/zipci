@@ -11,8 +11,17 @@ jobs:
           persist-credentials: false
       - run: cargo fmt --check
       - run: cargo test --locked
+      - name: Check the offline Ubuntu source package
+        run: |
+          cargo fetch --locked --target x86_64-unknown-linux-gnu --target aarch64-unknown-linux-gnu
+          python3 packaging/launchpad/prepare.py --stage-only "$RUNNER_TEMP/zipci-source"
+          cd "$RUNNER_TEMP"/zipci-source/zipci-*/
+          CARGO_HOME="$RUNNER_TEMP/zipci-offline" cargo check --tests --frozen
       - run: python3 tests/test_compare_inputs.py
       - run: python3 tests/test_dependency_snapshot.py
+      - run: python3 tests/test_provision.py
+      - run: python3 tests/test_package_release.py
+      - run: python3 tests/test_console.py
       - run: cargo run --locked -- check
       - run: python3 scripts/onboard-smoke.py --host ci --zipci target/debug/zipci --preview
   benchmark-tests:
@@ -24,3 +33,17 @@ jobs:
       - run: python3 tests/test_benchmark.py
       - run: python3 tests/test_matched.py
       - run: python3 tests/test_runtime.py
+  source-drive:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: test -c /dev/kvm
+      - run: sudo apt-get update -qq
+      - run: sudo apt-get install -y --no-install-recommends busybox-static musl-tools
+      - run: rustup target add x86_64-unknown-linux-musl
+      - run: cargo build --locked --release --target x86_64-unknown-linux-musl
+      - run: sudo usermod -aG kvm runner
+      - run: sg kvm -c "python3 scripts/source-smoke.py"

@@ -569,3 +569,29 @@ fn explicit_large_pipeline_round_trips_with_separate_timing_limit() -> Result<()
     f.optimize(&["--pipeline", "link.toml"], false)?;
     Ok(())
 }
+
+#[test]
+fn parent_hints_cannot_hide_explicit_exclusions() -> Result<()> {
+    let f = Fixture::new("[jobs.unit]\ninputs=[]\ncommand='true'\n")?;
+    fs::create_dir(f.repo().join("src/pkg"))?;
+    fs::write(f.repo().join("src/pkg/main.js"), "")?;
+    fs::write(f.repo().join("src/pkg/t.js"), "")?;
+    fs::write(
+        f.repo().join("zipci.toml"),
+        r#"[jobs.unit]
+inputs=["src/pkg"]
+exclude_inputs=["src/pkg/t.js"]
+command="node src/pkg/t.js"
+cache=true
+"#,
+    )?;
+    f.commit()?;
+    let result = f.optimize(&["--apply-hints", "--output", "output.toml"], false)?;
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exclude_inputs")
+    );
+    Ok(())
+}

@@ -1,0 +1,258 @@
+use std::{
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpListener,
+    os::unix::fs::PermissionsExt,
+    process::Command,
+    thread,
+};
+
+fn client(server: &str) -> anyhow::Result<(tempfile::TempDir, Command)> {
+    let home = tempfile::tempdir()?;
+    let dir = home.path().join(".config/zipci");
+    fs::create_dir_all(&dir)?;
+    fs::write(dir.join("token"), "client-token\n")?;
+    fs::set_permissions(dir.join("token"), fs::Permissions::from_mode(0o600))?;
+    fs::write(
+        dir.join("client.toml"),
+        format!("server='{server}'\nrepo='demo'\ntoken_file='token'"),
+    )?;
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zipci"));
+    cmd.env("HOME", home.path());
+    Ok((home, cmd))
+}
+
+fn get(args: &[&str], pages: Vec<(&'static str, &'static str)>) -> anyhow::Result<String> {
+    requests(args, pages, None)
+}
+
+fn requests(
+    args: &[&str],
+    pages: Vec<(&'static str, &'static str)>,
+    post: Option<&'static str>,
+) -> anyhow::Result<String> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let (_home, mut cmd) = client(&format!("http://{}/", listener.local_addr()?))?;
+    let server = thread::spawn(move || {
+        for (path, body) in pages {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
+            }
+            let method = if post.is_some() { "POST" } else { "GET" };
+            assert!(
+                headers.starts_with(&format!("{method} /api/repos/demo/runs{path} HTTP/1.1\r\n"))
+            );
+            if let Some(payload) = post {
+                assert!(headers.contains("\r\nContent-Type: application/json\r\n"));
+                assert!(headers.contains("\r\nX-ZipCI-Request: 1\r\n"));
+                assert!(headers.contains(&format!("\r\nContent-Length: {}\r\n", payload.len())));
+                let mut data = vec![0; payload.len()];
+                reader.read_exact(&mut data).unwrap();
+                assert_eq!(data, payload.as_bytes());
+            }
+            assert!(headers.contains("\r\nAuthorization: Bearer client-token\r\n"));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let out = cmd.args(args).output()?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    server.join().unwrap();
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+#[test]
+fn lists_runs_and_paginates_in_json() -> anyhow::Result<()> {
+    let body = r#"{"runs":[{"id":418,"phase":"running","target":{"sha":"abcdef123456789","review":{"number":4}},"title":"hello\n\u001bworld"}]}"#;
+    let text = get(&["runs"], vec![("", body)])?;
+    assert_eq!(text, "418  running      abcdef123456  PR #4 helloworld\n");
+    let json = get(
+        &["client", "runs", "--before", "418", "--json"],
+        vec![("?before=418", r#"{"runs":[]}"#)],
+    )?;
+    assert_eq!(json.trim(), r#"{"runs":[]}"#);
+    Ok(())
+}
+
+#[test]
+fn rejects_unsafe_servers_and_unprotected_tokens_before_connecting() -> anyhow::Result<()> {
+    for server in [
+        "http://localhost",
+        "http://ci.example.org",
+        "http://127.0.0.1@ci.example.org",
+        "http://[::2]:1234",
+        "https://ci.example.org/?url",
+        "https://user:password@ci.example.org",
+        "file:///tmp/localhost",
+    ] {
+        let (home, mut cmd) = client(server)?;
+        let out = cmd.env("PATH", home.path()).arg("runs").output()?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("HTTPS origin"));
+    }
+    let (home, mut cmd) = client("https://ci.example.org:443")?;
+    let token = home.path().join(".config/zipci/token");
+    cmd.env("PATH", home.path()).arg("runs");
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o644))?;
+    assert!(String::from_utf8(cmd.output()?.stderr)?.contains("token file must be private"));
+    fs::set_permissions(&token, fs::Permissions::from_mode(0o600))?;
+    fs::write(&token, "secret\r\nX-header: injected")?;
+    let out = String::from_utf8(cmd.output()?.stderr)?;
+    assert!(out.contains("invalid client token") && !out.contains("secret"));
+    let dest = token.with_extension("other");
+    fs::rename(&token, &dest)?;
+    std::os::unix::fs::symlink(dest, token)?;
+    assert!(String::from_utf8(cmd.output()?.stderr)?.contains("reading client token"));
+    Ok(())
+}
+
+#[test]
+fn curl_receives_credentials_only_on_stdin_and_never_relays_redirect_bodies() -> anyhow::Result<()>
+{
+    let (home, mut cmd) = client("https://ci.example.org")?;
+    let curl = home.path().join("curl");
+    fs::write(
+        &curl,
+        r#"#!/bin/sh
+set -eu
+[ "$1" = "--disable" ]
+case "$*" in *client-token*|*--location*) exit 7 ;; esac
+IFS= read -r header
+[ "$header" = "Authorization: Bearer client-token" ]
+printf 'private response content\n302'
+"#,
+    )?;
+    fs::set_permissions(&curl, fs::Permissions::from_mode(0o700))?;
+    let out = cmd
+        .env("PATH", home.path())
+        .env_remove("HOME")
+        .args(["runs", "--config"])
+        .arg(home.path().join(".config/zipci/client.toml"))
+        .output()?;
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let error = String::from_utf8(out.stderr)?;
+    assert!(
+        error.contains("HTTP 302") && !error.contains("private") && !error.contains("client-token")
+    );
+    Ok(())
+}
+
+#[test]
+fn json_safely_encodes_terminal_controls_without_losing_data() -> anyhow::Result<()> {
+    let body = r#"{"runs":[{"title":"headline\u009b\u202e"}]}"#;
+    let text = get(&["runs", "--json"], vec![("", body)])?;
+    assert_eq!(text.trim(), body);
+    Ok(())
+}
+
+#[test]
+fn follows_job_logs_through_idle_pages_and_sanitizes_text() -> anyhow::Result<()> {
+    let text = get(
+        &["logs", "418", "--job", "django", "--follow"],
+        vec![
+            (
+                "/418/logs?job=django&offset=0",
+                r#"{"text":"first\n","offset":19,"done":false}"#,
+            ),
+            (
+                "/418/logs?job=django&offset=19",
+                r#"{"text":"","offset":19,"done":false}"#,
+            ),
+            (
+                "/418/logs?job=django&offset=19",
+                r#"{"text":"\tsecond\r\u001b\u009b\u202e\n","offset":32,"done":true}"#,
+            ),
+        ],
+    )?;
+    assert_eq!(text, "first\n\tsecond\n");
+    Ok(())
+}
+
+#[test]
+fn resumes_default_runner_logs_and_stops_when_caught_up() -> anyhow::Result<()> {
+    let text = get(
+        &["client", "logs", "418", "--offset", "13", "--json"],
+        vec![
+            (
+                "/418/logs?job=@runner&offset=13",
+                r#"{"text":"next","offset":31,"done":false}"#,
+            ),
+            (
+                "/418/logs?job=@runner&offset=31",
+                r#"{"text":"","offset":31,"done":false}"#,
+            ),
+        ],
+    )?;
+    let page: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(page["offset"], 31);
+    assert_eq!(page["text"], "next");
+    assert_eq!(page["done"], false);
+    Ok(())
+}
+
+#[test]
+fn rejects_bad_log_requests_without_sending_credentials() -> anyhow::Result<()> {
+    let (home, mut cmd) = client("https://ci.example.org")?;
+    let out = cmd
+        .env("PATH", home.path())
+        .args(["logs", "418", "--job", "a&offset=123"])
+        .output()?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)?.contains("invalid job name"));
+    Ok(())
+}
+
+#[test]
+fn posts_rerun_and_cancel_with_the_requested_scope() -> anyhow::Result<()> {
+    let next = r#"{"id":419,"phase":"queued","target":{"sha":"abc"},"rerun_of":418}"#;
+    let text = requests(
+        &["rerun", "418", "--failed"],
+        vec![("/418/rerun", next)],
+        Some(r#"{"failed":true}"#),
+    )?;
+    assert_eq!(text, "419  queued       abc\n");
+    let full = requests(
+        &["client", "rerun", "418", "--json"],
+        vec![("/418/rerun", next)],
+        Some(r#"{"failed":false}"#),
+    )?;
+    let run: serde_json::Value = serde_json::from_str(&full)?;
+    assert_eq!(run["id"], 419);
+    assert_eq!(run["rerun_of"], 418);
+    let cancel = requests(
+        &["cancel", "418", "--json"],
+        vec![("/418/cancel", r#"{"id":418,"phase":"cancelling"}"#)],
+        Some(r#"{"failed":false}"#),
+    )?;
+    let run: serde_json::Value = serde_json::from_str(&cancel)?;
+    assert_eq!(run["phase"], "cancelling");
+    Ok(())
+}
+
+#[test]
+fn rejects_missing_ids_and_mismatched_action_flags() -> anyhow::Result<()> {
+    for args in [
+        &["cancel", "418", "--failed"][..],
+        &["rerun", "--failed"],
+        &["rerun", "418", "--follow"],
+        &["cancel", "0"],
+        &["server", "cancel", "418"],
+    ] {
+        let (home, mut cmd) = client("https://ci.example.org")?;
+        let out = cmd.env("PATH", home.path()).args(args).output()?;
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("starting curl"));
+    }
+    Ok(())
+}

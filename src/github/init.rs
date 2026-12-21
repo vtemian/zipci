@@ -1,5 +1,6 @@
 //! Create only service-owned files. A repeat never changes a trust decision.
 use super::*;
+use std::collections::BTreeMap;
 
 const USAGE: &str =
     "zipci server github init --config /absolute/FILE --repo OWNER/REPO --branch BRANCH
@@ -53,13 +54,25 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     ensure!(path.is_absolute(), "use an absolute --config path");
     let generate = !flags.contains_key("--secret-file");
     let cfg = Config {
+        details_base: None,
+        record_only: false,
+        https_fetch: false,
+        execution: Default::default(),
+        installation_token: Default::default(),
+        installation_id: None,
+        app_private_key_file: None,
+        checks_app_id: None,
+        retention_attempts: None,
+        trusted_pr_authors: vec![],
         repo: flags.remove("--repo").context(USAGE)?,
         branch: flags.remove("--branch").context(USAGE)?,
-        token_file: flags.remove("--token-file").context(USAGE)?.into(),
-        secret_file: flags
-            .remove("--secret-file")
-            .unwrap_or_else(|| format!("{file}.key"))
-            .into(),
+        token_file: Some(flags.remove("--token-file").context(USAGE)?.into()),
+        secret_file: Some(
+            flags
+                .remove("--secret-file")
+                .unwrap_or_else(|| format!("{file}.key"))
+                .into(),
+        ),
         state: flags
             .remove("--state")
             .unwrap_or_else(|| format!("{file}.state"))
@@ -73,35 +86,33 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         approvers,
     };
     cfg.validate()?;
+    let key = cfg.secret_file.as_deref().context("missing webhook key")?;
     ensure!(
-        cfg.state != cfg.secret_file && cfg.state != path,
+        cfg.state != key && cfg.state != path,
         "use a dedicated state directory"
     );
     let serialized = toml::to_string(&cfg)?;
     let exists = path.try_exists()?;
     if exists {
         ensure!(
-            Config::load(path)? == cfg,
+            toml::to_string(&Config::read(path)?)? == serialized,
             "existing config differs, review it or use a new path"
         );
     }
     let mut result = if dry {
         cfg.settings()
     } else {
-        token(&cfg.token_file).context("check the private status token file")?;
+        token(cfg.token_file.as_deref().context("missing token")?)
+            .context("check the private status token file")?;
         let report = cfg.policy_report()?;
         if !exists && generate {
             let mut random = [0; 32];
             File::open("/dev/urandom")?.read_exact(&mut random)?;
-            create(
-                &cfg.secret_file,
-                format!("{:x}", Sha256::digest(random)).as_bytes(),
-            )
-            .context(
+            create(key, format!("{:x}", Sha256::digest(random)).as_bytes()).context(
                 "cannot create webhook key, use --secret-file for an existing reviewed secret",
             )?;
         }
-        cfg.credentials()?;
+        cfg.webhook_key()?;
         if !exists {
             create(path, serialized.as_bytes())?;
         }

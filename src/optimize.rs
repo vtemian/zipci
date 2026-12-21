@@ -71,6 +71,10 @@ struct Report {
     created: bool,
 }
 
+pub(crate) fn read_pipeline(file: &str) -> Result<Pipeline> {
+    Pipeline::from_file(file, &read(file, PIPELINE_LIMIT)?)
+}
+
 fn read(file: &str, limit: u64) -> Result<String> {
     let source = fs::File::options()
         .read(true)
@@ -210,7 +214,9 @@ fn review(
     for path in candidates {
         if tracked(repo, path) {
             hints.suggested_inputs.insert(path.to_owned());
-            if !covered(&job.inputs, path) && !covered(&hints.missing_inputs, path) {
+            if (!covered(&job.inputs, path) || job.exclude_inputs.iter().any(|e| e == path))
+                && !covered(&hints.missing_inputs, path)
+            {
                 hints.missing_inputs.push(path.to_owned());
             }
         }
@@ -334,7 +340,7 @@ fn optimize(args: Vec<String>) -> Result<Report> {
             .join(".cache/zipci"),
     };
     let pipeline = match cfg.get("--pipeline") {
-        Some(file) => Pipeline::from_file(file, &read(file, PIPELINE_LIMIT)?)?,
+        Some(file) => read_pipeline(file)?,
         None => repo.config()?,
     };
     let members = validate(&repo, pipeline.clone())?;
@@ -373,6 +379,12 @@ fn optimize(args: Vec<String>) -> Result<Report> {
         }
         let hints = review(&repo, &pipeline, &members, name, job);
         if report.applied_hints {
+            ensure!(
+                !job.exclude_inputs
+                    .iter()
+                    .any(|p| hints.suggested_inputs.contains(p)),
+                "{name}: a suggested input is explicitly excluded, review exclude_inputs"
+            );
             job.inputs.extend(hints.missing_inputs.iter().cloned());
             job.needs.extend(hints.missing_needs.iter().cloned());
         }

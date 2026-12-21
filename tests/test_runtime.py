@@ -156,6 +156,36 @@ class RuntimeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "checksum"):
             runtime.locked(self.directory, None, changed)
 
+    def test_layer_pins_installed_guest_and_rechecks_after_copy(self):
+        agent = self.directory / "zipci"
+        agent.write_bytes(b"synthetic executable")
+
+        def extract(args):
+            self.assertEqual(args[:-1], ["/usr/bin/dpkg-deb", "-x", "dummy"])
+            (args[-1] / "usr/bin").mkdir(parents=True)
+
+        with (patch.object(sys, "argv", ["-c", str(agent), "snapshot"]),
+              patch.object(runtime, "run", side_effect=extract),
+              patch.object(runtime, "cached", side_effect=AssertionError("unexpected download"))):
+            extra = runtime.download_tools(None, self.directory, {})
+            self.assertEqual(extra, {})
+            helper = SimpleNamespace(GUEST_SHA=runtime.guest_digest(), FC_SHA="f", KERNEL_SHA="k")
+            first = runtime.runtime_key({}, {}, helper)
+            root = self.directory / "image"
+            runtime.assemble(root, ["dummy"], extra, {}, helper.GUEST_SHA)
+            staged = root / "usr/local/bin/zipci"
+            self.assertEqual(staged.read_bytes(), agent.read_bytes())
+            self.assertEqual(stat.S_IMODE(staged.stat().st_mode), 0o755)
+            agent.write_bytes(b"updated executable")
+            with self.assertRaisesRegex(ValueError, "executable changed"):
+                runtime.assemble(self.directory / "next", ["dummy"], extra, {}, helper.GUEST_SHA)
+            helper.GUEST_SHA = runtime.guest_digest()
+            self.assertNotEqual(first, runtime.runtime_key({}, {}, helper))
+            agent.unlink()
+            agent.symlink_to(staged)
+            with self.assertRaises(OSError):
+                runtime.guest_digest()
+
     def test_reuse_verified_layer_without_network_or_worker(self):
         tools = {"python": "3.12"}
         helper = SimpleNamespace(GUEST_SHA="fixture")

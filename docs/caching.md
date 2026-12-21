@@ -4,6 +4,34 @@ ZipCI first checks for a successful result with the same job definition, selecte
 
 For cold runs, the [per-run Git blob cache](blob-cache.md) shares reads of large files between jobs. [Fixture producers](pipelines.md#share-deterministic-fixtures) can generate common data once for several consumers.
 
+## Exclude reviewed files from a job
+
+When a directory contains both production code and tests, a build that never needs
+the tests can leave those files out of its workspace. Keep a separate job that
+actually runs them.
+
+```toml
+[jobs.build]
+inputs = ["lib"]
+exclude_inputs = ["lib/parser.test.js"]
+command = "node lib/build.js"
+cache = true
+
+[jobs.test]
+inputs = ["lib"]
+command = "node --test lib/parser.test.js"
+cache = true
+```
+
+Each exclusion must name one tracked regular file selected through a directory
+or `.`. A missing path, duplicate, direct include conflict or empty result is
+an error. New files are included by default. The same paths feed the cache key,
+diff, plan and guest checkout. YAML tasks accept the same field.
+
+Check that a clean build produces identical outputs before adopting a narrower
+selection. Keep files needed by discovery, generated code and dynamic imports.
+Compare a test edit and a production edit with `zipci client diff`.
+
 ## Inspect a plan
 
 Run the following commands in a repository with at least two commits. Use the same [snapshot profile](snapshots.md) and state directory as the run you want to inspect.

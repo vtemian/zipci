@@ -170,7 +170,16 @@ fn profile_checks(checks: &mut Vec<Check>, path: &Path, server: bool, uid: u32) 
         "Pass a readable profile.toml under 1 MiB with a valid SHA-256 ID and disk policy.",
     ));
     let p = profile.filter(|_| server)?;
-    let files: [&Path; 4] = [&p.firecracker, &p.snapshot, &p.memory, &p.rootfs];
+    let mut files: Vec<&Path> = vec![&p.firecracker, &p.snapshot, &p.memory, &p.rootfs];
+    if let Some(disk) = &p.source_disk {
+        files.push(&disk.path);
+        checks.push(Check::new(
+            "source_disk",
+            sealed(&disk.path, false, uid) && disk.check().is_ok(),
+            "Sealed source index matches its pin.",
+            "Restore the sealed source drive used at capture.",
+        ));
+    }
     checks.push(Check::new(
         "permissions",
         sealed(path, false, uid)

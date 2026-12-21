@@ -36,6 +36,16 @@ pub(crate) struct Outcome {
     pub code: i32,
     pub elapsed_ms: u64,
     pub log: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timings_us: Option<MemberTimings>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct MemberTimings {
+    project: u64,
+    command: u64,
+    cleanup: u64,
 }
 
 struct Inputs {
@@ -179,6 +189,8 @@ fn execute(
     src: &Inputs,
     deps: &Inputs,
     destination: &Path,
+    stream: Option<&File>,
+    capture: bool,
     cleanup: fn() -> Result<()>,
 ) -> Result<Outcome> {
     let started = Instant::now();
@@ -196,7 +208,11 @@ fn execute(
     deps.project(&local_deps, &BTreeSet::from([MANIFEST, RUNNER]))?;
     fs::create_dir(&out)?;
     fs::create_dir(&tmp)?;
-    let log = tempfile::NamedTempFile::new_in(destination)?;
+    let mut log = match stream {
+        Some(file) => file.try_clone()?,
+        None => tempfile::tempfile_in(destination)?,
+    };
+    let command = Instant::now();
     let mut child = Command::new("/bin/sh")
         .arg("-ec")
         .arg(&job.command)
@@ -209,42 +225,110 @@ fn execute(
         .env("ZIPCI_OUT", &out)
         .env("TMPDIR", tmp)
         .stdin(Stdio::null())
-        .stdout(log.as_file().try_clone()?)
-        .stderr(log.as_file().try_clone()?)
+        .stdout(log.try_clone()?)
+        .stderr(log.try_clone()?)
         .process_group(0)
         .spawn()?;
     let code = wait(&mut child, Duration::from_secs(job.timeout_secs))?;
+    let finished = Instant::now();
     cleanup()?;
     if code == 0 {
         wire::scan(&out)?;
+    }
+    if code == 0 || (capture && wire::diagnostic_files(&out)) {
         fs::rename(&out, destination.join("outputs"))?;
     }
-    let text = wire::limit_log(log.path().to_owned())?;
-    log.close()?;
+    let text = if stream.is_none() {
+        use io::Seek;
+        log.rewind()?;
+        wire::read_log(log)?
+    } else {
+        // Release excess space now, even while the guest drains the prefix.
+        let budget =
+            crate::live::limit(env::var(crate::live::BATCH_EXTENDED).as_deref() == Ok("1"));
+        crate::live::compact(&log, budget)?;
+        String::new()
+    };
     // Only one private copy of the input union needs to fit alongside the
     // original. A failed cleanup must stop the batch before allocating more.
     workspace.close()?;
+    let end = Instant::now();
     Ok(Outcome {
+        timings_us: crate::benchmark::enabled().then(|| MemberTimings {
+            project: (command - started).as_micros() as u64,
+            command: (finished - command).as_micros() as u64,
+            cleanup: (end - finished).as_micros() as u64,
+        }),
         code,
-        elapsed_ms: started.elapsed().as_millis() as u64,
+        elapsed_ms: (end - started).as_millis() as u64,
         log: text,
     })
 }
 
-fn run(src: &Path, deps: &Path, out: &Path, cleanup: fn() -> Result<()>) -> Result<()> {
+fn run(
+    src: &Path,
+    deps: &Path,
+    out: &Path,
+    log_dir: Option<&Path>,
+    capture: bool,
+    cleanup: fn() -> Result<()>,
+) -> Result<()> {
     ensure!(
         out.symlink_metadata()?.is_dir() && fs::read_dir(out)?.next().is_none(),
         "expected empty batch output directory"
     );
     let sources = Inputs::scan(src)?;
     let dependencies = Inputs::scan(deps)?;
-    for (i, job) in members(&dependencies, &sources)?.iter().enumerate() {
+    let jobs = members(&dependencies, &sources)?;
+    // Open every descriptor before any member runs, outside the projection
+    // and output trees. Commands inherit only their own stdout and stderr.
+    let mut logs = vec![];
+    if let Some(dir) = log_dir {
+        ensure!(
+            dir.symlink_metadata()?.is_dir() && fs::read_dir(dir)?.count() == jobs.len(),
+            "wrong batch log count"
+        );
+        for i in 0..jobs.len() {
+            let file = File::options()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+                .open(dir.join(i.to_string()))?;
+            let meta = file.metadata()?;
+            ensure!(
+                meta.is_file() && meta.nlink() == 1 && meta.len() == 0,
+                "invalid batch log"
+            );
+            logs.push(file);
+        }
+    }
+    let mut diagnostics = vec![];
+    for (i, job) in jobs.iter().enumerate() {
         let destination = out.join(i.to_string());
         fs::create_dir(&destination)?;
-        let result = execute(job, &sources, &dependencies, &destination, cleanup)
-            .with_context(|| format!("batch member {i}"))?;
+        let result = execute(
+            job,
+            &sources,
+            &dependencies,
+            &destination,
+            logs.get(i),
+            capture,
+            cleanup,
+        )
+        .with_context(|| format!("batch member {i}"))?;
         File::create_new(destination.join("result.json"))?
             .write_all(&serde_json::to_vec(&result)?)?;
+        let files = destination.join("outputs");
+        if capture && result.code != 0 && files.try_exists()? {
+            diagnostics.push(files);
+        }
+    }
+    // Preserve successful peers if adding diagnostic files would exceed
+    // the shared transfer budget (including metadata and result files).
+    if !diagnostics.is_empty() && !wire::diagnostic_files(out) {
+        for files in diagnostics {
+            fs::remove_dir_all(files)?;
+        }
     }
     Ok(())
 }
@@ -267,7 +351,9 @@ pub(crate) fn guest() -> Result<()> {
     };
     #[cfg(not(target_os = "linux"))]
     let cleanup = || Ok(());
-    run(&src, &deps, &out, cleanup)
+    let logs = env::var_os(crate::live::BATCH_LOGS).map(PathBuf::from);
+    let capture = logs.is_some() && env::var(crate::live::FAILED_OUTPUTS).as_deref() == Ok("1");
+    run(&src, &deps, &out, logs.as_deref(), capture, cleanup)
 }
 
 #[cfg(test)]
@@ -309,7 +395,7 @@ mod tests {
 
         fn run(&self, jobs: &[Member]) -> Result<()> {
             fs::write(self.deps.join(MANIFEST), serde_json::to_vec(jobs)?)?;
-            run(&self.src, &self.deps, &self.out, || Ok(()))
+            run(&self.src, &self.deps, &self.out, None, false, || Ok(()))
         }
 
         fn outcome(&self, i: usize) -> Result<Outcome> {
@@ -384,6 +470,59 @@ mod tests {
         }
         assert!(!f.out.join("0/outputs").exists());
         assert!(!f.out.join("1/outputs").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn verify_all_log_handles_before_running_any_member() -> Result<()> {
+        let f = Fixture::new()?;
+        let logs = tempfile::tempdir()?;
+        let run_live = || run(&f.src, &f.deps, &f.out, Some(logs.path()), false, || Ok(()));
+        let jobs = [
+            task("head -c 300000 /dev/zero", &[]),
+            task("printf error >&2; exit 7", &[]),
+        ];
+        fs::write(f.deps.join(MANIFEST), serde_json::to_vec(&jobs)?)?;
+        let first = logs.path().join("0");
+        let second = logs.path().join("1");
+        File::create_new(&first)?;
+        assert!(run_live().is_err());
+        symlink(&first, &second)?;
+        assert!(run_live().is_err());
+        assert_eq!(fs::read_dir(&f.out)?.count(), 0);
+        fs::remove_file(&second)?;
+        File::create_new(&second)?;
+        run_live()?;
+        assert_eq!(first.metadata()?.len(), wire::LOG_LIMIT);
+        assert_eq!(fs::read(second)?, b"error");
+        assert_eq!(f.outcome(1)?.code, 7);
+        assert!(f.outcome(0)?.log.is_empty() && f.outcome(1)?.log.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn failed_member_diagnostics_are_optional_and_unsafe_files_do_not_break_peers() -> Result<()> {
+        for capture in [false, true] {
+            let f = Fixture::new()?;
+            let logs = tempfile::tempdir()?;
+            let jobs = [
+                task(r#"printf good > "$ZIPCI_OUT/success""#, &[]),
+                task(r#"printf bad > "$ZIPCI_OUT/report"; exit 7"#, &[]),
+                task(r#"ln -s / "$ZIPCI_OUT/link"; exit 8"#, &[]),
+            ];
+            for i in 0..jobs.len() {
+                File::create_new(logs.path().join(i.to_string()))?;
+            }
+            fs::write(f.deps.join(MANIFEST), serde_json::to_vec(&jobs)?)?;
+            run(&f.src, &f.deps, &f.out, Some(logs.path()), capture, || {
+                Ok(())
+            })?;
+            assert_eq!(fs::read(f.out.join("0/outputs/success"))?, b"good");
+            assert_eq!(f.outcome(1)?.code, 7);
+            assert_eq!(f.out.join("1/outputs/report").exists(), capture);
+            assert_eq!(f.outcome(2)?.code, 8);
+            assert!(!f.out.join("2/outputs").exists());
+        }
         Ok(())
     }
 

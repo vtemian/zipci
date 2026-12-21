@@ -23,8 +23,9 @@ TARGETS = {
 # Never recursively package a checkout, a target directory or unreviewed local docs.
 FILES = (
     "LICENSE", "README.md", "Cargo.toml", "zipci.toml",
-    "docs/benchmarks.md", "docs/caching.md", "docs/first-worker.md", "docs/github.md", "docs/install.md",
-    "docs/pipelines.md", "docs/releases.md", "docs/snapshots.md", "docs/workers.md",
+    "docs/benchmarks.md", "docs/caching.md", "docs/client-api.md", "docs/console.md",
+    "docs/deployments.md", "docs/first-worker.md", "docs/github.md", "docs/github-checks.md", "docs/github-integration.md",
+    "docs/install.md", "docs/pipelines.md", "docs/releases.md", "docs/results.md", "docs/server.md", "docs/snapshots.md", "docs/workers.md",
     "skills/zipci/SKILL.md",
     "examples/shared-fixtures/zipci.toml",
     "scripts/init", "scripts/snapshot.py", "scripts/dependency_snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",
@@ -124,8 +125,8 @@ Section: devel
 Priority: optional
 Maintainer: Vlad Temian <vladtemian@gmail.com>
 Installed-Size: {size}
-Depends: git, openssh-client, python3 (>= 3.10)
-Suggests: ca-certificates, curl, e2fsprogs, busybox-static, strace, sudo
+Depends: ca-certificates, curl, git, openssh-client, python3 (>= 3.10)
+Suggests: openssl, e2fsprogs, busybox-static, strace, sudo
 Homepage: https://github.com/vtemian/zipci
 Description: Self-hosted CI runner for Firecracker snapshots
  Plan and submit reviewed Git jobs over SSH. Workers need Linux KVM

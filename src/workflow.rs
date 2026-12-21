@@ -33,10 +33,14 @@ struct Task {
     command: String,
     #[serde(default = "full_tree")]
     inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_inputs: Vec<String>,
     #[serde(default, deserialize_with = "needs")]
     needs: Vec<String>,
     #[serde(default)]
     cache: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    secrets: Vec<String>,
     timeout_secs: Option<u64>,
     slots: Option<usize>,
     priority: Option<u32>,
@@ -468,7 +472,9 @@ impl ActionJob {
             priority: None,
             auto_inputs: None,
             batch_group: None,
+            secrets: vec![],
             content_only: vec![],
+            exclude_inputs: vec![],
             profile: None,
             bundles: None,
             fixture: None,

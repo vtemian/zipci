@@ -1,9 +1,11 @@
 mod adaptive;
+mod affinity;
 mod agent;
 mod batch_guest;
 mod benchmark;
 mod blob_cache;
 mod cases;
+mod client_api;
 mod doctor;
 mod environment;
 mod explain;
@@ -12,6 +14,7 @@ mod github;
 mod history;
 mod hook;
 mod input_cache;
+mod live;
 mod merkle;
 mod migration;
 mod observe;
@@ -21,8 +24,11 @@ mod proof;
 mod provision;
 mod remote;
 mod requirements;
+mod results;
+mod secrets;
 mod setup_server;
 mod skill;
+mod source_disk;
 mod store;
 mod trace;
 mod vm;
@@ -60,10 +66,14 @@ struct Job {
     command: String,
     profile: Option<String>,
     inputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    exclude_inputs: Vec<String>,
     #[serde(default)]
     needs: Vec<String>,
     #[serde(default)]
     cache: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    secrets: Vec<String>,
     #[serde(default = "timeout_default")]
     timeout_secs: u64,
     #[serde(default = "one_slot")]
@@ -90,6 +100,14 @@ struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shards: Option<crate::cases::Shards>,
 }
+type Selectors<'a> = (&'a [String], &'a [String]);
+
+impl Job {
+    fn selectors(&self) -> Selectors<'_> {
+        (&self.inputs, &self.exclude_inputs)
+    }
+}
+
 fn one_slot() -> usize {
     1
 }
@@ -103,6 +121,18 @@ fn name_ok(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 impl Pipeline {
+    // Resolve placement before cache lookup. A job must use the same
+    // snapshot even when its peers hit the cache and it runs alone.
+    fn batch_profile(&mut self, name: &str) -> Result<()> {
+        ensure!(name_ok(name), "invalid --batch-profile name");
+        for job in self.jobs.values_mut() {
+            if job.batch_group.is_some() && job.profile.is_none() {
+                job.profile = Some(name.to_owned());
+            }
+        }
+        Ok(())
+    }
+
     fn from_file(path: &str, text: &str) -> Result<Self> {
         if path.ends_with(".yml") || path.ends_with(".yaml") {
             Self::parse(&workflow::yaml(text)?)
@@ -128,6 +158,13 @@ impl Pipeline {
                 ensure!(name_ok(profile), "{name}: invalid profile name");
             }
             ensure!(name_ok(name), "invalid job name {name:?}");
+            if !j.secrets.is_empty() {
+                secrets::validate(&j.secrets).with_context(|| format!("job {name}"))?;
+                ensure!(
+                    !j.cache && j.batch_group.is_none(),
+                    "{name}: jobs with secrets cannot be cached or batched"
+                );
+            }
             ensure!((1..=64).contains(&j.slots), "{name}: expected 1–64 slots");
             ensure!(
                 !j.command.is_empty() && j.command.len() <= 128 * 1024,
@@ -158,6 +195,16 @@ impl Pipeline {
                     !j.bundles.contains_key("batch-runner"),
                     "{name}: batch-runner is reserved"
                 );
+            }
+            if !j.exclude_inputs.is_empty() {
+                let includes: BTreeSet<_> = j.inputs.iter().collect();
+                let mut seen = BTreeSet::new();
+                for path in &j.exclude_inputs {
+                    ensure!(
+                        path_ok(path) && !includes.contains(path) && seen.insert(path),
+                        "{name}: invalid, explicitly included or duplicate exclusion {path:?}"
+                    );
+                }
             }
             let mut reviewed = BTreeSet::new();
             for path in &j.content_only {
@@ -225,7 +272,8 @@ struct Repository {
 impl Repository {
     fn git(&self) -> Command {
         let mut cmd = Command::new("git");
-        cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        cmd.env_remove("ZIPCI_SECRETS_DIR")
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .env("GIT_NO_REPLACE_OBJECTS", "1")
             .arg("-C")
             .arg(&self.path);
@@ -335,18 +383,34 @@ impl Repository {
         Ok(blobs)
     }
 
+    // Resolve positive selectors first. An exclusion is one reviewed file,
+    // never a directory, glob or permission to ignore a file still sent to a VM.
+    fn project(&self, job: &Job) -> Result<Vec<&Blob>> {
+        let mut files = self.select(&job.inputs)?;
+        if !job.exclude_inputs.is_empty() {
+            let omit: BTreeSet<_> = job.exclude_inputs.iter().collect();
+            for path in &omit {
+                ensure!(
+                    files.binary_search_by(|b| b.entry.path.cmp(*path)).is_ok(),
+                    "exclude_inputs must match a selected regular file: {path:?}"
+                );
+            }
+            files.retain(|b| !omit.contains(&b.entry.path));
+            ensure!(!files.is_empty(), "exclude_inputs removed every input");
+        }
+        Ok(files)
+    }
+
     // Share selections only within this pipeline and immutable Git revision.
     fn selections<'r, 'p>(
         &'r self,
         pipeline: &'p Pipeline,
-    ) -> Result<BTreeMap<&'p [String], Inputs<'r>>> {
+    ) -> Result<BTreeMap<Selectors<'p>, Inputs<'r>>> {
         let mut selected = BTreeMap::new();
         for (name, job) in &pipeline.jobs {
-            let inputs = match selected.entry(job.inputs.as_slice()) {
+            let inputs = match selected.entry(job.selectors()) {
                 btree_map::Entry::Vacant(slot) => slot.insert(Inputs {
-                    blobs: self
-                        .select(&job.inputs)
-                        .with_context(|| format!("job {name}"))?,
+                    blobs: self.project(job).with_context(|| format!("job {name}"))?,
                     root: OnceLock::new(),
                 }),
                 btree_map::Entry::Occupied(slot) => slot.into_mut(),
@@ -475,17 +539,18 @@ fn transfer(
     selected: blob_cache::Selection<'_, '_>,
     needs: &BTreeMap<String, Product>,
     extra: &[(Entry, Source<'_>)],
+    disk: Option<&source_disk::Disk>,
     s: &mut dyn Write,
 ) -> Result<()> {
     let files = transfer_files(selected.blobs, needs, extra)?;
-    let entries: Vec<_> = files.iter().map(|(e, _)| e.clone()).collect();
-    wire::validate_entries(&entries)?;
-    benchmark::sent(&entries);
-    wire::send(s, &entries)?;
+    let skip = source_disk::send(s, &files, disk)?;
     let mut git = None;
     let result = (|| {
         let mut pipe = None;
-        for (e, source) in files {
+        for ((e, source), on_disk) in files.into_iter().zip(skip) {
+            if on_disk {
+                continue;
+            }
             match source {
                 Source::Observer(bytes) => s.write_all(bytes)?,
                 Source::File(path) => {
@@ -803,7 +868,7 @@ fn plan(
     for n in pipeline.order()? {
         let job = &pipeline.jobs[n];
         let vm = options.executor(job, vm)?;
-        let inputs = &selected[job.inputs.as_slice()];
+        let inputs = &selected[&job.selectors()];
         let missing: Vec<_> = job
             .needs
             .iter()
@@ -899,6 +964,12 @@ impl Run<'_> {
     ) -> Result<Product> {
         let t = Instant::now();
 
+        let keys = secrets::load(
+            &job.secrets,
+            &self.repo.path,
+            self.state,
+            self.options.shared,
+        )?;
         let extras = self.options.extras(job)?;
         let command = if job.auto_inputs {
             trace::command(&job.command)
@@ -914,14 +985,20 @@ impl Run<'_> {
         fs::create_dir(&output)?;
         let executor = self.options.executor(job, self.vm)?;
         let timeout = Duration::from_secs(job.timeout_secs);
-        let mut send = |s: &mut dyn Write| transfer(self.repo, selected, deps, &extras, s);
+        let disk = worker.is_none().then(|| executor.source_disk()).flatten();
+        let mut send = |s: &mut dyn Write| transfer(self.repo, selected, deps, &extras, disk, s);
+        let names = [n];
+        let mut logs = match keys.as_ref() {
+            Some(keys) => live::Output::Local(&names, Some(keys)),
+            None => live::Output::local(&names),
+        };
         let reply = if let Some(w) = worker {
             eprintln!("{n}: worker {}", w.name);
             w.bind(job.profile.as_deref(), executor.identity())
-                .execute(&command, timeout, &output, &mut send)
+                .execute(&command, timeout, &output, &mut send, &mut logs)
                 .with_context(|| format!("worker {}", w.name))?
         } else {
-            executor.execute(&command, timeout, &output, &mut |s| send(s))?
+            executor.execute(&command, timeout, &output, &mut |s| send(s), &mut logs)?
         };
         self.finish(
             n,
@@ -950,13 +1027,12 @@ impl Run<'_> {
             duration,
         } = delivery;
         let cache_dir = item.path(self.state);
-        let log: String = reply
-            .log
-            .chars()
-            .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
-            .collect();
-        if !log.is_empty() {
-            eprintln!("[{n}]\n{}", log.trim_end());
+        live::fallback(n, &reply.log)?;
+        if reply.failed_outputs {
+            if job.auto_inputs {
+                trace::take(&output)?;
+            }
+            github::jobs::export(n, &output)?;
         }
         ensure!(reply.code == 0, GuestExit(reply.code));
         // Only final outputs, not the VM disk or temporary state, enter cache.
@@ -1017,12 +1093,13 @@ impl Run<'_> {
     }
 
     fn all(&self, pipeline: &Pipeline, max: usize) -> Result<BTreeMap<String, Product>> {
+        let recorder = github::jobs::Recorder::begin(pipeline, &self.repo.commit)?;
         let selected = self.repo.selections(pipeline)?;
         let blobs = &blob_cache::Cache::new(
             pipeline
                 .jobs
                 .values()
-                .map(|job| selected[job.inputs.as_slice()].blobs.as_slice())
+                .map(|job| selected[&job.selectors()].blobs.as_slice())
                 .collect(),
         )?;
         let report_file = self
@@ -1080,7 +1157,7 @@ impl Run<'_> {
                     };
                     visited.insert(next);
                     let job = &pipeline.jobs[next];
-                    let inputs = &selected[job.inputs.as_slice()];
+                    let inputs = &selected[&job.selectors()];
                     let prior = blocked.remove(next);
                     let waited = prior.is_some();
                     let item = match prior {
@@ -1094,9 +1171,28 @@ impl Run<'_> {
                             &done,
                         )?,
                     };
+                    if !waited && job.secrets.is_empty() {
+                        if let Some(rec) = &recorder {
+                            if let Some(product) = rec.prepare(next, &item.key)? {
+                                let ms = item.since.elapsed().as_millis() as u64;
+                                rec.finish(next, ms, Some(&product), Some("previous attempt"))?;
+                                report.insert(next.clone(),serde_json::json!({"status":"hit","source":"previous attempt","elapsed_ms":ms,"digest":product.digest}));
+                                done.insert(next.clone(), product);
+                                waiting.remove(&choice);
+                                continue;
+                            }
+                        }
+                    }
+                    let retry_failure = match &recorder {
+                        Some(rec) => rec.must_execute(next)?,
+                        None => false,
+                    };
                     let mut lock = None;
                     if job.cache {
                         let lookup = || {
+                            if retry_failure {
+                                return Ok(None);
+                            }
                             item.lookup(self.state, self.options.shared, &inputs.blobs, false)
                                 .with_context(|| format!("job {next}"))
                         };
@@ -1127,13 +1223,23 @@ impl Run<'_> {
                                 item.since.elapsed().as_secs_f64() * 1000.0
                             );
                             report.insert(next.clone(),serde_json::json!({"status":"hit","cache_explanation":explain::Finding::simple("hit"),"source":source,"waited":waited,"elapsed_ms":item.since.elapsed().as_millis(),"digest":product.digest}));
+                            if let Some(rec) = &recorder {
+                                rec.finish(
+                                    next,
+                                    item.since.elapsed().as_millis() as u64,
+                                    Some(&product),
+                                    Some(source),
+                                )?;
+                            }
                             done.insert(next.clone(), product);
                             waiting.remove(&choice);
                             continue;
                         }
                     }
                     waiting.remove(&choice);
-                    let explanation = if job.cache {
+                    let explanation = if retry_failure {
+                        explain::Finding::simple("retry_failed_job")
+                    } else if job.cache {
                         explanations.miss(
                             next,
                             job,
@@ -1153,9 +1259,12 @@ impl Run<'_> {
                         lock,
                         reason: explanation,
                     }];
-                    if self.options.batch_helper.is_some() && job.batch_group.is_some() {
+                    if self.options.batch_helper.is_some()
+                        && job.batch_group.is_some()
+                        && !recorder.as_ref().is_some_and(|r| r.retrying())
+                    {
                         let peers = planner.peers(choice, &waiting, |name, other| {
-                            let inputs = &selected[other.inputs.as_slice()];
+                            let inputs = &selected[&other.selectors()];
                             let probe = adaptive::probe(self, name, other, inputs, &done)?;
                             Ok(probe
                                 .lookup(self.state, self.options.shared, &inputs.blobs, true)?
@@ -1167,7 +1276,7 @@ impl Run<'_> {
                                 continue;
                             }
                             let other = &pipeline.jobs[name];
-                            let inputs = &selected[other.inputs.as_slice()];
+                            let inputs = &selected[&other.selectors()];
                             let item = adaptive::probe(self, name, other, inputs, &done)?;
                             let Some(lock) = try_cache_lock(self.state, &item.key)? else {
                                 continue;
@@ -1210,10 +1319,22 @@ impl Run<'_> {
                         }
                     }
                     for peer in &tasks[1..] {
+                        if let Some(rec) = &recorder {
+                            rec.prepare(peer.name, &peer.item.key)?;
+                        }
                         peer.reason.announce(peer.name);
                     }
                     let send = send.clone();
                     let worker = capacity.reserve(index, job.slots);
+                    if let Some(rec) = &recorder {
+                        for task in &tasks {
+                            rec.running(
+                                task.name,
+                                worker.map(|w| w.name.as_str()),
+                                &serde_json::to_value(&task.reason)?,
+                            )?;
+                        }
+                    }
                     let size = tasks.len();
                     launched += size;
                     executor_calls += 1;
@@ -1295,6 +1416,17 @@ impl Run<'_> {
                     if let Some(worker) = worker {
                         row["worker"] = worker.into();
                     }
+                    if let Some(rec) = &recorder {
+                        if let Err(e) = &result {
+                            github::logs::emit(name, &format!("\n{e:#}\n"))?;
+                        }
+                        rec.finish(
+                            name,
+                            duration.as_millis() as u64,
+                            result.as_ref().ok(),
+                            None,
+                        )?;
+                    }
                     report.insert(name.clone(), row);
                     match result {
                         Ok(product) => {
@@ -1361,6 +1493,10 @@ impl Run<'_> {
 }
 const HELP: &str = "ZipCI
 
+  zipci runs                           List recent runs on a ZipCI service
+  zipci logs ID [--job NAME] [--follow] Read remote logs
+  zipci rerun ID [--failed]            Request another attempt
+  zipci cancel ID                      Request cancellation
   zipci client setup --host SSH_ALIAS   Connect to an existing worker
   zipci client onboard --host ci --verify   Connect and test a worker with sample jobs
   zipci client skill                    Get the agent onboarding instructions
@@ -1373,6 +1509,10 @@ Other commands include worker, listen, guest, fingerprint and --version.";
 
 const CLIENT_HELP: &str = "ZipCI client
 
+  zipci client runs [--before ID] [--config FILE] [--json]
+  zipci client logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
+  zipci client rerun ID [--failed] [--config FILE] [--json]
+  zipci client cancel ID [--config FILE] [--json]
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
   zipci client connections [--json]
@@ -1396,13 +1536,17 @@ Pipeline commands accept --pipeline FILE, --target JOB, --repo DIR and --rev COM
 For local execution use --profile FILE in place of --connection NAME.
 For a worker pool use --profile FILE and --workers FILE.
 Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
---profiles DIR, --observer FILE and --batch-helper LINUX_ZIPCI.";
+--profiles DIR, --batch-profile NAME, --observer FILE and --batch-helper LINUX_ZIPCI.";
 
 const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
+  zipci server start [--config FILE]
   zipci server setup [--dry-run] [--json]
+  zipci server source-disk --output FILE [--group NAME] [--repo DIR] [--rev COMMIT] [--pipeline FILE] [--json]
   zipci server environment --tools python,node [--dry-run] [--json]
-  zipci server github <init|check|connect|serve|list|show|logs|cancel|rerun> --config FILE [--id ID] [--json]
+  zipci server github <init|check|connect|serve|list|history|show|logs|cancel|rerun> --config FILE [--id ID] [--json]
+  zipci server github record --config FILE (--recover | --sha SHA -- COMMAND [ARG...])
+  zipci server results --artifacts DIR [[--previous DIR ...] --json | --download JOB/FILE]
   zipci server doctor [--profile FILE] [--json]
 
 Default profile: /srv/zipci/bundle/profile.toml
@@ -1431,6 +1575,9 @@ fn cli() -> Result<()> {
         // internal guest/worker entry points for an unknown subcommand.
         match (client, action.as_str()) {
             (false, "setup") => return provision::run(args),
+            (false, "start") => return github::web::start(args),
+            (false, "results") => return results::run(args),
+            (false, "source-disk") => return source_disk::build(args),
             (false, "doctor") => {
                 let mut options = vec!["--server".into()];
                 options.extend(args);
@@ -1457,9 +1604,13 @@ fn cli() -> Result<()> {
             (false, "environment") => return environment::run(args),
             (true, "setup") => action = "setup-client".into(),
             (true, "connections") => return onboard::run(&action, args, true),
+            (true, "runs" | "logs" | "rerun" | "cancel") => {}
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),
         }
+    }
+    if matches!(action.as_str(), "runs" | "logs" | "rerun" | "cancel") {
+        return client_api::run(&action, args);
     }
     if action == "--version" {
         println!("zipci {}", env!("CARGO_PKG_VERSION"));
@@ -1475,6 +1626,7 @@ fn cli() -> Result<()> {
         return setup_server::run(args);
     }
     if action == "worker" {
+        affinity::configure()?;
         return remote::worker(args);
     }
     if action == "listen" {
@@ -1596,6 +1748,7 @@ fn pipeline_cli(
                     | "--bundles"
                     | "--observer"
                     | "--batch-helper"
+                    | "--batch-profile"
                     | "--report"
                     | "--base"
             ),
@@ -1629,6 +1782,13 @@ fn pipeline_cli(
     if !suites.is_empty() {
         pipeline.validate()?;
     }
+    if let Some(name) = cfg.get("--batch-profile") {
+        ensure!(
+            matches!(action, "plan" | "run"),
+            "--batch-profile is for run and plan"
+        );
+        pipeline.batch_profile(name)?;
+    }
     if let Some(target) = cfg.get("--target") {
         *stage = "target";
         ensure!(
@@ -1657,11 +1817,14 @@ fn pipeline_cli(
         let old = before.select(&[".".into()])?;
         let new = repo.select(&[".".into()])?;
         let mut jobs = BTreeMap::new();
+        let projections = repo.selections(&pipeline)?;
         for (name, job) in &pipeline.jobs {
-            let selected = repo.select(&job.inputs)?;
+            let selected = &projections[&job.selectors()];
+            let omit: BTreeSet<_> = job.exclude_inputs.iter().collect();
             let previous: Vec<_> = old
                 .iter()
                 .copied()
+                .filter(|b| !omit.contains(&b.entry.path))
                 .filter(|b| {
                     job.inputs.iter().any(|p| {
                         p == "."
@@ -1673,9 +1836,8 @@ fn pipeline_cli(
                     })
                 })
                 .collect();
-            let tree = merkle::root(&selected);
-            if tree != merkle::root(&previous) {
-                jobs.insert(name, merkle::changes(&previous, &selected));
+            if selected.root() != merkle::root(&previous) {
+                jobs.insert(name, merkle::changes(&previous, &selected.blobs));
             }
         }
         println!(
@@ -1732,6 +1894,8 @@ fn pipeline_cli(
         .transpose()?;
     if let Some(workers) = &pool {
         workers.check(&pipeline)?;
+    } else if action == "run" {
+        affinity::configure()?;
     }
     let max = cfg
         .get("--jobs")
@@ -1863,6 +2027,7 @@ mod tests {
             _: Duration,
             out: &Path,
             send: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
+            _: &mut live::Output,
         ) -> Result<wire::Reply> {
             self.0.fetch_add(1, Ordering::SeqCst);
             let dir = tempfile::tempdir()?;
@@ -1879,6 +2044,7 @@ mod tests {
             };
             fs::write(out.join("result"), data)?;
             Ok(wire::Reply {
+                failed_outputs: false,
                 code: 0,
                 log: String::new(),
             })
@@ -1897,6 +2063,95 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn exact_exclusions_project_the_same_files_for_keys_and_guests() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let p = root.path();
+        git(p, &["init", "-q"])?;
+        fs::create_dir(p.join("lib"))?;
+        fs::write(p.join("lib/a"), "production")?;
+        fs::write(p.join("lib/a.test"), "first")?;
+        git(p, &["add", "lib"])?;
+        let commit = || {
+            git(
+                p,
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.invalid",
+                    "commit",
+                    "-qam",
+                    "edit",
+                ],
+            )
+        };
+        commit()?;
+        let pipeline = Pipeline::from_file(
+            "ci.yaml",
+            r#"
+tasks:
+  build:
+    run: "cat lib/a"
+    inputs: [lib]
+    exclude_inputs: [lib/a.test]
+    cache: true
+  suite:
+    run: "cat lib/a.test"
+    inputs: [lib]
+    cache: true
+"#,
+        )?;
+        let keys = || -> Result<_> {
+            let repo = Repository::open(p, "HEAD")?;
+            let selected = repo.selections(&pipeline)?;
+            assert_eq!(selected.len(), 2);
+            let mut keys = BTreeMap::new();
+            for (name, job) in &pipeline.jobs {
+                let input = &selected[&job.selectors()];
+                if name == "build" {
+                    let files = transfer_files(&input.blobs, &BTreeMap::new(), &[])?;
+                    assert_eq!(files.len(), 1);
+                    assert_eq!(files[0].0.path, "src/lib/a");
+                }
+                keys.insert(
+                    name.clone(),
+                    cache_key(name, job, "vm", None, input, &BTreeMap::new())?,
+                );
+            }
+            Ok(keys)
+        };
+        let base = keys()?;
+        fs::write(p.join("lib/a.test"), "edited title")?;
+        commit()?;
+        let partial = keys()?;
+        assert_eq!(base["build"], partial["build"]);
+        assert_ne!(base["suite"], partial["suite"]);
+        fs::write(p.join("lib/a"), "production edit")?;
+        commit()?;
+        let runtime = keys()?;
+        assert_ne!(partial["build"], runtime["build"]);
+        assert_ne!(partial["suite"], runtime["suite"]);
+        let repo = Repository::open(p, "HEAD")?;
+        for excluded in [
+            "['.']",
+            "['../a']",
+            "['lib']",
+            "['lib/a','lib/a']",
+            "['lib/missing']",
+            "['lib/a','lib/a.test']",
+        ] {
+            let text =
+                format!("[jobs.x]\ninputs=['lib']\ncommand='true'\nexclude_inputs={excluded}");
+            assert!(
+                Pipeline::parse(&text)
+                    .and_then(|p| repo.selections(&p).map(|_| ()))
+                    .is_err()
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     fn cache_skips_executor_and_tracks_selected_blobs_and_dependencies() -> Result<()> {
         let repo = tempfile::tempdir()?;
@@ -2063,7 +2318,7 @@ archive='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
         )?;
         let selected = repo.selections(&pipeline)?;
         assert_eq!(selected.len(), 1);
-        let inputs = &selected[pipeline.jobs["a"].inputs.as_slice()];
+        let inputs = &selected[&pipeline.jobs["a"].selectors()];
         let key = |n: &str| {
             cache_key(
                 n,
@@ -2083,7 +2338,7 @@ archive='aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'",
             key("b")?,
             "d58fa05707ad5aec4f3c212f416e74593df4e1e47826ae32be9aaf968af0922d"
         );
-        let second = &selected[pipeline.jobs["b"].inputs.as_slice()];
+        let second = &selected[&pipeline.jobs["b"].selectors()];
         assert!(std::ptr::eq(inputs, second));
         assert_eq!(second.root.get().unwrap(), &merkle::root(&inputs.blobs));
         Ok(())
@@ -2123,7 +2378,7 @@ auto_inputs=true",
         assert_eq!(receive.try_recv()?, trace::command("read-a"));
 
         let selected = repo.selections(&pipeline)?;
-        let inputs = &selected[job.inputs.as_slice()];
+        let inputs = &selected[&job.selectors()];
         let item = Prepared::new(
             "observe",
             job,
@@ -2169,6 +2424,7 @@ auto_inputs=true",
             blob_cache::Cache::default().select(&[]),
             &BTreeMap::new(),
             &extra,
+            None,
             &mut host,
         )?;
         let entries: Vec<Entry> = wire::recv(&mut guest)?;
@@ -2253,12 +2509,14 @@ auto_inputs=true",
             _: Duration,
             out: &Path,
             _: &mut dyn FnMut(&mut UnixStream) -> Result<()>,
+            _: &mut live::Output,
         ) -> Result<wire::Reply> {
             self.0.send(command.into())?;
             if command == trace::command("read-a") {
                 fs::write(out.join(".zipci-reads-v1"), r#"["src/a"]"#)?;
             }
             Ok(wire::Reply {
+                failed_outputs: false,
                 code: i32::from(command == "fail"),
                 log: String::new(),
             })

@@ -346,3 +346,143 @@ fn worker_input_cache_requires_an_absolute_private_directory() -> Result<()> {
     assert!(fs::read_dir(cache)?.next().is_none());
     Ok(())
 }
+
+// Exercise coordinator → real worker → simulated VMM with the input cache
+// enabled. The peer deliberately returns raw, split values to test the
+// coordinator's independent filter even if a guest omits its own masking.
+const PROTECTED_VM: &str = r#"#!/usr/bin/env python3
+import json, os, signal, socket, sys
+from pathlib import Path
+signal.alarm(20)
+root = Path(__file__).parent
+mode = (root / "mode").read_text()
+assert "ZIPCI_SECRETS_DIR" not in os.environ
+with (root / "launches").open("a") as out:
+    print(mode, file=out)
+
+def listen(path):
+    s = socket.socket(socket.AF_UNIX)
+    s.bind(path)
+    s.listen(1)
+    return s
+
+api = listen(sys.argv[2])
+http, _ = api.accept()
+headers = http.makefile("rb")
+assert headers.readline().startswith(b"PUT /snapshot/load ")
+fields = dict(row.strip().split(b": ", 1) for row in iter(headers.readline, b"\r\n"))
+load = json.loads(headers.read(int(fields[b"Content-Length"])))
+vsock = listen(load["vsock_override"]["uds_path"])
+http.sendall(b"HTTP/1.1 204 No Content\r\n\r\n")
+guest, _ = vsock.accept()
+reader = guest.makefile("rb")
+assert reader.readline() == b"CONNECT 5252\n"
+guest.sendall(b"OK 5252\n")
+
+def recv():
+    return json.loads(reader.read(int.from_bytes(reader.read(4), "big")))
+
+def send(obj):
+    body = json.dumps(obj).encode()
+    guest.sendall(len(body).to_bytes(4, "big") + body)
+
+job = recv()
+assert job["version"] == 2 and job["live"] == 1
+assert job["command"] == 'test -n "$DEPLOY_TOKEN"'
+guest.sendall(b"ZIPCI_SECRETS 1\n")
+assert reader.read(1) == b"\x01"
+name_size = reader.read(1)[0]
+size = int.from_bytes(reader.read(2), "big")
+assert reader.read(name_size) == b"DEPLOY_TOKEN"
+token = reader.read(size)
+assert len(token) >= 10 and token not in repr(dict(os.environ)).encode()
+assert token not in repr(sys.argv).encode()
+assert token not in json.dumps(job).encode()
+assert recv() == [{"path": "src/input", "size": 7, "executable": False}]
+assert reader.read(7) == b"\x00input\n"
+if mode == "initial":
+    assert job["extended_logs"] is True
+    guest.sendall(b"\xff" * 4)
+    for _ in range(34):
+        guest.sendall((0x80000000 | 8192).to_bytes(4, "big") + b"x" * 8192)
+for chunk in [b"begin " + token[:3], token[3:] + b" end\n"]:
+    guest.sendall((0x80000000 | len(chunk)).to_bytes(4, "big") + chunk)
+send({"code": 0, "log": ""})
+name = token.decode() if mode == "path" else "report"
+body = b"safe" if mode != "body" else b"X" * 8190 + token
+send([{"path": name, "size": len(body), "executable": False}])
+guest.sendall(body)
+"#;
+
+#[test]
+fn protected_jobs_filter_logs_and_artifacts_across_the_worker_boundary() -> Result<()> {
+    let dir = fixture(
+        r#"
+[jobs.deploy]
+inputs = ["input"]
+secrets = ["DEPLOY_TOKEN"]
+command = 'test -n "$DEPLOY_TOKEN"'
+"#,
+    )?;
+    let root = dir.path();
+    let cache = root.join("inputs");
+    fs::create_dir(&cache)?;
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700))?;
+    local_worker(root, &cache)?;
+    fs::write(root.join("absent"), PROTECTED_VM)?;
+    fs::set_permissions(root.join("absent"), fs::Permissions::from_mode(0o700))?;
+
+    let store = tempfile::tempdir()?;
+    fs::set_permissions(store.path(), fs::Permissions::from_mode(0o700))?;
+    let execute = |label: &str| {
+        coordinator(root)
+            .env("ZIPCI_SECRETS_DIR", store.path())
+            .env("ZIPCI_LIVE", "0")
+            .args(["--json", "--artifacts", label])
+            .output()
+    };
+    assert!(!execute("missing")?.status.success());
+    assert!(!root.join("launches").exists());
+
+    let key = store.path().join("DEPLOY_TOKEN");
+    let canary = format!(
+        "fixture-{}",
+        store.path().file_name().unwrap().to_string_lossy()
+    );
+    fs::write(&key, &canary)?;
+    fs::set_permissions(&key, fs::Permissions::from_mode(0o600))?;
+    for (mode, passed) in [
+        ("initial", true),
+        ("repeat", true),
+        ("path", false),
+        ("body", false),
+    ] {
+        fs::write(root.join("mode"), mode)?;
+        let output = execute(mode)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stderr.contains(&canary));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains(&canary));
+        assert_eq!(output.status.success(), passed, "{stderr}");
+        let report: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(report["passed"], passed);
+        assert_eq!(report["hits"], 0);
+        if mode == "initial" {
+            assert!(stderr.len() > 256 * 1024);
+        }
+        if passed {
+            assert!(stderr.contains("***"));
+            assert_eq!(fs::read(root.join(mode).join("deploy/report"))?, b"safe");
+        } else {
+            assert!(!root.join(mode).exists());
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(root.join("launches"))?.lines().count(),
+        4
+    );
+    assert_eq!(fs::read_dir(root.join("state/objects"))?.count(), 0);
+    assert_eq!(fs::read_dir(&cache)?.count(), 1);
+    let blob = cache.join(format!("{:x}", Sha256::digest(b"\0input\n")));
+    assert_eq!(fs::read(blob)?, b"\0input\n");
+    Ok(())
+}
