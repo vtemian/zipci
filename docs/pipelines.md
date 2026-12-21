@@ -147,6 +147,8 @@ bundles = { fixture = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f
 
 ## Plan a run and export artifacts
 
+Inspect the expanded graph offline with `zipci client check --json` or `zipci client graph --json`. Each returns the commit, job count, `graph` keyed by job name and a `suites` map. Add `--target JOB` to see just that job and its prerequisites. Use the same `--rev`, `--pipeline` and `--target` options when planning and running. Omitting `--json` on graph prints DOT.
+
 Install the CLI and [prepare a snapshot](snapshots.md) on your Linux KVM worker. Run these commands from the ZipCI checkout to try the example.
 
 ```sh
@@ -159,6 +161,8 @@ zipci run --rev HEAD --profile "$profile" --state "$state" \
 ```
 
 Use new paths for the artifact directory and JSON report on each run. The report includes the commit, overall verdict, execution and hit counts, elapsed milliseconds and per-job results. Repeat with the same state to reuse successful cacheable jobs.
+
+For SSH use `zipci client plan --connection NAME --json` and `zipci client run --connection NAME --json`. In a completed run report, `executed` counts launched jobs including failures. `hits` counts reused results. `skipped` counts jobs that never started. A failed job with `reason: guest_exit` has an `exit_code`. For `execution_error` inspect private diagnostics. Skipped jobs list unmet dependencies in `waiting_for` or give `fail_fast` when dispatch stopped with their inputs ready. A retry with `--target JOB` includes prerequisites and can reuse cached successes. Check the process exit code even if `passed` is true because exporting artifacts can fail separately.
 
 See [caching](caching.md) to interpret the plan and [SSH workers](workers.md) to run jobs on other hosts.
 

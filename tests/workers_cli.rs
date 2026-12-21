@@ -215,8 +215,42 @@ fn mismatched_profile_rejected_before_submission_without_retry() -> Result<()> {
         "{stderr}"
     );
     assert_eq!(report["jobs"]["probe"]["status"], "failed");
+    assert_eq!(report["jobs"]["probe"]["reason"], "execution_error");
+    assert!(report["jobs"]["probe"].get("exit_code").is_none());
     assert_eq!(fs::read_to_string(root.join("calls"))?.lines().count(), 1);
     assert!(!root.join("submitted").exists());
+    Ok(())
+}
+
+#[test]
+fn failed_run_reports_guest_exit_and_every_unstarted_job() -> Result<()> {
+    let dir = fixture(&format!(
+        "{PROBE}
+priority=5
+[jobs.verify]
+command='verify'
+inputs=[]
+needs=['probe']
+[jobs.other]
+command='other'
+inputs=[]
+"
+    ))?;
+    let root = dir.path();
+    fs::write(root.join("guest-failure"), "")?;
+    let out = coordinator(root).args(["--jobs", "1", "--json"]).output()?;
+    assert!(!out.status.success());
+    let report: Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(report["executed"], 1);
+    assert_eq!(report["hits"], 0);
+    assert_eq!(report["skipped"], 2);
+    let jobs = &report["jobs"];
+    assert_eq!(jobs["probe"]["reason"], "guest_exit");
+    assert_eq!(jobs["probe"]["exit_code"], 23);
+    assert_eq!(jobs["verify"]["status"], "skipped");
+    assert_eq!(jobs["verify"]["waiting_for"], serde_json::json!(["probe"]));
+    assert_eq!(jobs["other"]["reason"], "fail_fast");
+    assert!(!report.to_string().contains("deliberate guest failure"));
     Ok(())
 }
 

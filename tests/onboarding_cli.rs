@@ -186,6 +186,40 @@ fn setup_verifies_the_server_and_pins_a_private_connection() -> Result<()> {
 }
 
 #[test]
+fn list_connections_is_offline_and_isolates_invalid_pins() -> Result<()> {
+    let tmp = fixture()?;
+    let home = tmp.path();
+    let list = || report(&mut cli(home, &["client", "connections"]), true);
+    assert_eq!(list()?["connections"], json!({}));
+    assert!(!home.join(".config").exists());
+    report(&mut cli(home, SETUP), true)?;
+    report(
+        cli(home, SETUP).args(["--name", "lab", "--slots", "4"]),
+        true,
+    )?;
+    let ssh = fs::read(home.join("ssh.log"))?;
+    let root = home.join(".config/zipci/connections");
+    symlink(root.join("lab"), root.join("redirect"))?;
+    fs::write(
+        home.join(CONNECTION).join("profile.toml"),
+        "private-canary!",
+    )?;
+    let result = list()?;
+    let items = &result["connections"];
+    assert_eq!(
+        items["lab"],
+        json!({"valid":true,"host":"ci-test",
+        "program":"/usr/bin/zipci","profile":"/srv/zipci/bundle/profile.toml",
+        "profile_id":"a".repeat(64),"slots":4})
+    );
+    assert_eq!(items["redirect"]["valid"], false);
+    assert_eq!(items["default"]["valid"], false);
+    assert!(!result.to_string().contains("canary"));
+    assert_eq!(fs::read(home.join("ssh.log"))?, ssh);
+    Ok(())
+}
+
+#[test]
 fn bad_setup_arguments_are_rejected_before_ssh() -> Result<()> {
     let tmp = fixture()?;
     let home = tmp.path();
@@ -408,5 +442,64 @@ fn server_setup_dry_run_needs_no_privileges_or_host_tools() -> Result<()> {
     assert_eq!(fs::read_dir(home.join("repo"))?.count(), 0);
     assert!(!home.join(".config").exists());
     assert!(!home.join("ssh.log").exists());
+    Ok(())
+}
+
+#[test]
+fn github_controls_route_only_validated_arguments_over_enrolled_ssh() -> Result<()> {
+    let tmp = fixture()?;
+    let home = tmp.path();
+    let invoke = |action: &str, options: &[&str], reply: Value, ok: bool| {
+        report(
+            cli(home, &["client", "github", action])
+                .args(options)
+                .env("SERVER_REPLY", reply.to_string()),
+            ok,
+        )
+    };
+    let args = ["--connection", "default", "--config", "/private/ci.toml"];
+    let success = json!({"ok":true,"runs":[]});
+    invoke("list", &args, success.clone(), false)?;
+    assert!(!home.join("ssh.log").exists());
+    report(&mut cli(home, SETUP), true)?;
+    let path = home.join("ssh.log");
+    let before = fs::read(&path)?;
+    for (action, opts) in [
+        ("list", vec!["--config", "/private/ci.toml"]),
+        ("serve", args.to_vec()),
+        ("connect", args.to_vec()),
+        (
+            "list",
+            vec!["--connection", "default", "--config", "/ci;false"],
+        ),
+        (
+            "rerun",
+            [args.as_slice(), &["--id", "1", "--target", "a;false"]].concat(),
+        ),
+        ("cancel", [args.as_slice(), &["--id", "1;false"]].concat()),
+    ] {
+        invoke(action, &opts, success.clone(), false)?;
+    }
+    assert_eq!(before, fs::read(&path)?);
+    let check =
+        json!({"ok":true,"profile":"/srv/zipci/bundle/profile.toml","profile_id":"a".repeat(64)});
+    assert_eq!(
+        invoke("check", &args, check, true)?["matches_connection"],
+        true
+    );
+    assert_eq!(invoke("list", &args, success.clone(), true)?, success);
+    for action in ["show", "cancel", "logs"] {
+        let options = [args.as_slice(), &["--id", "2"]].concat();
+        invoke(action, &options, success.clone(), true)?;
+        assert!(fs::read_to_string(&path)?.ends_with(&format!(
+            "server\ngithub\n{action}\n--config\n/private/ci.toml\n--json\n--id\n2\n"
+        )));
+    }
+    let retry = [args.as_slice(), &["--id", "1", "--target", "unit__case"]].concat();
+    let error = json!({"ok":false,"error":"unknown run ID"});
+    assert_eq!(invoke("rerun", &retry, error.clone(), false)?, error);
+    let calls = fs::read_to_string(&path)?;
+    assert_eq!(calls.matches("\nrerun\n").count(), 1);
+    assert!(calls.ends_with("--\nci-test\n/usr/bin/zipci\nserver\ngithub\nrerun\n--config\n/private/ci.toml\n--json\n--id\n1\n--target\nunit__case\n"));
     Ok(())
 }

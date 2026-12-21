@@ -1,5 +1,7 @@
 //! GitHub is a trigger and status sink. A delivery never supplies a remote,
 //! host command, worker, credential, pipeline path or cache namespace.
+mod connect;
+mod init;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -26,16 +28,23 @@ use std::{
 };
 
 const HELP: &str =
-    "zipci server github <serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+    "zipci server github <init|check|connect|serve|list|show|logs|cancel|rerun> --config FILE [--id ID] [--json]
+Use init --help for noninteractive setup and preview.
+Use connect --url https://HOST/github [--admin-token-file FILE] [--dry-run]
+to register a webhook. Apply requires a separate private Webhooks write token.
+Use check for offline validation and the latest signed ping. Add --online to
+verify GitHub API repository access and the configured branch over SSH.
 Use a private TOML file with repo, branch, listen, state, secret_file and token_file.
 Optional profile, jobs, pipeline and approvers (GitHub user IDs). Pushes run on
 the configured branch. PRs require same-repo code and explicit approval of the SHA.
-Use list to find run IDs. Logs, cancel and rerun use --id. Reruns check trust again.";
+Use list to find run IDs. Show, logs, cancel and rerun use --id.
+Show includes completed job results. Use rerun --target JOB to select one reported
+job and its dependencies. Reruns preserve the selection and recheck trust.";
 const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Config {
     repo: String,
@@ -70,6 +79,11 @@ impl Config {
         );
         let cfg: Self = toml::from_str(&fs::read_to_string(path)?)
             .map_err(|_| anyhow::anyhow!("invalid GitHub config"))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    fn validate(&self) -> Result<()> {
         let valid = |s: &str| {
             !matches!(s, "" | "." | "..")
                 && s.len() <= 100
@@ -77,48 +91,59 @@ impl Config {
                     .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
         };
         ensure!(
-            cfg.repo
+            self.repo
                 .split_once('/')
                 .is_some_and(|(o, r)| valid(o) && valid(r)),
             "expected OWNER/REPO"
         );
         ensure!(
-            !cfg.branch.starts_with('-')
-                && cfg.branch.split('/').all(valid)
+            !self.branch.starts_with('-')
+                && self.branch.split('/').all(valid)
                 && git()
-                    .args(["check-ref-format", &format!("refs/heads/{}", cfg.branch)])
+                    .args(["check-ref-format", &format!("refs/heads/{}", self.branch)])
                     .status()?
                     .success(),
             "invalid branch"
         );
-        hook::loopback(&cfg.listen)?;
+        hook::loopback(&self.listen)?;
         ensure!(
-            (1..=64).contains(&cfg.jobs.unwrap_or(2)),
+            (1..=64).contains(&self.jobs.unwrap_or(2)),
             "jobs must be 1..64"
         );
         ensure!(
-            cfg.approvers.iter().all(|&id| id > 0),
+            self.approvers.iter().all(|&id| id > 0),
             "invalid approver ID"
         );
-        for file in [&cfg.state, &cfg.secret_file, &cfg.token_file]
+        for file in [&self.state, &self.secret_file, &self.token_file]
             .into_iter()
-            .chain(cfg.profile.iter())
-            .chain(cfg.pipeline.iter())
+            .chain(self.profile.iter())
+            .chain(self.pipeline.iter())
         {
             ensure!(
                 file.is_absolute(),
                 "use absolute paths in the GitHub config"
             );
         }
-        if !cfg.state.exists() {
-            fs::DirBuilder::new().mode(0o700).create(&cfg.state)?;
+        if self.state.try_exists()? {
+            ensure!(
+                private_meta(&self.state)?.is_dir(),
+                "expected a private state directory"
+            );
+        }
+        Ok(())
+    }
+
+    fn ensure_state(&self) -> Result<()> {
+        if !self.state.try_exists()? {
+            fs::DirBuilder::new().mode(0o700).create(&self.state)?;
         }
         ensure!(
-            private_meta(&cfg.state)?.is_dir(),
+            private_meta(&self.state)?.is_dir(),
             "expected a private state directory"
         );
-        Ok(cfg)
+        Ok(())
     }
+
     fn pr_matches(&self, pr: &Value, n: u64, sha: &str) -> bool {
         pr["number"] == n
             && pr["state"] == "open"
@@ -230,6 +255,10 @@ struct Run {
     phase: Phase,
     created: u64,
     rerun_of: Option<u64>,
+    #[serde(default)]
+    job: Option<String>,
+    #[serde(default)]
+    failure_stage: Option<String>,
     delivery: Option<String>,
     tag: Option<String>,
     status_sent: bool,
@@ -238,14 +267,35 @@ struct Run {
 }
 
 impl Run {
+    // A partial success must never satisfy or supersede the full check.
+    fn context(&self) -> String {
+        let base = if self.target.review.is_some() {
+            "zipci/pull-request"
+        } else {
+            "zipci/push"
+        };
+        match &self.job {
+            Some(job) => format!("{base}/{job}"),
+            None => base.into(),
+        }
+    }
+
     fn summary(&self) -> Value {
         json!({"id":self.id,"target":self.target,"phase":self.phase,"created":self.created,
-            "rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
+            "failure_stage":self.failure_stage,"job":self.job,"context":self.context(),"rerun_of":self.rerun_of,"status_sent":self.status_sent,"status_pending":self.status_pending})
     }
 }
 
 #[derive(Serialize, Deserialize)]
+struct Ping {
+    hook_id: u64,
+    received_at: u64,
+}
+
+#[derive(Serialize, Deserialize)]
 struct Ledger {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_ping: Option<Ping>,
     repo: String,
     branch: String,
     runs: Vec<Run>,
@@ -256,9 +306,7 @@ impl Ledger {
     fn discard_superseded(&mut self) {
         let mut seen = BTreeSet::new();
         for r in self.runs.iter_mut().rev() {
-            if (r.status_pending || r.status_sent)
-                && !seen.insert((&r.target.sha, r.target.review.is_some()))
-            {
+            if (r.status_pending || r.status_sent) && !seen.insert((&r.target.sha, r.context())) {
                 r.status_pending = false;
             }
         }
@@ -293,6 +341,8 @@ impl Ledger {
             delivery,
             tag,
             rerun_of,
+            job: None,
+            failure_stage: None,
             phase: Phase::Queued,
             created: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
             status_sent: false,
@@ -321,6 +371,27 @@ fn lock(path: &Path, nonblock: bool) -> Result<File> {
 }
 
 impl Config {
+    fn report_path(&self, id: u64) -> PathBuf {
+        self.state.join(format!("run-{id}.json"))
+    }
+
+    fn report(&self, run: &Run) -> Result<Value> {
+        // A killed runner can leave a partial report. Never read a live writer.
+        if !matches!(run.phase, Phase::Success | Phase::Failure) {
+            return Ok(Value::Null);
+        }
+        let path = self.report_path(run.id);
+        if !path.try_exists()? || path.metadata()?.len() == 0 {
+            return Ok(Value::Null); // older attempt or runner preflight failure
+        }
+        let report: Value = serde_json::from_slice(&fs::read(path)?)?;
+        ensure!(
+            report["commit"] == run.target.sha && report["jobs"].is_object(),
+            "invalid run report"
+        );
+        Ok(report)
+    }
+
     fn log(&self, id: u64) -> PathBuf {
         self.state.join(format!("run-{id}.log"))
     }
@@ -333,6 +404,7 @@ impl Config {
             Ledger {
                 repo: self.repo.clone(),
                 branch: self.branch.clone(),
+                last_ping: None,
                 runs: vec![],
             }
         };
@@ -360,11 +432,32 @@ impl Config {
             File::open(&self.state)?.sync_all()?;
             for id in retired {
                 let _ = fs::remove_file(self.log(id));
+                let _ = fs::remove_file(self.report_path(id));
             }
         }
         Ok(result)
     }
     fn enqueue(&self, event: &str, id: &str, tag: [u8; 32], body: &[u8]) -> u16 {
+        if event == "ping" {
+            let Ok(v) = serde_json::from_slice::<Value>(body) else {
+                return 400;
+            };
+            let Some(hook_id) = v["hook_id"].as_u64().filter(|id| *id > 0) else {
+                return 400;
+            };
+            if v["repository"]["full_name"] != self.repo {
+                return 400;
+            }
+            return self
+                .update(|q| {
+                    q.last_ping = Some(Ping {
+                        hook_id,
+                        received_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+                    });
+                    Ok(204)
+                })
+                .unwrap_or(503);
+        }
         let target = match self.event(event, body) {
             Ok(Some(t)) => t,
             Ok(None) => return 204,
@@ -386,7 +479,7 @@ impl Config {
 }
 
 // Keep credentials out of argv, subprocess environments and diagnostics.
-// Header bytes only ever go to curl's stdin. No redirects, no config files.
+// Pass both the header and the JSON body through stdin. Disable user curl settings.
 fn command(name: impl AsRef<std::ffi::OsStr>) -> Command {
     let mut cmd = Command::new(name);
     cmd.env_clear()
@@ -409,6 +502,15 @@ fn git() -> Command {
     cmd
 }
 
+fn git_ssh() -> Command {
+    let mut cmd = git();
+    cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2");
+    if let Some(sock) = env::var_os("SSH_AUTH_SOCK") {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
+    cmd
+}
+
 fn token(path: &Path) -> Result<String> {
     ensure!(
         private_meta(path)?.is_file(),
@@ -426,6 +528,10 @@ fn token(path: &Path) -> Result<String> {
 
 impl Config {
     fn api(&self, path: &str, payload: Option<&Value>) -> Result<Value> {
+        self.api_as(&token(&self.token_file)?, path, payload)
+    }
+
+    fn api_as(&self, auth: &str, path: &str, payload: Option<&Value>) -> Result<Value> {
         let mut cmd = command("curl");
         cmd.args([
             "--disable",
@@ -436,8 +542,8 @@ impl Config {
             "15",
             "--max-filesize",
             "2097152",
-            "--header",
-            "@-",
+            "--config",
+            "-",
             "--header",
             "Accept: application/vnd.github+json",
             "--header",
@@ -445,26 +551,24 @@ impl Config {
             "--write-out",
             "\n%{http_code}",
         ]);
+        // token() accepts only a restricted alphabet. Quote the serialized
+        // JSON again so its backslashes and quotes survive curl config parsing.
+        let mut input = format!("header = \"Authorization: Bearer {auth}\"\n");
         if let Some(data) = payload {
-            cmd.args([
-                "--header",
-                "Content-Type: application/json",
-                "--data-binary",
-                &data.to_string(),
-            ]);
+            cmd.args(["--header", "Content-Type: application/json"]);
+            input.push_str(&format!("data-binary = {}\n", json!(data.to_string())));
         }
-        let auth = token(&self.token_file)?;
         let mut child = cmd
-            .arg(format!(
-                "https://api.github.com/repos/{}/{}",
-                self.repo, path
-            ))
+            .arg(
+                format!("https://api.github.com/repos/{}/{}", self.repo, path)
+                    .trim_end_matches('/'),
+            )
             .stderr(Stdio::null())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .context("starting curl")?;
-        let sent = writeln!(child.stdin.take().unwrap(), "Authorization: Bearer {auth}");
+        let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
         let output = child.wait_with_output()?;
         sent?;
         ensure!(output.status.success(), "GitHub API transport failed");
@@ -474,9 +578,10 @@ impl Config {
             .context("missing GitHub response status")?;
         ensure!(
             status == if payload.is_some() { "201" } else { "200" },
-            "GitHub request failed, expected HTTP 2xx"
+            "GitHub request failed (HTTP {})",
+            status.parse::<u16>().unwrap_or_default()
         );
-        if payload.is_some() {
+        if path.starts_with("statuses/") {
             Ok(Value::Null)
         } else {
             Ok(serde_json::from_str(body)?)
@@ -484,11 +589,7 @@ impl Config {
     }
 
     fn post(&self, r: &Run) -> bool {
-        let context = match &r.target.review {
-            Some(_) => "zipci/pull-request",
-            None => "zipci/push",
-        };
-        let payload = json!({"context":context,"state":r.phase.github(),
+        let payload = json!({"context":r.context(),"state":r.phase.github(),
             "description":format!("ZipCI run #{}: {:?}",r.id,r.phase)});
         for i in 0..3 {
             if self
@@ -578,7 +679,7 @@ impl Config {
             Some(pr) => format!("refs/pull/{}/head", pr.number),
             None => format!("refs/heads/{}", self.branch),
         };
-        let mut fetch = git();
+        let mut fetch = git_ssh();
         fetch
             .arg("-C")
             .arg(repo)
@@ -590,15 +691,8 @@ impl Config {
                 &format!("git@github.com:{}.git", self.repo),
                 &format!("+{reference}:refs/zipci/incoming"),
             ])
-            .env(
-                "GIT_SSH_COMMAND",
-                "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10",
-            )
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        if let Some(sock) = env::var_os("SSH_AUTH_SOCK") {
-            fetch.env("SSH_AUTH_SOCK", sock);
-        }
         match self.supervise(r.id, &mut fetch, Duration::from_secs(300))? {
             Phase::Success => {}
             Phase::Cancelled => return Ok(Phase::Cancelled),
@@ -641,11 +735,13 @@ impl Config {
         Ok(())
     }
 
-    fn execute(&self, run: &Run) -> Result<Phase> {
+    fn execute(&self, run: &Run, stage: &mut &'static str) -> Result<Phase> {
+        *stage = "approval";
         if !self.trusted(&run.target)? {
             return Ok(Phase::Stale);
         }
         let repo = self.state.join("mirror.git");
+        *stage = "fetch";
         let fetched = self.fetch(run, &repo)?;
         if fetched != Phase::Success {
             return Ok(fetched);
@@ -653,13 +749,16 @@ impl Config {
         if self.cancelled(run.id)? {
             return Ok(Phase::Cancelled);
         }
+        *stage = "approval";
         if !self.trusted(&run.target)? {
             return Ok(Phase::Stale);
         }
+        *stage = "pending_status";
         ensure!(self.post(run), "cannot publish pending status");
         if self.cancelled(run.id)? {
             return Ok(Phase::Cancelled);
         }
+        *stage = "approval";
         // Publishing can take several attempts. A review dismissed while
         // GitHub was responding must stop execution and close pending.
         ensure!(
@@ -669,7 +768,9 @@ impl Config {
         if self.cancelled(run.id)? {
             return Ok(Phase::Cancelled);
         }
+        *stage = "policy";
         self.check_policy()?;
+        *stage = "runner";
         let scope = run
             .target
             .review
@@ -685,8 +786,13 @@ impl Config {
             .arg(self.profile_path())
             .arg("--state")
             .arg(self.state.join("caches").join(scope))
+            .arg("--report")
+            .arg(self.report_path(run.id))
             .arg("--jobs")
             .arg(self.jobs.unwrap_or(2).to_string());
+        if let Some(name) = &run.job {
+            cmd.arg("--target").arg(name);
+        }
         if let Some(p) = &self.pipeline {
             cmd.arg("--pipeline").arg(p);
         }
@@ -724,6 +830,7 @@ impl Config {
             for run in &mut q.runs {
                 if matches!(run.phase, Phase::Running | Phase::Cancelling) {
                     run.phase = Phase::Error;
+                    run.failure_stage = Some("interrupted".into());
                 }
                 // Also recover terminal records from ledgers predating
                 // status_pending. Queued cancellations and stale runs never post.
@@ -759,7 +866,8 @@ impl Config {
                 continue;
             };
             if r.phase == Phase::Running {
-                r.phase = match self.execute(&r) {
+                let mut stage = "listener";
+                r.phase = match self.execute(&r, &mut stage) {
                     Ok(p) => p,
                     Err(err) => {
                         eprintln!("GitHub run #{}: {err}", r.id);
@@ -773,6 +881,11 @@ impl Config {
                         r.phase = Phase::Cancelled;
                     }
                     r.status_pending = r.phase != Phase::Stale;
+                    // Persist only fixed categories. Never copy API or process errors
+                    // into the ledger or require parsing the service journal.
+                    if matches!(r.phase, Phase::Error | Phase::Failure | Phase::Stale) {
+                        stored.failure_stage = Some(stage.into());
+                    }
                     stored.phase = r.phase;
                     stored.status_pending = r.status_pending;
                     q.discard_superseded();
@@ -805,11 +918,7 @@ extern "C" fn stop(_: libc::c_int) {
 }
 
 impl Config {
-    fn serve(self) -> Result<()> {
-        let _owner = lock(&self.state.join("serve.lock"), true)
-            .context("another GitHub listener owns this state")?;
-        self.update(|_| Ok(()))?;
-        self.check_policy()?;
+    fn credentials(&self) -> Result<Vec<u8>> {
         ensure!(
             private_meta(&self.secret_file)?.is_file(),
             "expected a private secret file"
@@ -819,6 +928,85 @@ impl Config {
             secret.len() >= 32 && secret != token(&self.token_file)?.as_bytes(),
             "use an independent webhook secret of at least 32 bytes"
         );
+        Ok(secret)
+    }
+
+    fn events(&self) -> Vec<&'static str> {
+        let mut events = vec!["push"];
+        if !self.approvers.is_empty() {
+            events.push("pull_request_review");
+        }
+        events
+    }
+
+    fn check(&self) -> Result<Value> {
+        self.credentials()?;
+        self.policy_report()
+    }
+
+    fn listener_active(&self) -> Result<bool> {
+        let path = self.state.join("serve.lock");
+        let file = match File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        // SAFETY: this live descriptor owns the probe lock only until drop.
+        // An existing lock file survives shutdown, only a held lock counts.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+            return Ok(false);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::WouldBlock {
+            Ok(true)
+        } else {
+            Err(err.into())
+        }
+    }
+
+    fn policy_report(&self) -> Result<Value> {
+        self.check_policy()?;
+        let profile = crate::vm::Profile::load(self.profile_path())
+            .map_err(|_| anyhow::anyhow!("invalid worker profile, run zipci server doctor"))?;
+        if let Some(path) = self.pipeline.as_deref() {
+            let file = path.to_str().context("invalid pipeline path")?;
+            crate::Pipeline::from_file(file, &crate::agent::read(file)?)
+                .map_err(|_| anyhow::anyhow!("invalid pinned pipeline"))?;
+        }
+        let mut report = self.settings();
+        report["listener_active"] = self.listener_active()?.into();
+        report["last_ping"] = Value::Null;
+        let ledger = self.state.join("runs.json");
+        if ledger.try_exists()? {
+            let q: Ledger = serde_json::from_slice(&fs::read(ledger)?)?;
+            ensure!(
+                q.repo == self.repo && q.branch == self.branch,
+                "use separate state for each repository and branch"
+            );
+            report["last_ping"] = json!(q.last_ping);
+        }
+        report["profile_id"] = profile.id.into();
+        Ok(report)
+    }
+
+    fn settings(&self) -> Value {
+        json!({"ok":true,"repo":self.repo,"branch":self.branch,
+            "listen":self.listen,"state":self.state,"profile":self.profile_path(),
+            "pipeline":self.pipeline,"jobs":self.jobs.unwrap_or(2),
+            "approvers":self.approvers,"events":self.events(),"path":"/github",
+            "online":false})
+    }
+
+    fn serve(self) -> Result<()> {
+        let _owner = lock(&self.state.join("serve.lock"), true)
+            .context("another GitHub listener owns this state")?;
+        self.update(|_| Ok(()))?;
+        self.check_policy()?;
+        let secret = self.credentials()?;
         let listener = TcpListener::bind(hook::loopback(&self.listen)?)?;
         listener.set_nonblocking(true)?;
         // SAFETY: this process only serves this listener. The C handler just
@@ -834,7 +1022,7 @@ impl Config {
             .spawn(move || runner.worker())?;
         let wake = worker.thread().clone();
         let rx = hook::Receiver::new(
-            &["push", "pull_request_review"],
+            &["push", "pull_request_review", "ping"],
             secret,
             move |event, id, tag, body| {
                 let code = cfg.enqueue(event, id, tag, body);
@@ -857,41 +1045,131 @@ impl Config {
     }
 }
 
-pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
+const CLIENT_HELP: &str = "zipci client github <check|list|show|logs|cancel|rerun>
+    --connection NAME --config /absolute/worker/FILE [--id ID] [--json]
+Use a saved SSH connection and a service-user config path on the worker.
+Use check [--online] for configuration and list for run IDs. Show, logs,
+cancel and rerun require --id. Rerun accepts --target JOB. Returns JSON.
+Use zipci server github --help on the worker for setup and registration.";
+
+pub fn run(args: impl Iterator<Item = String>, client: bool) -> Result<()> {
+    let args: Vec<_> = args.collect();
+    let structured = args.iter().any(|a| a == "--json");
+    dispatch(args.into_iter(), client).inspect_err(|err| {
+        if structured || client {
+            println!("{}", json!({"ok":false, "error":err.to_string()}));
+        }
+    })
+}
+
+fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> {
+    let usage = if client { CLIENT_HELP } else { HELP };
+    let mut connection = None;
     let action = args.next().unwrap_or_default();
+    if !client && action == "init" {
+        return init::run(args);
+    }
+    let mut url = None;
+    let mut admin = None;
+    let mut dry = false;
+    let mut online = false;
     let mut config = None;
     let mut id = None;
+    let mut job = None;
     let mut structured = false;
     let mut help = matches!(action.as_str(), "" | "-h" | "--help");
     while let Some(a) = args.next() {
         match a.as_str() {
+            "--online" if action == "check" && !online => online = true,
+            "--dry-run" if action == "connect" && !dry => dry = true,
+            "--url" if action == "connect" && url.is_none() => {
+                url = Some(args.next().context("--url requires HTTPS endpoint")?)
+            }
+            "--admin-token-file" if action == "connect" && admin.is_none() => {
+                admin = Some(PathBuf::from(
+                    args.next().context("--admin-token-file requires FILE")?,
+                ))
+            }
+            "--connection" if client && connection.is_none() => {
+                connection = Some(
+                    args.next()
+                        .filter(|n| crate::name_ok(n) && !n.starts_with('-'))
+                        .context("--connection requires NAME")?,
+                );
+            }
             "--config" if config.is_none() => {
                 config = Some(args.next().context("--config requires FILE")?)
+            }
+            "--target" if action == "rerun" && job.is_none() => {
+                job = Some(
+                    args.next()
+                        .filter(|n| crate::name_ok(n) && !n.starts_with('-'))
+                        .context("--target requires a job name")?,
+                );
             }
             "--id" if id.is_none() => {
                 id = Some(args.next().context("--id requires ID")?.parse::<u64>()?)
             }
             "--json" if !structured => structured = true,
             "-h" | "--help" => help = true,
-            _ => bail!("{HELP}"),
+            _ => bail!("{usage}"),
         }
     }
     if help {
         if structured {
-            println!("{}", json!({"ok":true,"usage":HELP}))
+            println!("{}", json!({"ok":true,"usage":usage}))
         } else {
-            println!("{HELP}")
+            println!("{usage}")
         }
         return Ok(());
     }
     ensure!(
         matches!(
             action.as_str(),
-            "serve" | "logs" | "list" | "cancel" | "rerun"
-        ) && id.is_some() == matches!(action.as_str(), "logs" | "cancel" | "rerun"),
-        "{HELP}"
+            "connect" | "check" | "serve" | "show" | "logs" | "list" | "cancel" | "rerun"
+        ) && id.is_some() == matches!(action.as_str(), "show" | "logs" | "cancel" | "rerun"),
+        "{usage}"
     );
-    let cfg = Config::load(Path::new(&config.context(HELP)?))?;
+    let config = config.context(usage)?;
+    if client {
+        ensure!(!matches!(action.as_str(), "connect" | "serve"), "{usage}");
+        return remote(
+            &connection.context(usage)?,
+            &config,
+            &action,
+            id,
+            job.as_deref(),
+            online,
+        );
+    }
+    let cfg = Config::load(Path::new(&config))?;
+    if action == "connect" {
+        let result = cfg.connect(&url.context("--url required")?, admin.as_deref(), dry)?;
+        println!("{result}");
+        return Ok(());
+    }
+    if action == "check" {
+        let mut result = cfg.check()?;
+        if online {
+            result["branch_sha"] = cfg.check_access()?.into();
+            result["online"] = true.into();
+        }
+        if structured {
+            println!("{result}");
+        } else if online {
+            println!(
+                "Verified repository {} and branch {} at {}",
+                cfg.repo, cfg.branch, result["branch_sha"]
+            );
+        } else {
+            println!(
+                "Local configuration valid for {} ({}) on {}. GitHub access and delivery untested.",
+                cfg.repo, cfg.branch, cfg.listen
+            );
+        }
+        return Ok(());
+    }
+    cfg.ensure_state()?;
     if action == "serve" {
         return cfg.serve();
     }
@@ -900,7 +1178,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         if structured {
             println!(
                 "{}",
-                json!({"ok":true,"runs":runs.iter().map(Run::summary).collect::<Vec<_>>()})
+                json!({"ok":true,"repo":cfg.repo,"branch":cfg.branch,"runs":runs.iter().map(Run::summary).collect::<Vec<_>>()})
             )
         } else {
             for r in runs.iter().rev() {
@@ -914,7 +1192,15 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         return Ok(());
     }
-    let id = id.context(HELP)?;
+    let id = id.context(usage)?;
+    if action == "show" {
+        let result = cfg.update(|q| {
+            let run = q.get(id)?;
+            Ok(json!({"ok":true,"repo":cfg.repo,"branch":cfg.branch,"run":run.summary(),"report":cfg.report(run)?}))
+        })?;
+        println!("{result}");
+        return Ok(());
+    }
     if action == "logs" {
         let bytes = cfg.update(|q| {
             q.get(id)?;
@@ -941,9 +1227,18 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         let run = q.get(id)?;
         if action == "rerun" {
             ensure!(!run.phase.active(), "cannot rerun an active job");
+            if let Some(name) = &job {
+                ensure!(
+                    cfg.report(run)?["jobs"].get(name).is_some(),
+                    "target missing from original job report"
+                );
+            }
+            let job = job.or_else(|| run.job.clone());
             let target = run.target.clone();
             let next = q.add(target, None, None, Some(id))?;
-            return Ok(q.get(next)?.clone());
+            let rerun = q.get(next)?;
+            rerun.job = job;
+            return Ok(rerun.clone());
         }
         run.phase = match run.phase {
             Phase::Queued => Phase::Cancelled,
@@ -957,5 +1252,69 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     } else {
         println!("Run #{}: {:?}", run.id, run.phase);
     }
+    Ok(())
+}
+
+// OpenSSH passes argv through a shell. Only forward validated flags and
+// values. Never retry a mutation after a transport failure.
+fn remote(
+    name: &str,
+    config: &str,
+    action: &str,
+    id: Option<u64>,
+    job: Option<&str>,
+    online: bool,
+) -> Result<()> {
+    ensure!(
+        crate::remote::path_ok(config),
+        "use a simple absolute config path on the worker"
+    );
+    let (pool, profile) = crate::onboard::saved(name)
+        .map_err(|_| anyhow::anyhow!("invalid connection, check zipci client connections"))?;
+    let worker = pool.single(name)?.bind(None, &profile.id);
+    let mut cmd = crate::remote::ssh_command(worker.host, worker.program);
+    cmd.args(["server", "github", action, "--config", config, "--json"]);
+    if let Some(id) = id {
+        cmd.arg("--id").arg(id.to_string());
+    }
+    if let Some(job) = job {
+        cmd.args(["--target", job]);
+    }
+    if online {
+        cmd.arg("--online");
+    }
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("starting SSH")?;
+    let mut bytes = vec![];
+    const MAX: u64 = 64 * 1024 * 1024;
+    let read = child
+        .stdout
+        .take()
+        .unwrap()
+        .take(MAX + 1)
+        .read_to_end(&mut bytes);
+    if read.is_err() || bytes.len() as u64 > MAX {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    read?;
+    ensure!((bytes.len() as u64) <= MAX, "worker reply too large");
+    let mut reply: Value = serde_json::from_slice(&bytes)
+        .context("expected worker JSON, check SSH and matching ZipCI versions")?;
+    ensure!(
+        status.success() && reply["ok"] == true,
+        "{}",
+        reply["error"]
+            .as_str()
+            .unwrap_or("worker command failed, inspect list before retrying")
+    );
+    if action == "check" {
+        reply["matches_connection"] =
+            json!(reply["profile_id"] == profile.id && reply["profile"] == worker.profile);
+    }
+    println!("{reply}");
     Ok(())
 }

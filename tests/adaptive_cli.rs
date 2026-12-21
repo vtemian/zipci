@@ -278,6 +278,8 @@ fn failed_member_is_retried_and_successful_peers_remain_cached() -> Result<()> {
     git(root, &["commit", "-qam", "deliberate failure"])?;
     let first = run(root, "first", false)?;
     assert_eq!(first["jobs"]["job0"]["status"], "failed");
+    assert_eq!(first["jobs"].as_object().unwrap().len(), JOBS);
+    assert!(first["jobs"]["job0"]["exit_code"].is_i64());
     assert!(first["jobs"]["job0"]["batch_size"].as_u64().unwrap() > 1);
     // Failure stops later dispatches. Plan sees every job, even the cached
     // siblings that a failing retry may not get around to scheduling.

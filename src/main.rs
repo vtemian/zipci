@@ -573,7 +573,7 @@ struct Options<'a> {
     shared: Option<&'a Path>,
     bundles: Option<&'a Path>,
     report: Option<&'a Path>,
-    print_json: bool,
+    summary: Option<&'a OnceLock<serde_json::Value>>,
     profiles: Option<&'a BTreeMap<String, Profile>>,
     pool: Option<&'a workers::Pool>,
     suites: Option<&'a BTreeMap<String, Vec<String>>>,
@@ -876,6 +876,17 @@ fn plan(
     Ok(report)
 }
 
+#[derive(Debug)]
+struct GuestExit(i32);
+
+impl std::fmt::Display for GuestExit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "guest exited with {}", self.0)
+    }
+}
+
+impl std::error::Error for GuestExit {}
+
 impl Run<'_> {
     fn job(
         &self,
@@ -947,7 +958,7 @@ impl Run<'_> {
         if !log.is_empty() {
             eprintln!("[{n}]\n{}", log.trim_end());
         }
-        ensure!(reply.code == 0, "guest exited with {}", reply.code);
+        ensure!(reply.code == 0, GuestExit(reply.code));
         // Only final outputs, not the VM disk or temporary state, enter cache.
         let observation = if job.auto_inputs {
             trace::take(&output)?
@@ -1264,6 +1275,15 @@ impl Run<'_> {
                         "elapsed_ms": (end-begin).as_millis(),
                         "digest": result.as_ref().ok().map(|p|&p.digest)
                     });
+                    if let Err(error) = &result {
+                        // Keep guest output and transport diagnostics out of structured reports.
+                        if let Some(exit) = error.downcast_ref::<GuestExit>() {
+                            row["reason"] = "guest_exit".into();
+                            row["exit_code"] = exit.0.into();
+                        } else {
+                            row["reason"] = "execution_error".into();
+                        }
+                    }
                     if size > 1 {
                         row["batch_id"] = id.into();
                         row["batch_size"] = size.into();
@@ -1288,11 +1308,28 @@ impl Run<'_> {
                 }
             }
             blobs.report();
-            if report_file.is_some() || self.options.print_json {
+            if report_file.is_some() || self.options.summary.is_some() {
+                let hits = report.len() - launched;
+                let skipped = pipeline.jobs.len() - report.len();
+                for (_, name) in waiting {
+                    let missing: Vec<_> = pipeline.jobs[name]
+                        .needs
+                        .iter()
+                        .filter(|dep| !done.contains_key(*dep))
+                        .collect();
+                    report.insert(
+                        name.clone(),
+                        serde_json::json!({
+                            "status":"skipped",
+                            "reason":if missing.is_empty() {"fail_fast"} else {"dependency"},
+                            "waiting_for":missing,
+                        }),
+                    );
+                }
                 let mut summary = serde_json::json!({
                     "commit":self.repo.commit,"jobs":report,"executed":launched,
                     "executor_calls":executor_calls,"batches":batches,
-                    "hits":report.len()-launched,"shared_hits":shared,"observed_hits":observed,
+                    "hits":hits,"skipped":skipped,"shared_hits":shared,"observed_hits":observed,
                     "waited_hits":coalesced,"elapsed_ms":started.elapsed().as_millis(),
                     "passed":failed.is_none() && done.len()==pipeline.jobs.len()
                 });
@@ -1303,8 +1340,8 @@ impl Run<'_> {
                 if let Some(mut out) = report_file {
                     serde_json::to_writer_pretty(&mut out, &summary)?;
                 }
-                if self.options.print_json {
-                    println!("{summary}");
+                if let Some(output) = self.options.summary {
+                    let _ = output.set(summary);
                 }
             }
             if let Some(e) = failed {
@@ -1338,7 +1375,9 @@ const CLIENT_HELP: &str = "ZipCI client
 
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
-  zipci client onboard [--workflow FILE] [--host SSH_ALIAS] [--verify] [--dry-run] [--json]
+  zipci client connections [--json]
+  zipci client github <check|list|show|logs|cancel|rerun> --connection NAME --config FILE [--id ID] [--json]
+  zipci client onboard [--workflow FILE] [--host SSH_ALIAS [--slots N]] [--verify] [--dry-run] [--json]
                        [--environment | --no-provision] [--dependencies]
   zipci client verify [--connection NAME] [--json]
   zipci client migration --workflow FILE [--pipeline FILE] [--environment] [--json]
@@ -1347,7 +1386,7 @@ const CLIENT_HELP: &str = "ZipCI client
   zipci client skill [--install codex|claude|agents] [--dry-run] [--json]
   zipci client init [--json]
   zipci client check [--json]
-  zipci client graph
+  zipci client graph [--json]
   zipci client diff --base COMMIT [--json]
   zipci client plan --connection NAME [--json]
   zipci client run --connection NAME [--jobs N] [--artifacts DIR] [--report FILE] [--json]
@@ -1363,7 +1402,7 @@ const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
   zipci server setup [--dry-run] [--json]
   zipci server environment --tools python,node [--dry-run] [--json]
-  zipci server github <serve|list|logs|cancel|rerun> --config FILE [--id ID] [--json]
+  zipci server github <init|check|connect|serve|list|show|logs|cancel|rerun> --config FILE [--id ID] [--json]
   zipci server doctor [--profile FILE] [--json]
 
 Default profile: /srv/zipci/bundle/profile.toml
@@ -1414,9 +1453,10 @@ fn cli() -> Result<()> {
             (true, "optimize") => return optimize::run(args),
             (true, "migration") => return migration::run(args),
             (true, "benchmark") => return benchmark::run(args),
-            (false, "github") => return github::run(args),
+            (_, "github") => return github::run(args, client),
             (false, "environment") => return environment::run(args),
             (true, "setup") => action = "setup-client".into(),
+            (true, "connections") => return onboard::run(&action, args, true),
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),
         }
@@ -1486,14 +1526,55 @@ fn cli() -> Result<()> {
         matches!(action.as_str(), "run" | "plan" | "check" | "graph" | "diff"),
         "{HELP}"
     );
+    let args: Vec<_> = args.collect();
+    let structured = args.iter().any(|a| a == "--json");
+    if args.iter().any(|a| matches!(a.as_str(), "--help" | "-h")) {
+        if structured {
+            println!("{}", serde_json::json!({"ok":true,"usage":CLIENT_HELP}));
+        } else {
+            println!("{CLIENT_HELP}");
+        }
+        return Ok(());
+    }
+    // Emit exactly one document, even on a failed job or artifact export.
+    // Never echo raw parser excerpts, commands or logs in a preflight error.
+    let summary = OnceLock::new();
+    let mut stage = "options";
+    let result = pipeline_cli(
+        &action,
+        args.into_iter(),
+        structured.then_some(&summary),
+        &mut stage,
+    );
+    if structured {
+        let error = serde_json::json!({"ok":false, "stage":stage,
+            "error":format!("{action} failed during {stage}. Inspect private stderr for details.")});
+        if let Some(mut output) = summary.into_inner() {
+            if result.is_err() && output["passed"] == true {
+                output
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(error.as_object().unwrap().clone());
+            }
+            println!("{output}");
+        } else if result.is_err() {
+            println!("{error}");
+        }
+    }
+    result
+}
+
+fn pipeline_cli(
+    action: &str,
+    mut args: impl Iterator<Item = String>,
+    summary: Option<&OnceLock<serde_json::Value>>,
+    stage: &mut &'static str,
+) -> Result<()> {
     let mut cfg = BTreeMap::new();
     let mut json = false;
     while let Some(k) = args.next() {
         if k == "--json" {
-            ensure!(
-                !json && matches!(action.as_str(), "run" | "check" | "plan" | "diff"),
-                "unexpected --json"
-            );
+            ensure!(!json, "unexpected --json");
             json = true;
             continue;
         }
@@ -1520,20 +1601,26 @@ fn cli() -> Result<()> {
             ),
             "unknown flag {k}"
         );
-        let v = args.next().with_context(|| format!("{k} needs a value"))?;
+        let v = args
+            .next()
+            .filter(|v| !v.starts_with("--"))
+            .with_context(|| format!("{k} needs a value"))?;
         ensure!(cfg.insert(k.clone(), v).is_none(), "duplicate flag {k}");
     }
+    *stage = "repository";
     let repo = Repository::open(
         Path::new(cfg.get("--repo").map_or(".", String::as_str)),
         cfg.get("--rev").map_or("HEAD", String::as_str),
     )?;
     if cfg.contains_key("--connection") {
+        *stage = "connection";
         ensure!(
-            matches!(action.as_str(), "run" | "plan"),
+            matches!(action, "run" | "plan"),
             "--connection is for run and plan"
         );
         onboard::select(&mut cfg, &repo.path)?;
     }
+    *stage = "pipeline";
     let mut pipeline = match cfg.get("--pipeline") {
         Some(file) => Pipeline::from_file(file, &fs::read_to_string(file)?)?,
         None => repo.config()?,
@@ -1543,6 +1630,7 @@ fn cli() -> Result<()> {
         pipeline.validate()?;
     }
     if let Some(target) = cfg.get("--target") {
+        *stage = "target";
         ensure!(
             pipeline.jobs.contains_key(target) || suites.contains_key(target),
             "unknown target {target}"
@@ -1564,6 +1652,7 @@ fn cli() -> Result<()> {
         });
     }
     if action == "diff" {
+        *stage = "diff";
         let before = Repository::open(&repo.path, cfg.get("--base").context("--base required")?)?;
         let old = before.select(&[".".into()])?;
         let new = repo.select(&[".".into()])?;
@@ -1597,7 +1686,7 @@ fn cli() -> Result<()> {
         );
         return Ok(());
     }
-    if action == "graph" {
+    if action == "graph" && !json {
         println!("digraph zipci {{");
         for (name, job) in &pipeline.jobs {
             println!(r#"  "{name}";"#);
@@ -1608,18 +1697,32 @@ fn cli() -> Result<()> {
         println!("}}");
         return Ok(());
     }
-    if action == "check" {
+    if matches!(action, "check" | "graph") {
+        *stage = "inputs";
         repo.selections(&pipeline)?;
         if json {
+            let graph: BTreeMap<_, _> = pipeline
+                .jobs
+                .iter()
+                .map(|(name, j)| {
+                    (
+                        name,
+                        serde_json::json!({"needs":j.needs,"cache":j.cache,"slots":j.slots,
+                    "profile":j.profile,"timeout_secs":j.timeout_secs,"priority":j.priority}),
+                    )
+                })
+                .collect();
             println!(
                 "{}",
-                serde_json::json!({"ok":true,"commit":repo.commit,"jobs":pipeline.jobs.len()})
+                serde_json::json!({"ok":true,"commit":repo.commit,"jobs":graph.len(),
+                    "graph":graph,"suites":suites})
             );
         } else {
             println!("{} jobs valid for {}", pipeline.jobs.len(), repo.commit);
         }
         return Ok(());
     }
+    *stage = "worker";
     let profile = Profile::load(Path::new(
         cfg.get("--profile").context("--profile required")?,
     ))?;
@@ -1688,7 +1791,7 @@ fn cli() -> Result<()> {
         shared: cfg.get("--shared-cache").map(Path::new),
         bundles: cfg.get("--bundles").map(Path::new),
         report: cfg.get("--report").map(Path::new),
-        print_json: json,
+        summary,
     };
     if let Some(shared) = options.shared {
         ensure!(
@@ -1701,12 +1804,14 @@ fn cli() -> Result<()> {
         );
     }
     if action == "plan" {
+        *stage = "plan";
         println!(
             "{}",
             serde_json::to_string_pretty(&plan(&repo, &profile, &state, &pipeline, options)?)?
         );
         return Ok(());
     }
+    *stage = "execution";
     fs::create_dir_all(state.join("objects"))?;
     let state = state.canonicalize()?;
     let scratch = tempfile::Builder::new().prefix("run-").tempdir_in(&state)?;
@@ -1721,6 +1826,7 @@ fn cli() -> Result<()> {
     };
     let done = run.all(&pipeline, max)?;
     if let Some(a) = cfg.get("--artifacts") {
+        *stage = "artifacts";
         let dest = Path::new(a);
         fs::create_dir(dest).context("--artifacts must name a new directory")?;
         for (n, p) in &done {

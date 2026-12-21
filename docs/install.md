@@ -1,6 +1,6 @@
 # Install ZipCI
 
-Install the same ZipCI version on the client and worker. The client reads your Git repository and caches results locally. On a cache miss, SSH starts a worker that restores a Firecracker microVM. ZipCI requires no background service or additional listening port.
+Install the same ZipCI version on the client and worker. The client reads your Git repository and caches results locally. On a cache miss, SSH starts a worker that restores a Firecracker microVM. Direct runs need no background service or additional listening port. GitHub triggers use a separate [loopback listener](github-integration.md).
 
 ## Install
 
@@ -29,6 +29,8 @@ brew install vtemian/tap/zipci
 ## Development build
 
 The binary packages above provide 0.1.2. Automatic environment selection, migration reports, optimization, GitHub event management and matched benchmarks require the 0.2.0 sources. Use the same revision on both machines. From a checkout with Rust 1.85+ run `cargo build --release --locked` and use `target/release/zipci` for these commands. On the worker automatic sudo requires a reviewed, root-owned binary at `/usr/bin/zipci`. A custom installation can reuse a prebuilt [environment](runtime.md) with `--program /absolute/path/to/zipci`. The host CLI can be dynamically linked because setup pins a separate static guest.
+
+For a fresh, authorized worker installation, build on that Ubuntu host. After reviewing the revision and checking for an existing installation, place the binary with `sudo install -o root -g root -m 0755 target/release/zipci /usr/bin/zipci`. Avoid overwriting a package-managed binary. For the client, put the build directory first on PATH or use the absolute binary path, including for `client skill`. Confirm `zipci --version` and `zipci client --help --json` on the selected build.
 
 ## Server
 
@@ -60,6 +62,8 @@ Repeat to check cache reuse. Only jobs with caching enabled can hit. Once the pi
 
 ### Other starting points
 
+- **Find a saved worker** with `zipci client connections --json`. This works outside a checkout, makes no SSH calls and lists the host, program, remote profile path, fingerprint and slots by connection name. A valid local pin does not imply the worker is online. Inspect invalid entries locally. Supply the intended name explicitly.
+- **Set capacity** with `zipci client onboard --host ci --slots 4 --verify --json`. Check `required_slots` during preview. The default budget of two must cover the largest job on a single SSH worker. A named profile requires an [explicit pool](workers.md). Changed pins need a new connection name.
 - **Preview offline** with `zipci client onboard --dry-run --json`. To convert locally, omit `--dry-run`. Neither command requires a worker.
 - **Verify an existing connection** with `zipci client verify --connection NAME`. This uses the same fixed sample and works outside a repository.
 - **Keep connections separate** with `--connection NAME`. Use a new name for a new worker or a changed snapshot identity. Setup stores the pinned identity under `~/.config/zipci/connections/NAME` and separates caches by connection and checkout path.
@@ -77,6 +81,6 @@ Choose `codex` for `$CODEX_HOME/skills` (default `~/.codex/skills`), `claude` fo
 
 ## Automation
 
-Use `--json` for machine-readable output and check the exit code. Server setup supports `--dry-run` and needs root or noninteractive sudo in JSON mode. Onboarding reports `preview`, `validated`, `configured`, `worker_verified`, `review_tools` or `blocked` in `status`. Treat `review_tools` as a request to check missing commands before running the project. Job runs report `passed`, `executed`, `hits` and per-job results. A failed preflight can exit before producing a run report.
+Use `--json` for machine-readable output and check the exit code. Server setup supports `--dry-run` and needs root or noninteractive sudo in JSON mode. Onboarding reports `preview`, `validated`, `configured`, `worker_verified`, `review_tools` or `blocked` in `status`. Treat `review_tools` as a request to check missing commands before running the project. Job runs report `passed`, `executed`, `hits` and per-job results. A failed pipeline command can return `ok: false`, `stage` and `error` instead of job results. Parse stdout even on nonzero exit. Keep stderr private. See [job reports](pipelines.md#plan-a-run-and-export-artifacts).
 
-[Cache behavior](caching.md) · [Multiple workers](workers.md) · [GitHub integration](github.md)
+[Cache behavior](caching.md) · [Multiple workers](workers.md) · [GitHub triggers and run control](github-integration.md)
