@@ -112,11 +112,14 @@ pub fn send(
         sent += size;
     }
     output.flush()?;
-    eprintln!(
-        "input cache: {sent}/{total} bytes sent, {}/{} files reused",
+    // The local worker can report a startup failure on this same pipe.
+    // Submit the complete line in one write, including its newline.
+    let summary = format!(
+        "input cache: {sent}/{total} bytes sent, {}/{} files reused\n",
         entries.len() - missing.len(),
         entries.len()
     );
+    let _ = io::stderr().write_all(summary.as_bytes());
     Ok(())
 }
 

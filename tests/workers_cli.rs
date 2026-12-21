@@ -304,7 +304,7 @@ fn real_worker_reuses_verified_inputs_after_vm_startup_failure() -> Result<()> {
         ("repeat", "input cache: 0/7 bytes sent, 1/1 files reused"),
     ] {
         let (report, stderr) = run(root, label, false)?;
-        assert!(stderr.contains(transfer), "{stderr}");
+        assert!(stderr.lines().any(|line| line == transfer), "{stderr}");
         assert!(
             stderr.contains("worker execution failed") && stderr.contains("os error 2"),
             "{stderr}"

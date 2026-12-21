@@ -26,6 +26,14 @@ pub(super) struct Settings {
     secret_file: PathBuf,
     users: Vec<User>,
 }
+impl Settings {
+    pub(super) fn read_only(&self) -> bool {
+        !self.users.is_empty()
+            && self.users.iter().all(|u| {
+                !u.admin && u.write.is_empty() && u.deploy.is_empty() && u.approve.is_empty()
+            })
+    }
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct User {
