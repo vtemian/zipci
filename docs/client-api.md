@@ -65,7 +65,32 @@ zipci server github check --config "$cfg" --json
 
 Check the actual profile ID, branch SHA, event list and `listener_active`. Match the returned hook ID to a fresh `last_ping.hook_id` and `received_at`. Allow time for delivery. For an existing hook send a fresh ping with `gh api -X POST repos/example/app/hooks/HOOK_ID/pings`. Keep one dispatcher per repository.
 
-By default the worker generates `webhook.key` and the CLI omits it from output. To keep GitHub hook administration off the worker, supply an independently generated private file containing 64 random hex digits with `--webhook-key-file FILE` during approval. Register from an authorized administrator machine using the same key via a private input stream, JSON payload format, certificate verification and exactly the listed events. Never place the key on a command line.
+By default the worker generates `webhook.key` and the CLI omits it from output.
+
+### Register from a separate administrator machine
+
+Alternatively keep GitHub hook administration off the worker. Use this path **instead of** the default approval and registration above. From the administrator machine, reach the private listener through a trusted connection such as SSH port forwarding. Configure a local client file with the forwarded loopback origin and an owner token obtained through your secret manager. Run discovery and preview from that same client. Keep the approved `target` and `digest` variables in this shell.
+
+For the push-only policy, generate a unique key locally. The approval command sends it over the authenticated service connection and saves a copy in the worker's private repository directory. The private file on the administrator machine stays available for GitHub registration.
+
+```bash
+umask 077
+key=$(mktemp) || exit 1
+openssl rand -hex 32 > "$key" || exit 1
+zipci service approve "${target[@]}" --alias demo --digest "$digest" --webhook-key-file "$key"
+```
+
+Check approval succeeded, then verify the listener with the worker-side `check --online` command above. Check existing hooks with `gh api --paginate repos/example/app/hooks --jq '.[] | [.id, .config.url]'`. For a new URL use an independent GitHub administrator session. Copy the event list from `check` exactly, including any opted-in PR events. Keep tracing disabled.
+
+```bash
+url=https://ci.example.org/github/demo
+jq -n --rawfile key "$key" --arg url "$url" --argjson events '["push"]' \
+  '{name:"web",active:true,events:$events,config:{url:$url,content_type:"json",
+    insecure_ssl:"0",secret:($key | rtrimstr("\n"))}}' |
+  gh api --method POST repos/example/app/hooks --input - --jq .id
+```
+
+Verify the new hook ID and signed ping on the worker. After verification remove only the temporary local key with `rm -- "$key"`. The CLI expects a private file with 64 random hex digits and never prints the key. If the registration result is uncertain, inspect existing hooks before trying again.
 
 ## Verify the first run
 
