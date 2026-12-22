@@ -159,7 +159,7 @@ os.execv({shutil.which("curl")!r}, sys.argv)
         approval = dict(target, alias="demo", digest=preview["digest"])
         api("setup/approve", approval, 403, guest)
         api("setup/approve", dict(approval, alias=".."), 400)
-        approve = ["approve", *flags, "--alias", "demo", "--digest", preview["digest"]]
+        approve = ["approve", *flags, "--alias", "demo", "--digest", preview["digest"].upper()]
         cli(*approve, error="409")
         private(root / "workflow", workflow)
         api("setup/approve", approval, 500)

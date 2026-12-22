@@ -92,7 +92,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                     "invalid digest"
                 );
                 body["alias"] = json!(name);
-                body["digest"] = json!(hash);
+                body["digest"] = json!(hash.to_ascii_lowercase());
                 if !authors.is_empty() {
                     body["trusted_pr_authors"] = json!(authors);
                 }
