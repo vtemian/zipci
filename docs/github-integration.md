@@ -10,7 +10,7 @@ Install Git, OpenSSH and curl. Give a dedicated worker account a read-only SSH d
 
 ## Set up from an agent
 
-Use the [development build](install.md#development-build). Work as the unprivileged service account in a private directory outside the checkout. The example uses `$HOME/zipci-app`. Provision `status.token` there as an owner-only regular file, mode `0600` or `0400`, with [commit statuses write](https://docs.github.com/en/rest/commits/statuses#create-a-commit-status) and, for PRs, [pull requests read](https://docs.github.com/en/rest/pulls/reviews#get-a-review-for-a-pull-request). Keep credential values out of the repository, environment, commands, logs and chat.
+Use [ZipCI 0.2.0](install.md). For multiple repositories, follow [service setup from the terminal](client-api.md#connect-github-from-a-terminal). Work as the unprivileged service account in a private directory outside the checkout. The example uses `$HOME/zipci-app`. Provision `status.token` there as an owner-only regular file, mode `0600` or `0400`, with [commit statuses write](https://docs.github.com/en/rest/commits/statuses#create-a-commit-status) and, for PRs, [pull requests read](https://docs.github.com/en/rest/pulls/reviews#get-a-review-for-a-pull-request). Keep credential values out of the repository, environment, commands, logs and chat.
 
 Use the remote profile path from `zipci client connections --json`, especially when onboarding provisioned an environment. The example uses the starter profile. Adjust `--jobs` for the worker. Verify the intended pipeline is present on the trusted branch. An uncommitted conversion on a laptop is invisible to the listener. Alternatively pass `--pipeline /absolute/worker/FILE` for a reviewed, administrator-managed file.
 
