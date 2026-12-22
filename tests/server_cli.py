@@ -51,20 +51,25 @@ def oauth_only(binary, root, settings, viewer=False):
             assert line.startswith("ZipCI listening on 127.0.0.1:"), line
             port = int(line.rsplit(":", 1)[1])
 
-            def visit(path, expected=200, method="GET", headers=None):
+            def visit(path, expected=200, method="GET", headers=None, marker=None):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request(method, path, headers={"Accept": "text/html,*/*;q=0.8", **(headers or {})})
                 response = conn.getresponse()
-                response.read()
+                body = response.read()
                 conn.close()
                 assert response.status == expected, (path, response.status)
+                if marker:
+                    assert marker in body, path
                 assert "no-store" in response.getheader("Cache-Control", "")
                 if expected != 303:
                     assert not response.getheader("Location")
                 return response
 
             link = "/runs/other/42?job=%40runner&next=%2F%2Finvalid.example"
-            visit("/")
+            visit("/", marker=b"/landing.js")
+            visit("/about", marker=b"/landing.js")
+            for path in ("/?signin=1", "/?setup=1", "/?repo=other", "/?repo=other&view=deployments"):
+                visit(path, marker=b"/app.js")
             if viewer:
                 tls = {"X-Forwarded-Proto": "https"}
                 visit(link, 403, headers={"CF-Ray": "example"})
@@ -115,6 +120,8 @@ def oauth_only(binary, root, settings, viewer=False):
             session = result.getheader("Set-Cookie")
             assert session.startswith("__Host-zipci=") and "Secure" in session
             cookie = {"Cookie": session.split(";")[0]}
+            visit("/", headers=cookie, marker=b"/app.js")
+            visit("/about", headers=cookie, marker=b"/landing.js")
             visit(link, headers=cookie)
             visit("/runs/studio/1", headers=cookie)
             visit("/api/repos/studio/runs", 404, headers=cookie)
@@ -124,7 +131,7 @@ def oauth_only(binary, root, settings, viewer=False):
                 visit("/api/repos/other/deployments", 404, method="POST", headers={**cookie,"X-ZipCI-Request":"1"})
             forwarded = {**tls, "Origin": "https://ci.example.org"} if viewer else {}
             visit("/auth/logout", method="POST", headers={**cookie, **forwarded, "X-ZipCI-Request": "1"})
-            visit("/", headers=cookie)
+            visit("/", headers=cookie, marker=b"/landing.js")
             visit(link, 303, headers=cookie)
         finally:
             proc.terminate()
@@ -242,7 +249,10 @@ write=['studio']
                 return result[0] if result else None
 
             for path, mime in (("/", "text/html"), ("/runs/studio/1", "text/html"),
-                               ("/app.css", "text/css"), ("/app.js", "text/javascript")):
+                               ("/app.css", "text/css"), ("/app.js", "text/javascript"),
+                               ("/about", "text/html"), ("/landing.css", "text/css"),
+                               ("/landing.js", "text/javascript"), ("/checks.mjs", "text/javascript"),
+                               ("/stack.svg", "image/svg+xml")):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request("GET", path, headers={"Accept": "text/html"})
                 response = conn.getresponse()

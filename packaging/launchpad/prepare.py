@@ -21,7 +21,8 @@ RELEASES = {"jammy": "22.04", "noble": "24.04", "resolute": "26.04"}
 CRATES = "registry+https://github.com/rust-lang/crates.io-index"
 SOURCES = ("Cargo.toml", "Cargo.lock", "LICENSE", "zipci.toml", "src", "tests", "scripts",
            "examples/shared-fixtures/zipci.toml", "skills/zipci/SKILL.md")
-WEB = ("web/index.html", "web/app.js", "web/app.css")
+WEB = ("web/index.html", "web/app.js", "web/app.css", "web/landing.html", "web/landing.js",
+       "web/landing.css", "web/stack.svg", "examples/translations/checks.mjs")
 CONFIG = """[source.crates-io]
 replace-with = "vendored"
 
@@ -114,8 +115,8 @@ def build(output, ref, revision, series, stage_only):
     output.mkdir(parents=True)
     tree = output / f"zipci-{version}"
     tree.mkdir()
-    # The server embeds these assets at compile time. Older releases predate the console.
-    web = WEB if git("ls-tree", "--name-only", commit, "--", "web") else ()
+    # Include only the assets available at the selected release.
+    web = git("ls-tree", "-r", "--name-only", commit, "--", *WEB).decode().splitlines()
     raw = git("archive", "--format=tar", commit, "--", *SOURCES, *web)
     with tarfile.open(fileobj=io.BytesIO(raw)) as archive:
         for member in archive:
