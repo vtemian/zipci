@@ -1502,6 +1502,7 @@ const HELP: &str = "ZipCI
   zipci stop ID                        Request cancellation
   zipci show ID                        Inspect a run and its jobs as JSON
   zipci results ID                     List test results and artifacts as JSON
+  zipci artifact ID --path JOB/FILE --output NEW_FILE  Download one artifact
   zipci logs ID [--job NAME] [--follow | --page] Read remote logs
   zipci rerun ID [--failed | --target JOB] Request another attempt
   zipci cancel ID                      Request cancellation
@@ -1512,7 +1513,9 @@ const HELP: &str = "ZipCI
   zipci client run --connection default Run a trusted commit
   zipci server setup                    Prepare a Linux KVM worker
 
-Use zipci client --help or zipci server --help for commands and JSON options.
+Use zipci --help --json for run commands, permissions, phases and exit codes.
+Run commands accept --config FILE, --repo ALIAS and --json.
+Use zipci client --help or zipci server --help for other commands.
 Other commands include worker, listen, guest, fingerprint and --version.";
 
 const CLIENT_HELP: &str = "ZipCI client
@@ -1527,9 +1530,9 @@ const CLIENT_HELP: &str = "ZipCI client
   zipci client stop ID [--repo ALIAS] [--config FILE] [--json]
   zipci client show ID [--repo ALIAS] [--config FILE] [--json]
   zipci client results ID [--repo ALIAS] [--config FILE] [--json]
-  zipci client logs ID [--job NAME] [--follow | --page] [--offset N] [--config FILE] [--json]
-  zipci client rerun ID [--failed | --target JOB] [--config FILE] [--json]
-  zipci client cancel ID [--config FILE] [--json]
+  zipci client logs ID [--job NAME] [--follow | --page] [--offset N] [--repo ALIAS] [--config FILE] [--json]
+  zipci client rerun ID [--failed | --target JOB] [--repo ALIAS] [--config FILE] [--json]
+  zipci client cancel ID [--repo ALIAS] [--config FILE] [--json]
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
   zipci client connections [--json]
@@ -1576,6 +1579,9 @@ fn cli() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut action = args.next().unwrap_or_default();
     if matches!(action.as_str(), "" | "--help" | "-h") {
+        if args.any(|a| a == "--json") {
+            return client_api::help_json(HELP);
+        }
         println!("{HELP}");
         return Ok(());
     }
@@ -1585,6 +1591,9 @@ fn cli() -> Result<()> {
         action = args.next().unwrap_or_default();
         if matches!(action.as_str(), "" | "-h" | "--help") {
             if args.any(|a| a == "--json") {
+                if client {
+                    return client_api::help_json(help);
+                }
                 println!("{}", serde_json::json!({"ok":true,"usage":help}));
             } else {
                 println!("{help}");

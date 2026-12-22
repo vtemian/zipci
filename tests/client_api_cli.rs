@@ -511,3 +511,28 @@ fn reads_large_result_sets() -> anyhow::Result<()> {
     assert!(received.len() > 2 * 1024 * 1024);
     Ok(())
 }
+
+#[test]
+fn discovers_run_controls_offline_from_root_client_and_command_help() -> anyhow::Result<()> {
+    for prefix in [vec![], vec!["client"], vec!["wait"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zipci"))
+            .env_clear()
+            .args(prefix)
+            .args(["--help", "--json"])
+            .output()?;
+        assert!(out.status.success());
+        let help: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let api = &help["run_control"];
+        for action in ["start", "stop", "rerun", "cancel"] {
+            assert_eq!(api["commands"][action]["access"], "write");
+        }
+        for action in ["status", "logs", "wait", "results", "artifact"] {
+            assert_eq!(api["commands"][action]["access"], "read");
+            assert_eq!(api["commands"][action]["required_args"][0], "ID");
+        }
+        assert_eq!(api["wait"]["exit_codes"]["timeout"], 124);
+        assert_eq!(api["logs"]["cursor"], "offset");
+        assert!(help["usage"].as_str().unwrap().contains("--page"));
+    }
+    Ok(())
+}

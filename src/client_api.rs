@@ -40,23 +40,52 @@ Wait defaults to 300 seconds. Exit 0 for success, 2 for other terminal phases,
 124 on timeout or 1 for command errors. A timeout leaves the run alone.
 All accept --repo ALIAS and --config FILE (default ~/.config/zipci/client.toml).";
 
+const READ: &[&str] = &[
+    "runs", "status", "wait", "show", "logs", "results", "artifact",
+];
+const WRITE: &[&str] = &["start", "stop", "cancel", "rerun"];
+
 pub fn supports(action: &str) -> bool {
-    matches!(
-        action,
-        "service"
-            | "deploy"
-            | "show"
-            | "results"
-            | "artifact"
-            | "start"
-            | "runs"
-            | "status"
-            | "wait"
-            | "logs"
-            | "rerun"
-            | "cancel"
-            | "stop"
-    )
+    matches!(action, "service" | "deploy") || READ.contains(&action) || WRITE.contains(&action)
+}
+
+pub fn help_json(usage: &str) -> Result<()> {
+    let mut commands = json!({});
+    for &name in READ.iter().chain(WRITE) {
+        let flags: &[&str] = match name {
+            "runs" => &["--sha", "--before"],
+            "start" => &["--sha", "--target"],
+            "wait" => &["--timeout"],
+            "logs" => &["--job", "--offset", "--page", "--follow"],
+            "rerun" => &["--failed", "--target"],
+            "artifact" => &["--path", "--output"],
+            _ => &[],
+        };
+        let required: &[&str] = match name {
+            "runs" | "start" => &[],
+            "artifact" => &["ID", "--path", "JOB/FILE", "--output", "NEW_FILE"],
+            _ => &["ID"],
+        };
+        commands[name] = json!({
+            "access": if WRITE.contains(&name) { "write" } else { "read" },
+            "required_args": required, "flags": flags,
+        });
+    }
+    print_json(&json!({
+        "ok": true, "usage": usage,
+        "run_control": {
+            "commands": commands,
+            "common_flags": ["--config", "--repo", "--json"],
+            "exclusive_flags": [["--follow","--page"], ["--target","--failed"]],
+            "active_phases": ["queued", "running", "cancelling"],
+            "terminal_phases": ["success", "failure", "error", "cancelled", "stale"],
+            "wait": {"default_seconds":300, "exit_codes":{
+                "success":0, "command_error":1, "unsuccessful":WaitExit::Unsuccessful.code(),
+                "timeout":WaitExit::Timeout.code()
+            }},
+            "logs": {"format":"jsonl", "cursor":"offset", "single_page":"--page"}
+        }
+    }))
 }
 
 #[derive(Deserialize)]
@@ -446,12 +475,11 @@ fn display_detail(run: &Value, structured: bool) -> Result<()> {
 pub fn run(action: &str, args: impl Iterator<Item = String>) -> Result<()> {
     let args: Vec<_> = args.collect();
     let structured = args.iter().any(|a| a == "--json");
-    let usage = match action {
-        "service" => service::HELP,
-        _ => HELP,
-    };
     if structured && args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
-        return print_json(&json!({"ok":true,"usage":usage}));
+        return match action {
+            "service" => print_json(&json!({"ok":true,"usage":service::HELP})),
+            _ => help_json(HELP),
+        };
     }
     let result = execute(action, args.into_iter());
     if let Err(error) = &result {
