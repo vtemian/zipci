@@ -1,10 +1,13 @@
-//! Plan a Tunnel configuration without reading the referenced credential files.
+//! Offline plans and account-aware onboarding for Cloudflare Tunnel.
+mod api;
+mod setup;
 use super::{Settings, hook};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::{collections::BTreeSet, net::SocketAddr, path::Path, process::Command};
 
-const HELP: &str = "zipci server cloudflare plan --config VIEWER.toml [--tunnel UUID]
+const HELP: &str = "zipci server cloudflare setup --help
+zipci server cloudflare plan --config VIEWER.toml [--tunnel UUID]
   [--access-team SLUG --access-aud AUD] [--public-app HOST=IP:PORT ...] [--validate] [--json]
 
 Print cloudflared YAML or a JSON plan for a remotely managed tunnel.
@@ -62,6 +65,7 @@ pub(crate) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             println!("{HELP}");
             return Ok(());
         }
+        Some("setup") => return setup::run(args),
         Some("plan") => (),
         _ => anyhow::bail!(HELP),
     }
