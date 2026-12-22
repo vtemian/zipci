@@ -1,6 +1,7 @@
 //! Register a push (and optionally approved review) hook for one trusted
 //! repository. Never modify, delete or silently take over an existing hook.
 use super::*;
+use std::io::Seek;
 
 fn valid_url(url: &str) -> bool {
     let Some((authority, path)) = url.strip_prefix("https://").and_then(|u| u.split_once('/'))
@@ -109,20 +110,32 @@ impl Config {
         );
         let reference = format!("refs/heads/{}", self.branch);
         let (mut git, url) = self.git_remote()?;
-        let remote = git
-            .current_dir("/")
+        let mut output = tempfile::tempfile()?;
+        git.current_dir("/")
             .args(["ls-remote", "--exit-code", "--refs", &url, &reference])
-            .stderr(Stdio::null())
-            .output()?;
-        let text = std::str::from_utf8(&remote.stdout)?;
+            .stdout(output.try_clone()?)
+            .stderr(Stdio::null());
+        let phase = Self::watch(&mut git, Duration::from_secs(20), || {
+            Ok(STOP.load(Ordering::Relaxed))
+        })?;
+        output.rewind()?;
+        let mut text = String::new();
+        output
+            .take(reference.len() as u64 + 64)
+            .read_to_string(&mut text)?;
         let (sha, name) = text.trim_end().split_once('\t').unwrap_or_default();
         ensure!(
-            remote.status.success()
-                && name == reference
-                && sha.len() == 40
-                && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            phase == Phase::Success && name == reference && valid_sha(sha),
             "check the GitHub repository credentials, configured transport and branch"
         );
         Ok(sha.to_owned())
     }
+}
+
+#[test]
+fn branch_lookup_cannot_wait_indefinitely_for_git() {
+    let mut cmd = command("sleep");
+    cmd.arg("30");
+    let err = Config::watch(&mut cmd, Duration::from_millis(50), || Ok(false)).unwrap_err();
+    assert!(err.to_string().contains("timed out"));
 }

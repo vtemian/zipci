@@ -1,4 +1,5 @@
 """Start the real dashboard on loopback with two independent repository states."""
+import fcntl
 import os
 import urllib.parse
 import gzip
@@ -67,7 +68,7 @@ def oauth_only(binary, root, settings, viewer=False):
             if viewer:
                 visit("/api/repos", 401, headers={"Cf-Access-Authenticated-User-Email":"test@example.org"})
                 visit("/api/setup", 404)
-                for path in ["/api/repos/other/runs/42/rerun", "/auth/token", "/github/other"]:
+                for path in ["/api/repos/other/runs", "/api/repos/other/runs/42/rerun", "/auth/token", "/github/other"]:
                     visit(path, 404, method="POST", headers={"X-ZipCI-Request":"1"})
             visit("/api/repos/other/runs/42", 401)
             visit(link, method="HEAD")
@@ -231,6 +232,8 @@ write=['studio']
             available = get("/api/repos", 200, None, {"Cookie": session})["repos"]
             assert [r["alias"] for r in available] == ["other"]
             assert not available[0]["write"]
+            get("/api/repos/other/runs", 403, None,
+                {"Cookie": session, "X-ZipCI-Request": "1"}, {})
             get("/api/repos/other/runs/1/rerun", 403, None,
                 {"Cookie": session, "X-ZipCI-Request": "1"}, {})
             # A dispatch configuration cannot reuse even an empty recording ledger.
@@ -255,6 +258,15 @@ write=['studio']
             get("/api/repos/other/runs", 404)
             get("/api/repos/other/runs/1/logs?job=unit", 404)
             get("/api/repos/other/runs/1/events?job=unit", 404)
+            get("/api/repos/studio/runs", 403, key, headers, {})
+            get("/api/repos/studio/runs", 403, writer, body={})
+            get("/api/repos/studio/runs", 503, writer, headers, {})
+            # A separate dispatcher can own the queue while dispatch=false.
+            with (root / "studio.state/serve.lock").open("w") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                get("/api/repos/studio/runs", 502, writer, headers, {})
+            get("/api/repos/studio/runs", 503, writer, headers, {})
+            assert get("/api/repos/studio/runs") == {"runs": []}
             get("/api/repos/studio/runs/99/rerun", 403, key, headers, {})
             get("/api/repos/studio/runs/99/rerun", 403, writer, body={})
             get("/api/repos/studio/runs/99/cancel", 409, writer, headers, {})
@@ -264,6 +276,9 @@ write=['studio']
             get("/api/repos/studio/runs/99/rerun", 409, writer, headers, {"target":"unit"})
             state = root / "studio.state"
             streaming(port, key, state)
+            get("/api/repos/studio/runs?sha=main", 400)
+            assert not get("/api/repos/studio/runs?sha=" + "a" * 40)["runs"]
+            assert len(get("/api/repos/studio/runs?sha=" + "b" * 40)["runs"]) == 1
             artifact = state / "attempts/1/artifacts/unit"
             artifact.mkdir(parents=True)
             data = b'<testsuite><testcase name="case"><failure/></testcase></testsuite>'
@@ -312,7 +327,8 @@ write=['studio']
 
 def streaming(port, key, state):
     with sqlite3.connect(state / "history.sqlite3") as db:
-        db.execute("INSERT INTO runs(id,summary) VALUES (1,?)", (json.dumps({"phase":"running"}),))
+        db.execute("INSERT INTO runs(id,summary) VALUES (1,?)",
+                   (json.dumps({"phase":"running", "target":{"sha":"b"*40}}),))
         db.execute("INSERT INTO jobs(run,name,needs,status) VALUES (1,'unit','[]','running')")
     logs = state / "attempts/1/logs"
     logs.mkdir(parents=True)

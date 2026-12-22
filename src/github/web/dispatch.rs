@@ -1,13 +1,78 @@
 //! Start the same trusted GitHub queue worker behind each alias. The webhook
 //! is authenticated by the unmodified request body, independently of sessions.
-use super::{App, Code, Http, Path, State};
+use super::{App, Code, Extension, Grant, Http, Json, Path, State};
 use crate::{
-    github::{self, STOP},
+    github::{self, STOP, Target},
     hook,
 };
 use anyhow::{Result, ensure};
 use axum::{body::Bytes, http::HeaderMap};
+use serde::Deserialize;
+use serde_json::Value;
 use std::{sync::atomic::Ordering, thread, time::Duration};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Start {
+    sha: Option<String>,
+    target: Option<String>,
+}
+
+pub(super) async fn start(
+    State(app): State<App>,
+    Extension(user): Extension<Grant>,
+    Path(alias): Path<String>,
+    Json(body): Json<Start>,
+) -> Http<Json<Value>> {
+    let repo = app.writable_repo(&user, &alias)?;
+    if body.sha.as_deref().is_some_and(|s| !github::valid_sha(s))
+        || body
+            .target
+            .as_deref()
+            .is_some_and(|s| !crate::name_ok(s) || s.starts_with('-'))
+    {
+        return Err(Code::BAD_REQUEST);
+    }
+    tokio::task::spawn_blocking(move || {
+        // A dashboard with dispatch=false may have a separate queue worker.
+        // Check the live owner both before and after the network round trip.
+        let available = || !STOP.load(Ordering::Relaxed) && repo.listener_active().unwrap_or(false);
+        if !available() {
+            return Err(Code::SERVICE_UNAVAILABLE);
+        }
+        // Resolve the operator's branch outside the queue lock. The supplied SHA
+        // is only a precondition. The worker verifies the fetched tip again.
+        let sha = repo.check_access().map_err(|_| Code::BAD_GATEWAY)?;
+        if body.sha.is_some_and(|expected| expected != sha) {
+            return Err(Code::CONFLICT);
+        }
+        repo.update(|q| {
+            ensure!(available(), "repository dispatcher unavailable");
+            // Return the same handle to concurrent callers, including when a
+            // push already queued the requested scope. PR trust is separate.
+            if let Some(run) = q
+                .runs
+                .iter()
+                .rev()
+                .find(|r| r.covers_branch(&sha, body.target.as_deref()))
+            {
+                let mut summary = run.summary();
+                summary["reused"] = true.into();
+                return Ok(summary);
+            }
+            let id = q.add(Target { sha, review: None }, None, None, None)?;
+            let run = q.get(id)?;
+            run.job = body.target;
+            let mut summary = run.summary();
+            summary["reused"] = false.into();
+            Ok(summary)
+        })
+        .map(Json)
+        .map_err(|_| Code::SERVICE_UNAVAILABLE)
+    })
+    .await
+    .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+}
 
 pub(super) async fn receive(
     State(app): State<App>,

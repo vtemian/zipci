@@ -1495,10 +1495,15 @@ const HELP: &str = "ZipCI
 
   zipci deploy --help                  Inspect deployments and manage approvals
   zipci service --help                 Connect GitHub, review and approve repositories
-  zipci runs                           List recent runs on a ZipCI service
+  zipci runs [--sha SHA]               List recent runs on a ZipCI service
+  zipci start [--sha SHA] [--target JOB] Start CI on the configured branch
+  zipci status ID                      Inspect a run and its jobs
+  zipci wait ID [--timeout SECONDS]    Wait for CI and exit zero on success
+  zipci stop ID                        Request cancellation
   zipci show ID                        Inspect a run and its jobs as JSON
   zipci results ID                     List test results and artifacts as JSON
-  zipci logs ID [--job NAME] [--follow] Read remote logs
+  zipci artifact ID --path JOB/FILE --output NEW_FILE  Download one artifact
+  zipci logs ID [--job NAME] [--follow | --page] Read remote logs
   zipci rerun ID [--failed | --target JOB] Request another attempt
   zipci cancel ID                      Request cancellation
   zipci client setup --host SSH_ALIAS   Connect to an existing worker
@@ -1508,20 +1513,26 @@ const HELP: &str = "ZipCI
   zipci client run --connection default Run a trusted commit
   zipci server setup                    Prepare a Linux KVM worker
 
-Use zipci client --help or zipci server --help for commands and JSON options.
+Use zipci --help --json for run commands, permissions, phases and exit codes.
+Run commands accept --config FILE, --repo ALIAS and --json.
+Use zipci client --help or zipci server --help for other commands.
 Other commands include worker, listen, guest, fingerprint and --version.";
 
 const CLIENT_HELP: &str = "ZipCI client
 
   zipci client deploy --help
   zipci client service <status|connect|discover|preview|approve|repos> [--config FILE] [--json]
-  zipci client runs [--repo ALIAS] [--before ID] [--config FILE] [--json]
+  zipci client runs [--repo ALIAS] [--sha SHA] [--before ID] [--config FILE] [--json]
   zipci client artifact ID --path JOB/FILE --output NEW_FILE [--repo ALIAS] [--config FILE] [--json]
+  zipci client start [--sha SHA] [--target JOB] [--repo ALIAS] [--config FILE] [--json]
+  zipci client status ID [--repo ALIAS] [--config FILE] [--json]
+  zipci client wait ID [--timeout SECONDS] [--repo ALIAS] [--config FILE] [--json]
+  zipci client stop ID [--repo ALIAS] [--config FILE] [--json]
   zipci client show ID [--repo ALIAS] [--config FILE] [--json]
   zipci client results ID [--repo ALIAS] [--config FILE] [--json]
-  zipci client logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
-  zipci client rerun ID [--failed | --target JOB] [--config FILE] [--json]
-  zipci client cancel ID [--config FILE] [--json]
+  zipci client logs ID [--job NAME] [--follow | --page] [--offset N] [--repo ALIAS] [--config FILE] [--json]
+  zipci client rerun ID [--failed | --target JOB] [--repo ALIAS] [--config FILE] [--json]
+  zipci client cancel ID [--repo ALIAS] [--config FILE] [--json]
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
   zipci client connections [--json]
@@ -1568,6 +1579,9 @@ fn cli() -> Result<()> {
     let mut args = env::args().skip(1);
     let mut action = args.next().unwrap_or_default();
     if matches!(action.as_str(), "" | "--help" | "-h") {
+        if args.any(|a| a == "--json") {
+            return client_api::help_json(HELP);
+        }
         println!("{HELP}");
         return Ok(());
     }
@@ -1577,6 +1591,9 @@ fn cli() -> Result<()> {
         action = args.next().unwrap_or_default();
         if matches!(action.as_str(), "" | "-h" | "--help") {
             if args.any(|a| a == "--json") {
+                if client {
+                    return client_api::help_json(help);
+                }
                 println!("{}", serde_json::json!({"ok":true,"usage":help}));
             } else {
                 println!("{help}");
@@ -1617,27 +1634,12 @@ fn cli() -> Result<()> {
             (false, "environment") => return environment::run(args),
             (true, "setup") => action = "setup-client".into(),
             (true, "connections") => return onboard::run(&action, args, true),
-            (
-                true,
-                "service" | "deploy" | "runs" | "show" | "results" | "artifact" | "logs" | "rerun"
-                | "cancel",
-            ) => {}
+            (true, name) if client_api::supports(name) => {}
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),
         }
     }
-    if matches!(
-        action.as_str(),
-        "service"
-            | "deploy"
-            | "runs"
-            | "show"
-            | "results"
-            | "artifact"
-            | "logs"
-            | "rerun"
-            | "cancel"
-    ) {
+    if client_api::supports(&action) {
         return client_api::run(&action, args);
     }
     if action == "--version" {
@@ -2036,7 +2038,10 @@ fn main() {
     if let Err(e) = cli() {
         // A worker can share stderr with its coordinator.
         let _ = io::stderr().write_all(format!("zipci: {e:#}\n").as_bytes());
-        process::exit(1);
+        process::exit(
+            e.downcast_ref::<client_api::WaitExit>()
+                .map_or(1, |exit| exit.code()),
+        );
     }
 }
 

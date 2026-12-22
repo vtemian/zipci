@@ -55,6 +55,14 @@ const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && sha.bytes().any(|b| b != b'0')
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -289,15 +297,7 @@ impl Config {
             }
             _ => return Ok(None),
         };
-        ensure!(
-            target.sha.len() == 40
-                && target
-                    .sha
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                && target.sha.bytes().any(|b| b != b'0'),
-            "invalid commit"
-        );
+        ensure!(valid_sha(&target.sha), "invalid commit");
         Ok(Some(target))
     }
 }
@@ -318,7 +318,7 @@ struct Target {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Phase {
+pub(crate) enum Phase {
     Queued,
     Running,
     Cancelling,
@@ -329,7 +329,7 @@ enum Phase {
     Success,
 }
 impl Phase {
-    fn active(self) -> bool {
+    pub(crate) fn active(self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::Cancelling)
     }
     fn github(self) -> &'static str {
@@ -373,6 +373,14 @@ struct Run {
 }
 
 impl Run {
+    fn covers_branch(&self, sha: &str, job: Option<&str>) -> bool {
+        matches!(self.phase, Phase::Queued | Phase::Running)
+            && self.target.review.is_none()
+            && self.target.sha == sha
+            && self.job.as_deref() == job
+            && !self.failed_only
+    }
+
     // A partial success must never satisfy or supersede the full check.
     fn context(&self) -> String {
         let base = if self.target.review.is_some() {
@@ -677,6 +685,20 @@ impl Config {
             if repeat || q.seen(id, &digest) {
                 return Ok(204);
             }
+            // A manual branch start can beat its push webhook. Record the
+            // delivery on that full run so later replays stay deduplicated.
+            if target.review.is_none() {
+                if let Some(run) = q.runs.iter_mut().rev().find(|r| {
+                    r.covers_branch(&target.sha, None)
+                        && r.rerun_of.is_none()
+                        && r.delivery.is_none()
+                        && r.tag.is_none()
+                }) {
+                    run.delivery = Some(id.into());
+                    run.tag = Some(digest);
+                    return Ok(204);
+                }
+            }
             q.add(target, Some(id.into()), Some(digest), None)?;
             Ok(202)
         })
@@ -869,6 +891,14 @@ impl Config {
     // Only the service thread owns the process and it never signals PIDs
     // read from disk. Poll cancellation during both fetch and execution.
     fn supervise(&self, id: u64, cmd: &mut Command, limit: Duration) -> Result<Phase> {
+        Self::watch(cmd, limit, || self.cancelled(id))
+    }
+
+    fn watch(
+        cmd: &mut Command,
+        limit: Duration,
+        cancelled: impl Fn() -> Result<bool>,
+    ) -> Result<Phase> {
         let deadline = Instant::now() + limit;
         let mut child = cmd.process_group(0).spawn()?;
         let mut check_cancel = Instant::now();
@@ -884,7 +914,7 @@ impl Config {
             let now = Instant::now();
             let cancel = if now >= check_cancel {
                 check_cancel = now + Duration::from_millis(180);
-                self.cancelled(id)
+                cancelled()
             } else {
                 Ok(false)
             };
@@ -1551,7 +1581,7 @@ fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> 
         } else {
             println!(
                 "{}",
-                json!({"ok":true,"runs":archive::page(&cfg.state,before)?})
+                json!({"ok":true,"runs":archive::page(&cfg.state,before,None)?})
             );
         }
         return Ok(());

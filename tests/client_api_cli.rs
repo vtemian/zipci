@@ -31,6 +31,20 @@ fn requests(
     pages: Vec<(&str, &str)>,
     post: Option<&'static str>,
 ) -> anyhow::Result<String> {
+    let out = invoke(args, pages, post)?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn invoke(
+    args: &[&str],
+    pages: Vec<(&str, &str)>,
+    post: Option<&'static str>,
+) -> anyhow::Result<std::process::Output> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let (_home, mut cmd) = client(&format!("http://{}/", listener.local_addr()?))?;
     let repo = if args.windows(2).any(|p| p == ["--repo", "other"]) {
@@ -72,13 +86,72 @@ fn requests(
         }
     });
     let out = cmd.args(args).output()?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     server.join().unwrap();
-    Ok(String::from_utf8(out.stdout)?)
+    Ok(out)
+}
+
+#[test]
+fn wait_prints_one_snapshot_and_distinguishes_ci_outcomes() -> anyhow::Result<()> {
+    let active = r#"{"id":7,"phase":"running"}"#;
+    let success = r#"{"id":7,"phase":"success","status_pending":true}"#;
+    let text = get(
+        &["client", "wait", "7", "--timeout", "8", "--json"],
+        vec![("/7", active), ("/7", success)],
+    )?;
+    assert_eq!(text.trim(), success);
+    for (response, code) in [
+        (r#"{"id":7,"phase":"failure"}"#, 2),
+        (r#"{"id":7,"phase":"error"}"#, 2),
+        (r#"{"id":7,"phase":"stale"}"#, 2),
+        (r#"{"id":7,"phase":"cancelled"}"#, 2),
+        (r#"{"id":7,"phase":"cancelling"}"#, 124),
+        (r#"{"id":7,"phase":"unknown"}"#, 1),
+        (r#"{"id":8,"phase":"success"}"#, 1),
+    ] {
+        let out = invoke(
+            &["wait", "7", "--timeout", "1", "--json"],
+            vec![("/7", response)],
+            None,
+        )?;
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        match code {
+            1 => assert_eq!(result["ok"], false),
+            2 => assert_eq!(String::from_utf8(out.stdout)?.trim(), response),
+            _ => {
+                assert_eq!(result["timed_out"], true);
+                assert_eq!(result["phase"], "cancelling");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wait_deadline_also_limits_a_stalled_first_status_request() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let (_home, mut cmd) = client(&format!("http://{}", listener.local_addr()?))?;
+    // Measure the stalled connection, excluding process startup on busy hosts.
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let began = std::time::Instant::now();
+        stream.read_to_end(&mut Vec::new()).unwrap();
+        began.elapsed()
+    });
+    let out = cmd
+        .args(["wait", "1", "--json", "--timeout", "1"])
+        .output()?;
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    let elapsed = server.join().unwrap();
+    assert!(
+        (800..1500).contains(&elapsed.as_millis()),
+        "elapsed {elapsed:?}"
+    );
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(result["id"], 1);
+    assert_eq!(result["timed_out"], true);
+    assert!(result.get("phase").is_none());
+    Ok(())
 }
 
 #[test]
@@ -91,6 +164,18 @@ fn lists_runs_and_paginates_in_json() -> anyhow::Result<()> {
         vec![("?before=418", r#"{"runs":[]}"#)],
     )?;
     assert_eq!(json.trim(), r#"{"runs":[]}"#);
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let matching = get(
+        &["runs", "--sha", sha, "--before", "9", "--json"],
+        vec![(
+            "?before=9&sha=0123456789abcdef0123456789abcdef01234567",
+            r#"{"runs":[{"id":7,"target":{"sha":"0123456789abcdef0123456789abcdef01234567"}}]}"#,
+        )],
+    )?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&matching)?["runs"][0]["id"],
+        7
+    );
     Ok(())
 }
 
@@ -154,6 +239,11 @@ printf 'private response content\n302'
     assert!(
         error.contains("HTTP 302") && !error.contains("private") && !error.contains("client-token")
     );
+    let out = cmd.arg("--json").output()?;
+    let error: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(error["http_status"], 302);
+    assert!(!out.status.success() && error["ok"] == false);
+    assert!(!error.to_string().contains("private") && !error.to_string().contains("client-token"));
     Ok(())
 }
 
@@ -211,6 +301,38 @@ fn resumes_default_runner_logs_and_stops_when_caught_up() -> anyhow::Result<()> 
 }
 
 #[test]
+fn reads_exactly_one_log_page_and_preserves_the_resume_cursor() -> anyhow::Result<()> {
+    let text = get(
+        &[
+            "logs", "418", "--page", "--json", "--job", "test", "--offset", "9",
+        ],
+        vec![(
+            "/418/logs?job=test&offset=9",
+            r#"{"text":"more","offset":75,"done":false}"#,
+        )],
+    )?;
+    let page: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(page["offset"], 75);
+    assert_eq!(page["done"], false);
+    assert_eq!(page["text"], "more");
+    for args in [
+        ["--follow", "--page"],
+        ["--page", "--follow"],
+        ["--page", "--page"],
+    ] {
+        let (home, mut cmd) = client("https://ci.example.org")?;
+        let out = cmd
+            .env("PATH", home.path())
+            .args(["logs", "418"])
+            .args(args)
+            .output()?;
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("starting curl"));
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_bad_log_requests_without_sending_credentials() -> anyhow::Result<()> {
     let (home, mut cmd) = client("https://ci.example.org")?;
     let out = cmd
@@ -219,6 +341,85 @@ fn rejects_bad_log_requests_without_sending_credentials() -> anyhow::Result<()> 
         .output()?;
     assert!(!out.status.success());
     assert!(String::from_utf8(out.stderr)?.contains("invalid job name"));
+    Ok(())
+}
+
+#[test]
+fn controls_the_configured_branch_and_reports_job_status() -> anyhow::Result<()> {
+    let queued =
+        r#"{"id":7,"phase":"queued","target":{"sha":"0123456789abcdef0123456789abcdef01234567"}}"#;
+    assert_eq!(
+        requests(&["start", "--json"], vec![("", queued)], Some("{}"))?.trim(),
+        queued
+    );
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let partial = r#"{"id":8,"job":"unit","phase":"queued","target":{"sha":"0123456789abcdef0123456789abcdef01234567"}}"#;
+    let started = requests(
+        &[
+            "client", "start", "--target", "unit", "--sha", sha, "--repo", "other", "--json",
+        ],
+        vec![("", partial)],
+        Some(r#"{"sha":"0123456789abcdef0123456789abcdef01234567","target":"unit"}"#),
+    )?;
+    assert_eq!(started.trim(), partial);
+    for wrong in [
+        queued.to_owned(),
+        partial.replace(sha, &"a".repeat(40)),
+        partial.replace("unit", "other"),
+        partial.replace(r#""id":8"#, r#""id":0"#),
+    ] {
+        let out = invoke(
+            &["start", "--sha", sha, "--target", "unit", "--json"],
+            vec![("", &wrong)],
+            Some(r#"{"sha":"0123456789abcdef0123456789abcdef01234567","target":"unit"}"#),
+        )?;
+        let error: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(error["error"].as_str().unwrap().contains("check runs"));
+    }
+    let detail = r#"{"id":7,"jobs":[{"name":"unit","status":"failed"}],"phase":"failure","target":{"sha":"abc"}}"#;
+    let status = get(&["status", "7", "--json"], vec![("/7", detail)])?;
+    assert_eq!(status.trim(), detail);
+    let text = get(&["client", "status", "7"], vec![("/7", detail)])?;
+    assert!(text.contains("failure") && text.contains("failed       unit"));
+    let stopped = r#"{"id":7,"phase":"cancelling"}"#;
+    assert_eq!(
+        requests(
+            &["stop", "7", "--json"],
+            vec![("/7/cancel", stopped)],
+            Some(r#"{"failed":false}"#)
+        )?
+        .trim(),
+        stopped
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_controls_as_json_before_sending_credentials() -> anyhow::Result<()> {
+    for args in [
+        &["start", "42"][..],
+        &["start", "--sha", "HEAD"],
+        &["start", "--target", "-bad"],
+        &["start", "--config"],
+        &["start", "--failed"],
+        &["status"],
+        &["wait", "1", "--timeout", "0"],
+        &["wait", "1", "--timeout", "86401"],
+        &["status", "1", "--timeout", "30"],
+        &["stop", "0"],
+        &["stop", "7", "--target", "unit"],
+    ] {
+        let (home, mut cmd) = client("https://ci.example.org")?;
+        let out = cmd
+            .env("PATH", home.path())
+            .args(args)
+            .arg("--json")
+            .output()?;
+        let error: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert!(!out.status.success() && error["ok"] == false, "{args:?}");
+        assert!(!error.to_string().contains("starting curl"));
+    }
     Ok(())
 }
 
@@ -252,7 +453,9 @@ fn posts_rerun_and_cancel_with_the_requested_scope() -> anyhow::Result<()> {
 #[test]
 fn rejects_missing_ids_and_mismatched_action_flags() -> anyhow::Result<()> {
     for args in [
-        &["cancel", "418", "--failed"][..],
+        &["runs", "--sha", "main"][..],
+        &["runs", "--sha", "abc&before=4"],
+        &["cancel", "418", "--failed"],
         &["rerun", "--failed"],
         &["rerun", "418", "--follow"],
         &["rerun", "418", "--failed", "--target", "unit"],
@@ -338,5 +541,51 @@ fn reads_large_result_sets() -> anyhow::Result<()> {
     let report = format!(r#"{{"cases":["{}"]}}"#, "x".repeat(2 * 1024 * 1024));
     let received = get(&["results", "1"], vec![("/1/results", &report)])?;
     assert!(received.len() > 2 * 1024 * 1024);
+    Ok(())
+}
+
+#[test]
+fn inspects_and_waits_for_large_job_graphs() -> anyhow::Result<()> {
+    let names = (0..512)
+        .map(|i| format!("compile_{i:04}"))
+        .collect::<Vec<_>>();
+    let jobs = (0..512)
+        .map(|i| {
+            serde_json::json!({
+                "name":format!("test_{i:04}"), "needs":names, "status":"passed"
+            })
+        })
+        .collect::<Vec<_>>();
+    let detail = serde_json::json!({"id":8, "phase":"success", "jobs":jobs}).to_string();
+    assert!(detail.len() > 2 * 1024 * 1024);
+    for action in ["status", "wait"] {
+        let result = get(&[action, "8", "--json"], vec![("/8", &detail)])?;
+        assert_eq!(result.trim(), detail);
+    }
+    Ok(())
+}
+
+#[test]
+fn discovers_run_controls_offline_from_root_client_and_command_help() -> anyhow::Result<()> {
+    for prefix in [vec![], vec!["client"], vec!["wait"]] {
+        let out = Command::new(env!("CARGO_BIN_EXE_zipci"))
+            .env_clear()
+            .args(prefix)
+            .args(["--help", "--json"])
+            .output()?;
+        assert!(out.status.success());
+        let help: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        let api = &help["run_control"];
+        for action in ["start", "stop", "rerun", "cancel"] {
+            assert_eq!(api["commands"][action]["access"], "write");
+        }
+        for action in ["status", "logs", "wait", "results", "artifact"] {
+            assert_eq!(api["commands"][action]["access"], "read");
+            assert_eq!(api["commands"][action]["required_args"][0], "ID");
+        }
+        assert_eq!(api["wait"]["exit_codes"]["timeout"], 124);
+        assert_eq!(api["logs"]["cursor"], "offset");
+        assert!(help["usage"].as_str().unwrap().contains("--page"));
+    }
     Ok(())
 }

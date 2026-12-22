@@ -29,6 +29,7 @@ pub(super) fn open(state: &Path) -> Result<Connection> {
     db.execute_batch(
         "PRAGMA journal_mode=WAL;
          CREATE TABLE IF NOT EXISTS runs(id INTEGER PRIMARY KEY, summary TEXT NOT NULL);
+         CREATE INDEX IF NOT EXISTS runs_by_sha ON runs(json_extract(summary,'$.target.sha'),id);
          CREATE TABLE IF NOT EXISTS project(singleton INTEGER PRIMARY KEY CHECK(singleton=1),
             repo TEXT NOT NULL, branch TEXT NOT NULL);",
     )?;
@@ -72,13 +73,22 @@ pub(super) fn record(state: &Path, ledger: &Ledger) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn page(state: &Path, before: Option<u64>) -> Result<Vec<Value>> {
+pub(super) fn page(state: &Path, before: Option<u64>, sha: Option<&str>) -> Result<Vec<Value>> {
     let db = open(state)?;
-    let mut q = db.prepare("SELECT summary FROM runs WHERE id<?1 ORDER BY id DESC LIMIT 50")?;
-    let rows = q.query_map([before.unwrap_or(i64::MAX as u64)], |row| {
-        row.get::<_, String>(0)
-    })?;
-    rows.map(|s| Ok(serde_json::from_str(&s?)?)).collect()
+    let before = before.unwrap_or(i64::MAX as u64);
+    let mut query;
+    let mut rows = if let Some(sha) = sha {
+        query = db.prepare("SELECT summary FROM runs WHERE id<?1 AND json_extract(summary,'$.target.sha')=?2 ORDER BY id DESC LIMIT 50")?;
+        query.query((before, sha))?
+    } else {
+        query = db.prepare("SELECT summary FROM runs WHERE id<?1 ORDER BY id DESC LIMIT 50")?;
+        query.query([before])?
+    };
+    let mut runs = Vec::new();
+    while let Some(row) = rows.next()? {
+        runs.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+    }
+    Ok(runs)
 }
 
 pub(super) fn detail(state: &Path, id: u64) -> Result<Value> {
@@ -129,15 +139,19 @@ mod tests {
             )?;
             q.get(id)?.phase = Phase::Failure;
         }
+        q.get(1)?.target.sha = "b".repeat(40);
         record(root, &q)?;
         q.runs.drain(..50);
         record(root, &q)?;
-        let first = page(root, None)?;
+        let first = page(root, None, None)?;
         assert_eq!(first.len(), 50);
         assert_eq!(first[0]["attempt"], 53);
-        let older = page(root, first.last().unwrap()["id"].as_u64())?;
+        let older = page(root, first.last().unwrap()["id"].as_u64(), None)?;
         assert_eq!(older.len(), 3);
         assert_eq!(older[2]["id"], detail(root, 1)?["id"]);
+        let sha = "b".repeat(40);
+        assert_eq!(page(root, None, Some(&sha))?, vec![older[2].clone()]);
+        assert!(page(root, Some(1), Some(&sha))?.is_empty());
         assert!(!older[2].to_string().contains("secret"));
         q.branch = "other".into();
         assert!(record(root, &q).is_err());

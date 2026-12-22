@@ -115,6 +115,13 @@ impl Server {
             .cloned()
             .ok_or(Code::NOT_FOUND)
     }
+    fn writable_repo(&self, user: &Grant, alias: &str) -> Http<Arc<Config>> {
+        let repo = self.repo(user, alias)?;
+        if repo.record_only || (!user.admin && !user.write.contains(alias)) {
+            return Err(Code::FORBIDDEN);
+        }
+        Ok(repo)
+    }
     fn load(mut cfg: Settings, viewer_only: bool) -> Result<Self> {
         if viewer_only {
             cfg.check_viewer()?;
@@ -293,6 +300,7 @@ async fn query<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static
 #[derive(Deserialize)]
 struct History {
     before: Option<u64>,
+    sha: Option<String>,
 }
 
 async fn history(
@@ -302,7 +310,10 @@ async fn history(
     Query(q): Query<History>,
 ) -> Http<Json<Value>> {
     let repo = app.repo(&g, &alias)?;
-    query(move || Ok(json!({"runs":archive::page(&repo.state,q.before)?}))).await
+    if q.sha.as_deref().is_some_and(|s| !super::valid_sha(s)) {
+        return Err(Code::BAD_REQUEST);
+    }
+    query(move || Ok(json!({"runs":archive::page(&repo.state,q.before,q.sha.as_deref())?}))).await
 }
 
 async fn detail(
@@ -406,10 +417,7 @@ async fn control(
     Path((alias, id, action)): Path<(String, u64, String)>,
     Json(body): Json<Control>,
 ) -> Http<Json<Value>> {
-    let repo = app.repo(&g, &alias)?;
-    if repo.record_only || (!g.admin && !g.write.contains(&alias)) {
-        return Err(Code::FORBIDDEN);
-    }
+    let repo = app.writable_repo(&g, &alias)?;
     let rerun = match action.as_str() {
         "rerun" => true,
         "cancel" => false,
@@ -528,7 +536,10 @@ fn routes(app: App) -> Router {
             "/api/repos/{alias}/deployments/{id}/{action}",
             post(deploy::action),
         )
-        .route("/api/repos/{alias}/runs", get(history))
+        .route(
+            "/api/repos/{alias}/runs",
+            get(history).post(dispatch::start),
+        )
         .route("/api/repos/{alias}/runs/{id}", get(detail))
         .route("/api/repos/{alias}/runs/{id}/{action}", post(control))
         .route("/api/repos/{alias}/runs/{id}/logs", get(output))
