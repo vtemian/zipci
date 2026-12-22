@@ -31,6 +31,20 @@ fn requests(
     pages: Vec<(&str, &str)>,
     post: Option<&'static str>,
 ) -> anyhow::Result<String> {
+    let out = invoke(args, pages, post)?;
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+fn invoke(
+    args: &[&str],
+    pages: Vec<(&str, &str)>,
+    post: Option<&'static str>,
+) -> anyhow::Result<std::process::Output> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let (_home, mut cmd) = client(&format!("http://{}/", listener.local_addr()?))?;
     let repo = if args.windows(2).any(|p| p == ["--repo", "other"]) {
@@ -72,13 +86,62 @@ fn requests(
         }
     });
     let out = cmd.args(args).output()?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
     server.join().unwrap();
-    Ok(String::from_utf8(out.stdout)?)
+    Ok(out)
+}
+
+#[test]
+fn wait_prints_one_snapshot_and_distinguishes_ci_outcomes() -> anyhow::Result<()> {
+    let active = r#"{"id":7,"phase":"running"}"#;
+    let success = r#"{"id":7,"phase":"success","status_pending":true}"#;
+    let text = get(
+        &["client", "wait", "7", "--timeout", "8", "--json"],
+        vec![("/7", active), ("/7", success)],
+    )?;
+    assert_eq!(text.trim(), success);
+    for (response, code) in [
+        (r#"{"id":7,"phase":"failure"}"#, 2),
+        (r#"{"id":7,"phase":"error"}"#, 2),
+        (r#"{"id":7,"phase":"stale"}"#, 2),
+        (r#"{"id":7,"phase":"cancelled"}"#, 2),
+        (r#"{"id":7,"phase":"cancelling"}"#, 124),
+        (r#"{"id":7,"phase":"unknown"}"#, 1),
+        (r#"{"id":8,"phase":"success"}"#, 1),
+    ] {
+        let out = invoke(
+            &["wait", "7", "--timeout", "1", "--json"],
+            vec![("/7", response)],
+            None,
+        )?;
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        let result: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        match code {
+            1 => assert_eq!(result["ok"], false),
+            2 => assert_eq!(String::from_utf8(out.stdout)?.trim(), response),
+            _ => {
+                assert_eq!(result["timed_out"], true);
+                assert_eq!(result["phase"], "cancelling");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wait_deadline_also_limits_a_stalled_first_status_request() -> anyhow::Result<()> {
+    let listener = TcpListener::bind("127.0.0.1:0")?;
+    let (_home, mut cmd) = client(&format!("http://{}", listener.local_addr()?))?;
+    let began = std::time::Instant::now();
+    let out = cmd
+        .args(["wait", "1", "--json", "--timeout", "1"])
+        .output()?;
+    assert!(began.elapsed().as_secs() < 5);
+    assert_eq!(out.status.code(), Some(124), "{out:?}");
+    let result: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(result["id"], 1);
+    assert_eq!(result["timed_out"], true);
+    assert!(result.get("phase").is_none());
+    Ok(())
 }
 
 #[test]
@@ -309,6 +372,9 @@ fn rejects_invalid_controls_as_json_before_sending_credentials() -> anyhow::Resu
         &["start", "--config"],
         &["start", "--failed"],
         &["status"],
+        &["wait", "1", "--timeout", "0"],
+        &["wait", "1", "--timeout", "86401"],
+        &["status", "1", "--timeout", "30"],
         &["stop", "0"],
         &["stop", "7", "--target", "unit"],
     ] {

@@ -10,15 +10,19 @@ use std::{
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    time::{Duration, Instant},
 };
 
 mod service;
+mod wait;
+pub use wait::WaitExit;
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
 const HELP: &str = "zipci runs [--sha SHA] [--before ID] [--config FILE] [--json]
 zipci start [--sha SHA] [--target JOB] [--config FILE] [--json]
 zipci status ID [--config FILE] [--json]
+zipci wait ID [--timeout SECONDS] [--config FILE] [--json]
 zipci stop ID [--config FILE] [--json]
 zipci logs ID [--job NAME] [--follow | --page] [--offset N] [--config FILE] [--json]
 zipci show ID [--json]
@@ -32,6 +36,8 @@ zipci deploy <approve|reject|rollback|confirm-applied|confirm-unchanged> DEPLOYM
 Deployment commands return JSON. Review the current state and authorization before any write.
 Start uses the configured branch tip. Use --sha to require an exact commit.
 Stop requests cancellation. Check status until the run is terminal.
+Wait defaults to 300 seconds. Exit 0 for success, 2 for other terminal phases,
+124 on timeout or 1 for command errors. A timeout leaves the run alone.
 All accept --repo ALIAS and --config FILE (default ~/.config/zipci/client.toml).";
 
 pub fn supports(action: &str) -> bool {
@@ -45,6 +51,7 @@ pub fn supports(action: &str) -> bool {
             | "start"
             | "runs"
             | "status"
+            | "wait"
             | "logs"
             | "rerun"
             | "cancel"
@@ -59,6 +66,8 @@ struct Client {
     #[serde(default)]
     repo: String,
     token_file: PathBuf,
+    #[serde(skip)]
+    deadline: Option<Instant>,
 }
 
 fn read(path: &Path, secret: bool) -> Result<String> {
@@ -201,6 +210,21 @@ impl Client {
             "invalid client token"
         );
         let starting = path.ends_with("/runs") && body.is_some();
+        // Preview and approval may inspect six workflows over sequential API calls.
+        // Manual starts can refresh an installation token and verify Git and API access.
+        let timeout = Duration::from_secs(if path.starts_with("setup") {
+            150
+        } else if starting {
+            75
+        } else {
+            15
+        });
+        let remaining = self
+            .deadline
+            .map(|d| d.saturating_duration_since(Instant::now()));
+        let budget = remaining.unwrap_or(timeout).min(timeout);
+        // Curl treats a zero timeout as unlimited.
+        let seconds = format!("{:.3}", budget.as_secs_f64().max(0.001));
         let mut curl = Command::new("curl");
         curl.args([
             "--disable",
@@ -212,15 +236,7 @@ impl Client {
             "--proto",
             "=https,http",
             "--max-time",
-            // Preview and approval may inspect six workflows over sequential API calls.
-            if path.starts_with("setup") {
-                "150"
-            } else if starting {
-                // A manual start verifies both API access and the configured Git remote.
-                "75"
-            } else {
-                "15"
-            },
+            &seconds,
             "--max-filesize",
             &limit.to_string(),
             "--header",
@@ -263,6 +279,9 @@ impl Client {
             .take((limit + STATUS_BYTES + 1) as u64)
             .read_to_end(&mut data);
         let status = child.wait()?;
+        if status.code() == Some(28) && remaining.is_some_and(|time| time <= timeout) {
+            return Err(WaitExit::Timeout.into());
+        }
         sent?;
         ensure!(
             received? <= limit + STATUS_BYTES && status.success(),
@@ -436,7 +455,7 @@ pub fn run(action: &str, args: impl Iterator<Item = String>) -> Result<()> {
     }
     let result = execute(action, args.into_iter());
     if let Err(error) = &result {
-        if structured {
+        if structured && !error.is::<WaitExit>() {
             print_json(&json!({"ok":false, "error":format!("{error:#}")}))?;
         }
     }
@@ -467,6 +486,7 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     let list = action == "runs" || deploy.as_deref() == Some("list");
     let mut failed = false;
     let mut sha = None;
+    let mut timeout = None;
     let mut repo = None;
     let (mut path, mut output) = (None, None);
     let (mut id, mut job, mut mode, mut offset) = (None, None, LogMode::Snapshot, None);
@@ -505,6 +525,16 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
                     "expected a full lowercase commit SHA"
                 );
                 sha = Some(revision);
+            }
+            "--timeout" if action == "wait" && timeout.is_none() => {
+                let seconds = next()
+                    .context("--timeout requires SECONDS")?
+                    .parse::<u64>()?;
+                ensure!(
+                    (1..=86400).contains(&seconds),
+                    "expected --timeout 1 to 86400 seconds"
+                );
+                timeout = Some(seconds);
             }
             "--before" if list && before.is_none() => {
                 before = Some(run_id(&next().context("--before requires ID")?)?)
@@ -567,6 +597,14 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             id.context("expected a run ID")?,
             &path.context("--path required")?,
             &output.context("--output required")?,
+        );
+    }
+    if action == "wait" {
+        return wait::run(
+            client,
+            id.context("expected a run ID")?,
+            timeout.unwrap_or(300),
+            structured,
         );
     }
     if action == "status" {

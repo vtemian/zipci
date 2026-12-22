@@ -1498,6 +1498,7 @@ const HELP: &str = "ZipCI
   zipci runs [--sha SHA]               List recent runs on a ZipCI service
   zipci start [--sha SHA] [--target JOB] Start CI on the configured branch
   zipci status ID                      Inspect a run and its jobs
+  zipci wait ID [--timeout SECONDS]    Wait for CI and exit zero on success
   zipci stop ID                        Request cancellation
   zipci show ID                        Inspect a run and its jobs as JSON
   zipci results ID                     List test results and artifacts as JSON
@@ -1522,6 +1523,7 @@ const CLIENT_HELP: &str = "ZipCI client
   zipci client artifact ID --path JOB/FILE --output NEW_FILE [--repo ALIAS] [--config FILE] [--json]
   zipci client start [--sha SHA] [--target JOB] [--repo ALIAS] [--config FILE] [--json]
   zipci client status ID [--repo ALIAS] [--config FILE] [--json]
+  zipci client wait ID [--timeout SECONDS] [--repo ALIAS] [--config FILE] [--json]
   zipci client stop ID [--repo ALIAS] [--config FILE] [--json]
   zipci client show ID [--repo ALIAS] [--config FILE] [--json]
   zipci client results ID [--repo ALIAS] [--config FILE] [--json]
@@ -2027,7 +2029,10 @@ fn main() {
     if let Err(e) = cli() {
         // A worker can share stderr with its coordinator.
         let _ = io::stderr().write_all(format!("zipci: {e:#}\n").as_bytes());
-        process::exit(1);
+        process::exit(
+            e.downcast_ref::<client_api::WaitExit>()
+                .map_or(1, |exit| exit.code()),
+        );
     }
 }
 

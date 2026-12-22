@@ -318,7 +318,7 @@ struct Target {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-enum Phase {
+pub(crate) enum Phase {
     Queued,
     Running,
     Cancelling,
@@ -329,7 +329,7 @@ enum Phase {
     Success,
 }
 impl Phase {
-    fn active(self) -> bool {
+    pub(crate) fn active(self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::Cancelling)
     }
     fn github(self) -> &'static str {
