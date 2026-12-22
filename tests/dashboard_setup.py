@@ -38,7 +38,9 @@ import json,sys,base64
 from pathlib import Path
 root = Path({str(root)!r})
 assert all("mock_github" not in a for a in sys.argv)
-assert sys.stdin.read().strip() == "Authorization: Bearer mock_github"
+if sys.stdin.read().strip() != "Authorization: Bearer mock_github":
+    (root / "unexpected-credential").touch()
+    sys.exit(22)
 path = sys.argv[-1].removeprefix('https://api.github.com/')
 name = 'demo/second' if path.startswith('repos/demo/second') else 'demo/app'
 path = path.replace('repos/demo/second','repos/demo/app')
@@ -122,6 +124,9 @@ os.execv({shutil.which("curl")!r}, sys.argv)
         api("setup", {"token": "mock_github"}, 403, guest)
         api("setup", {"token": "a\nb"}, 422)
         assert not cli("status")["connected"]
+        cli("connect", "--github-token-file", root / "owner", error="400")
+        cli("connect", "--github-token-file", root / "guest", error="400")
+        assert not (root / "unexpected-credential").exists()
         credential.chmod(0o644)
         cli("connect", "--github-token-file", credential, error="private")
         credential.chmod(0o600)
@@ -194,6 +199,8 @@ os.execv({shutil.which("curl")!r}, sys.argv)
     with server():
         (root / "github.token").unlink()
         (root / "installation").touch()
+        cli("connect", "--github-token-file", folder / "webhook.key", error="400")
+        assert not (root / "unexpected-credential").exists()
         assert cli("connect", "--github-token-file", credential)["connected"]
         assert cli("discover") == {"repos": [target], "more": False}
         assert cli("discover", "--page", "2") == {"repos": [], "more": False}

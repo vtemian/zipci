@@ -4,6 +4,7 @@ use super::{App, Code, Extension, Grant, Http, Json, Query, State, oauth};
 use crate::github::token;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{io::Write, path::PathBuf};
 
 fn directory(app: &App, grant: &Grant) -> Http<PathBuf> {
@@ -75,6 +76,18 @@ pub(super) async fn connect(
         tmp.write_all(data.token.as_bytes())
             .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
         let auth = token(tmp.path()).map_err(|_| Code::UNPROCESSABLE_ENTITY)?;
+        // A mistaken credential path must never forward service credentials to GitHub.
+        if app.tokens.contains_key(Sha256::digest(&auth).as_slice())
+            || app
+                .registry
+                .lock()
+                .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
+                .secrets
+                .values()
+                .any(|key| key == auth.as_bytes())
+        {
+            return Err(Code::BAD_REQUEST);
+        }
         match get(&auth, "user") {
             Ok(user) if user["id"].is_u64() => (),
             Ok(_) => return Err(Code::UNPROCESSABLE_ENTITY),
