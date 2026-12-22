@@ -26,6 +26,14 @@ try {
   $("[data-job=test]").click();
   if (!$("#result").textContent.includes("# heading")) throw Error("Missing test log");
   await build(".toggle", "Cached Cached Cached Cached");
+  $(".edit-source").click();
+  if (!$("#source").offsetWidth || $(".graph").offsetWidth) throw Error("Source view unavailable");
+  $('#source [aria-controls="theme"]').click();
+  $("#theme").value = ":root{--accent:#aaccee}";
+  $("#theme").dispatchEvent(new Event("input", {bubbles: true}));
+  if (!$("[download]").hidden) throw Error("Editing must invalidate the download");
+  await build(".run", "Cached Passed Passed Passed");
+  if (!(await artifact.text()).includes("#aaccee")) throw Error("Missing CSS edit");
   $(".reset").click();
   if ($("[data-state]") || !$("[download]").hidden) throw Error("Reset did not clear the build");
   $(".trials button:last-child").click();

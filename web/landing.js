@@ -11,14 +11,13 @@ const download = demo.querySelector("[download]");
 const jobs = [...demo.querySelectorAll("[data-job]")];
 const runner = createPipeline();
 const command = result.textContent;
-const markdown = `# Orbit
-Build status for the crew.
-## Systems online
-All services are operational.`;
-const theme = `:root {
-  --accent: #ff581e;
-}`;
-let broken = false;
+const edit = demo.querySelector(".edit-source");
+const source = demo.querySelector("#source");
+const graph = demo.querySelector(".graph");
+const markdown = demo.querySelector("#markdown");
+const theme = demo.querySelector("#theme");
+const tabs = source.querySelectorAll("button");
+let original;
 let number = 0;
 let summary = command;
 
@@ -46,14 +45,40 @@ for (const job of jobs) {
   };
 }
 
+function selectFile(selected) {
+  for (const tab of tabs) {
+    tab.setAttribute("aria-pressed", String(selected === tab));
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = selected !== tab;
+  }
+}
+tabs.forEach(tab => tab.onclick = () => selectFile(tab));
+
+function showSource(open) {
+  graph.hidden = open;
+  source.hidden = !open;
+  edit.setAttribute("aria-expanded", String(open));
+  edit.querySelector("span").textContent = open ? "Pipeline" : "Edit source";
+}
+edit.onclick = () => showSource(source.hidden);
+
+function clearFault() {
+  original = undefined;
+  toggle.textContent = "Break test";
+}
+source.oninput = event => {
+  if (event.target === markdown) clearFault();
+  clearBuild();
+};
+
 async function execute() {
   if (run.disabled) return;
+  showSource(false);
   clearBuild();
-  run.disabled = toggle.disabled = reset.disabled = true;
+  run.disabled = toggle.disabled = edit.disabled = reset.disabled = true;
   build.setAttribute("aria-busy", "true");
   let failure;
   let hits = 0;
-  const artifact = await runner.run(broken ? markdown.slice(2) : markdown, theme, async (name, state, value) => {
+  const artifact = await runner.run(markdown.value, theme.value, async (name, state, value) => {
     const job = jobs.find(button => button.dataset.job === name);
     job.dataset.state = job.querySelector("span").textContent = state;
     if (state === "Cached") hits++;
@@ -62,7 +87,7 @@ async function execute() {
     const log = state === "Failed" ? value : name + " · " + state + (value ? " · " + output[name] : "");
     job.dataset.log = log;
     summary = failure || log;
-    const selected = build.querySelector('[aria-pressed="true"]');
+    const selected = graph.querySelector('[aria-pressed="true"]');
     if (!selected || selected === job) result.textContent = selected ? log : summary;
     // Leave time to see the dependencies light up, without presenting animation time as build time.
     if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -75,23 +100,33 @@ async function execute() {
     download.hidden = false;
   }
   summary = "#" + ++number + " · " + (failure || `Build passed · ${hits}/4 cached`);
-  if (!build.querySelector('[aria-pressed="true"]')) result.textContent = summary;
+  if (!graph.querySelector('[aria-pressed="true"]')) result.textContent = summary;
   replay(launcher, failure ? "error" : hits === jobs.length ? "cached" : "fresh");
   build.setAttribute("aria-busy", "false");
-  run.disabled = toggle.disabled = reset.disabled = false;
+  run.disabled = toggle.disabled = edit.disabled = reset.disabled = false;
 }
 
 run.onclick = execute;
 toggle.onclick = () => {
-  broken = !broken;
-  toggle.textContent = broken ? "Fix & rerun" : "Break test";
+  if (original === undefined) {
+    original = markdown.value;
+    markdown.value = original.replace(/^# +/gm, "");
+    toggle.textContent = "Fix & rerun";
+    selectFile(tabs[0]);
+  } else {
+    markdown.value = original;
+    clearFault();
+  }
   execute();
 };
 reset.onclick = () => {
   runner.reset();
   number = 0;
-  broken = false;
-  toggle.textContent = "Break test";
+  markdown.value = markdown.defaultValue;
+  theme.value = theme.defaultValue;
+  selectFile(tabs[0]);
+  clearFault();
+  showSource(false);
   clearBuild();
 };
 

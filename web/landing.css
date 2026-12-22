@@ -166,7 +166,15 @@ button { cursor: pointer; border: 0; background: none; color: inherit; font: inh
 .build-head { padding-inline: 20px; font: 13px var(--mono); min-height: 50px; }
 .build-head a { color: #bfc6ce; font-weight: 400; gap: 4px; }
 .build-head a::before { content: "/"; margin-right: 6px; color: #818690; }
-.build-head .reset { margin-left: auto; padding: 9px; color: #bdc3cc; }
+.build-head .edit-source { margin-left: auto; font: 500 13px/1.5 system-ui; padding-block: 10px; gap: 6px; }
+.build-head button:hover { color: #ff956b; }
+#source { height: 200px; padding-inline: 20px; background: #101215; }
+#source button { height: 40px; margin-right: 20px; font: 13px var(--mono); color: #bbc3ce; }
+#source [aria-pressed=true] { border-bottom: 2px solid var(--orange); color: white; }
+#source textarea { resize: none; width: 100%; height: 152px; font: 14px/1.6 var(--mono);
+  background: transparent; padding: 10px 6px; color: #f7f8f9; border: 0; caret-color: var(--orange); }
+.build-head .reset { padding: 9px; color: #bdc3cc; }
+.graph[hidden] { display: none; }
 .graph { display: grid; grid-template-columns: 25% 1fr 25% 1fr 25%; grid-template-rows: 66px 66px; row-gap: 24px;
   align-items: center; padding: 22px; background: radial-gradient(circle, #282c32 1px, transparent 1px) center / 15px 15px #101215; }
 [data-job] { height: 66px; background: #22252c; border: 1px solid #444953; border-radius: 10px; text-align: left; padding-inline: 10%; }
@@ -217,6 +225,9 @@ button { cursor: pointer; border: 0; background: none; color: inherit; font: inh
 }
 @media (max-width: 380px) {
   .run-bar { flex-wrap: wrap; }
+  .build-head { gap: 6px; padding-inline: 8px; }
+  .build-head .edit-source { font-size: 12px; }
+  .edit-source svg, .build-head a svg { display: none; }
   [data-job] strong { font-size: 11px; }
 }
 @media (prefers-reduced-motion: no-preference) {
