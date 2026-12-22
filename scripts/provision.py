@@ -259,13 +259,18 @@ os.umask(0o077)
 folder = Path(sys.argv[1])
 settings = folder / "server.toml"
 owner = folder / "owner.token"
-have_settings, have_owner = exists(settings), exists(owner)
+client = folder / "client.toml"
+have_settings, have_owner, have_client = exists(settings), exists(owner), exists(client)
 if not have_owner:
     publish(owner, secrets.token_hex(32) + "\n")
+default = ('listen = "127.0.0.1:8080"\n'
+           f'onboarding = {json.dumps(str(folder))}\n\n[repos]\n\n'
+           f'[[tokens]]\nfile = {json.dumps(str(owner))}\nadmin = true\n')
 if not have_settings:
-    publish(settings, 'listen = "127.0.0.1:8080"\n'
-            f'onboarding = {json.dumps(str(folder))}\n\n[repos]\n\n'
-            f'[[tokens]]\nfile = {json.dumps(str(owner))}\nadmin = true\n')
+    publish(settings, default)
+# Never guess where to send owner credentials for a customized listener.
+if not have_client and settings.read_bytes() == default.encode():
+    publish(client, 'server = "http://127.0.0.1:8080"\ntoken_file = "owner.token"\n')
 """
 
 
@@ -281,7 +286,9 @@ def dashboard(user):
     result = run_as(user, "/usr/bin/python3", "-I", "-c", DASHBOARD, folder,
                     timeout=30, stdout=subprocess.DEVNULL)
     require(result.returncode == 0, f"could not initialize dashboard files in {folder}")
-    return {"dashboard_config": str(folder / "server.toml"), "owner_token_file": str(folder / "owner.token")}
+    client = folder / "client.toml"
+    return {"dashboard_config": str(folder / "server.toml"), "owner_token_file": str(folder / "owner.token"),
+            "client_config": str(client) if client.is_file() else None}
 
 
 def setup():
