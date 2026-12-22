@@ -129,7 +129,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     } else if let Some(id) = &id {
         snapshot(&api, &format!("{collection}/{id}/configurations"))?
     } else {
-        json!({"config":{"ingress":[{"service":"http_status:404"}]}})
+        json!({"config":empty_config()})
     };
     let config = &before["config"];
     let mut next = routes.merge(config)?;
@@ -326,9 +326,18 @@ fn find_tunnel(api: &Api, selector: &str, local: bool) -> Result<Option<String>>
     Ok(Some(id.into()))
 }
 
+fn empty_config() -> Value {
+    json!({"ingress":[{"service":"http_status:404"}]})
+}
+
 fn snapshot(api: &Api, path: &str) -> Result<Value> {
     let mut state = api.get(path)?;
     ensure!(state["version"].is_u64(), "missing tunnel config version");
+    // A private-only tunnel can have an explicit null config. A missing field
+    // is still an error. Preserve the version for the pre-write check.
+    if state.get("config") == Some(&Value::Null) {
+        state["config"] = json!({});
+    }
     let config = state["config"]
         .as_object_mut()
         .context("missing remote config")?;
@@ -345,7 +354,10 @@ fn snapshot(api: &Api, path: &str) -> Result<Value> {
     if config.get("originRequest").is_some_and(|v| v == &json!({})) {
         config.remove("originRequest");
     }
-    if let Some(rules) = config.get_mut("ingress").and_then(Value::as_array_mut) {
+    // After a reset, Cloudflare returns only the read-only warp-routing field.
+    if config.is_empty() {
+        state["config"] = empty_config();
+    } else if let Some(rules) = config.get_mut("ingress").and_then(Value::as_array_mut) {
         for rule in rules {
             if rule["originRequest"] == json!({}) {
                 rule.as_object_mut().unwrap().remove("originRequest");
