@@ -98,6 +98,7 @@ class Console(unittest.TestCase):
 
     def test_history(self):
         self.check_page("/?test=history")
+        self.check_page("/?test=history", 820)
         self.check_page("/?test=history", 375)
 
     def test_detail(self):

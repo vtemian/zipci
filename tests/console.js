@@ -220,7 +220,14 @@
       check($(".refs a").href.endsWith("/org/application/pull/12"), "review target");
       check($(".refs a.mono").href.endsWith("/commit/01020304abcd"), "commit reference");
       check($(".run .badge").textContent === "Failed" && $(".run-link").title === sample.title, "readable result and title");
-      check($(".run .refs").textContent.includes("#101") && $(".run-link").ariaLabel.includes("#101"), "run identity");
+      check($(".run-info .mono").textContent === "#101" && $(".run-link").ariaLabel.includes("#101"), "run identity");
+      check($(".refs").textContent.includes("Attempt 2") && $(".columns").textContent.includes("Source"), "run source");
+      const title = $(".run-link").getBoundingClientRect();
+      const source = $(".run .refs").getBoundingClientRect();
+      check(innerWidth > 960 ? source.left >= title.right : source.top >= title.bottom, "responsive run layout");
+      const commit = $(".refs a.mono").getBoundingClientRect();
+      check(document.elementFromPoint(commit.left + 5, commit.top + 5).closest("a") === $(".refs a.mono"),
+        "commit link is reachable inside the row");
       check($(".columns").textContent.includes("Created") && $(".run time").textContent === "3 minutes ago" &&
         $(".run time").title && Date.parse($(".run time").dateTime) === sample.created * 1000, "relative and exact creation times");
       const filters = $(".filters select").getBoundingClientRect();
