@@ -91,6 +91,18 @@ fn lists_runs_and_paginates_in_json() -> anyhow::Result<()> {
         vec![("?before=418", r#"{"runs":[]}"#)],
     )?;
     assert_eq!(json.trim(), r#"{"runs":[]}"#);
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let matching = get(
+        &["runs", "--sha", sha, "--before", "9", "--json"],
+        vec![(
+            "?before=9&sha=0123456789abcdef0123456789abcdef01234567",
+            r#"{"runs":[{"id":7,"target":{"sha":"0123456789abcdef0123456789abcdef01234567"}}]}"#,
+        )],
+    )?;
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&matching)?["runs"][0]["id"],
+        7
+    );
     Ok(())
 }
 
@@ -284,7 +296,9 @@ fn posts_rerun_and_cancel_with_the_requested_scope() -> anyhow::Result<()> {
 #[test]
 fn rejects_missing_ids_and_mismatched_action_flags() -> anyhow::Result<()> {
     for args in [
-        &["cancel", "418", "--failed"][..],
+        &["runs", "--sha", "main"][..],
+        &["runs", "--sha", "abc&before=4"],
+        &["cancel", "418", "--failed"],
         &["rerun", "--failed"],
         &["rerun", "418", "--follow"],
         &["rerun", "418", "--failed", "--target", "unit"],

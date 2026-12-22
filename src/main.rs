@@ -1495,7 +1495,7 @@ const HELP: &str = "ZipCI
 
   zipci deploy --help                  Inspect deployments and manage approvals
   zipci service --help                 Connect GitHub, review and approve repositories
-  zipci runs                           List recent runs on a ZipCI service
+  zipci runs [--sha SHA]               List recent runs on a ZipCI service
   zipci show ID                        Inspect a run and its jobs as JSON
   zipci results ID                     List test results and artifacts as JSON
   zipci logs ID [--job NAME] [--follow | --page] Read remote logs
@@ -1515,7 +1515,7 @@ const CLIENT_HELP: &str = "ZipCI client
 
   zipci client deploy --help
   zipci client service <status|connect|discover|preview|approve|repos> [--config FILE] [--json]
-  zipci client runs [--repo ALIAS] [--before ID] [--config FILE] [--json]
+  zipci client runs [--repo ALIAS] [--sha SHA] [--before ID] [--config FILE] [--json]
   zipci client artifact ID --path JOB/FILE --output NEW_FILE [--repo ALIAS] [--config FILE] [--json]
   zipci client show ID [--repo ALIAS] [--config FILE] [--json]
   zipci client results ID [--repo ALIAS] [--config FILE] [--json]

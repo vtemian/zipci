@@ -270,6 +270,9 @@ write=['studio']
             get("/api/repos/studio/runs/99/rerun", 409, writer, headers, {"target":"unit"})
             state = root / "studio.state"
             streaming(port, key, state)
+            get("/api/repos/studio/runs?sha=main", 400)
+            assert not get("/api/repos/studio/runs?sha=" + "a" * 40)["runs"]
+            assert len(get("/api/repos/studio/runs?sha=" + "b" * 40)["runs"]) == 1
             artifact = state / "attempts/1/artifacts/unit"
             artifact.mkdir(parents=True)
             data = b'<testsuite><testcase name="case"><failure/></testcase></testsuite>'
@@ -318,7 +321,8 @@ write=['studio']
 
 def streaming(port, key, state):
     with sqlite3.connect(state / "history.sqlite3") as db:
-        db.execute("INSERT INTO runs(id,summary) VALUES (1,?)", (json.dumps({"phase":"running"}),))
+        db.execute("INSERT INTO runs(id,summary) VALUES (1,?)",
+                   (json.dumps({"phase":"running", "target":{"sha":"b"*40}}),))
         db.execute("INSERT INTO jobs(run,name,needs,status) VALUES (1,'unit','[]','running')")
     logs = state / "attempts/1/logs"
     logs.mkdir(parents=True)

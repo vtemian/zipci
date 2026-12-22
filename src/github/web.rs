@@ -300,6 +300,7 @@ async fn query<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static
 #[derive(Deserialize)]
 struct History {
     before: Option<u64>,
+    sha: Option<String>,
 }
 
 async fn history(
@@ -309,7 +310,10 @@ async fn history(
     Query(q): Query<History>,
 ) -> Http<Json<Value>> {
     let repo = app.repo(&g, &alias)?;
-    query(move || Ok(json!({"runs":archive::page(&repo.state,q.before)?}))).await
+    if q.sha.as_deref().is_some_and(|s| !super::valid_sha(s)) {
+        return Err(Code::BAD_REQUEST);
+    }
+    query(move || Ok(json!({"runs":archive::page(&repo.state,q.before,q.sha.as_deref())?}))).await
 }
 
 async fn detail(

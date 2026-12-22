@@ -16,7 +16,7 @@ mod service;
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
-const HELP: &str = "zipci runs [--before ID] [--config FILE] [--json]
+const HELP: &str = "zipci runs [--sha SHA] [--before ID] [--config FILE] [--json]
 zipci logs ID [--job NAME] [--follow | --page] [--offset N] [--config FILE] [--json]
 zipci show ID [--json]
 zipci results ID [--json]
@@ -411,6 +411,7 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     };
     let list = action == "runs" || deploy.as_deref() == Some("list");
     let mut failed = false;
+    let mut sha = None;
     let mut repo = None;
     let (mut path, mut output) = (None, None);
     let (mut id, mut job, mut mode, mut offset) = (None, None, LogMode::Snapshot, None);
@@ -441,6 +442,14 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
                 let name = next().context("--environment requires NAME")?;
                 ensure!(crate::name_ok(&name), "invalid environment name");
                 environment = Some(name);
+            }
+            "--sha" if action == "runs" && sha.is_none() => {
+                let revision = next().context("--sha requires SHA")?;
+                ensure!(
+                    crate::github::valid_sha(&revision),
+                    "expected a full lowercase commit SHA"
+                );
+                sha = Some(revision);
             }
             "--before" if list && before.is_none() => {
                 before = Some(run_id(&next().context("--before requires ID")?)?)
@@ -532,11 +541,26 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             display(&run)
         };
     }
-    let page = client.request(
-        &before.map(|id| format!("?before={id}")).unwrap_or_default(),
-        None,
-    )?;
+    let mut filters = Vec::new();
+    if let Some(before) = before {
+        filters.push(format!("before={before}"));
+    }
+    if let Some(sha) = &sha {
+        filters.push(format!("sha={sha}"));
+    }
+    let query = if filters.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", filters.join("&"))
+    };
+    let page = client.request(&query, None)?;
     let runs = page["runs"].as_array().context("missing runs")?;
+    if let Some(sha) = sha {
+        ensure!(
+            runs.iter().all(|r| r["target"]["sha"] == sha),
+            "service did not honor the commit filter"
+        );
+    }
     if structured {
         print_json(&page)?;
     } else if runs.is_empty() {

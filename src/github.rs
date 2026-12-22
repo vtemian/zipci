@@ -1559,7 +1559,7 @@ fn dispatch(mut args: impl Iterator<Item = String>, client: bool) -> Result<()> 
         } else {
             println!(
                 "{}",
-                json!({"ok":true,"runs":archive::page(&cfg.state,before)?})
+                json!({"ok":true,"runs":archive::page(&cfg.state,before,None)?})
             );
         }
         return Ok(());
