@@ -243,12 +243,20 @@ ingress:
 """
     local.write_text(original)
     local.chmod(0o600)
+    for group in set(os.getgroups()) - {local.stat().st_gid}:
+        try:
+            os.chown(local, -1, group)
+            break
+        except PermissionError:
+            pass
+    expected_group = local.stat().st_gid
     assert not apply(fail=True)[0]
     command += ["--local-config",local]
     assert not apply("--dry-run")[0] and local.read_text() == original
     assert not list(root.glob("*.bak"))
     writes, result = apply()
     assert not writes and Path(result["backup"]).read_text() == original
+    assert local.stat().st_gid == expected_group and local.stat().st_mode & 0o777 == 0o600
     assert "/configurations" not in (root/"requests").read_text()
     merged = local.read_text()
     assert merged.startswith(original.split("  - service: http_status")[0])

@@ -12,6 +12,7 @@ pub(super) struct Local {
     pub path: PathBuf,
     text: String,
     pub config: Value,
+    original: fs::Metadata,
 }
 
 fn parse(text: &str) -> Result<Value> {
@@ -41,6 +42,7 @@ impl Local {
             path: path.to_owned(),
             text,
             config,
+            original: m,
         })
     }
 
@@ -100,6 +102,12 @@ impl Local {
             self.insert(next)?
         };
         let mut temp = tempfile::Builder::new().suffix(".yml").tempfile_in(dir)?;
+        // Check group preservation even in a dry run. The directory can
+        // supply a different group than the existing connector config.
+        if temp.as_file().metadata()?.gid() != self.original.gid() {
+            std::os::unix::fs::fchown(temp.as_file(), None, Some(self.original.gid()))
+                .context("cannot preserve the local cloudflared config group")?;
+        }
         temp.write_all(text.as_bytes())?;
         temp.as_file().sync_all()?;
         let status = crate::github::command("cloudflared")
@@ -126,15 +134,19 @@ impl Local {
             .tempfile_in(dir)?;
         backup.write_all(self.text.as_bytes())?;
         backup.as_file().sync_all()?;
-        let (_, saved) = backup.keep()?;
         let meta = self.path.symlink_metadata()?;
         ensure!(
             meta.is_file()
-                && meta.gid() == temp.as_file().metadata()?.gid()
+                && meta.ino() == self.original.ino()
+                && meta.dev() == self.original.dev()
+                && meta.uid() == self.original.uid()
+                && meta.gid() == self.original.gid()
+                && meta.mode() == self.original.mode()
                 && fs::read_to_string(&self.path)? == self.text,
             "local ownership or config changed"
         );
         temp.as_file().set_permissions(meta.permissions())?;
+        let (_, saved) = backup.keep()?;
         temp.persist(&self.path)?;
         Ok(Some(saved))
     }
