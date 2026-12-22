@@ -99,6 +99,18 @@ struct Client {
     deadline: Option<Instant>,
 }
 
+#[derive(Debug)]
+struct HttpFailure {
+    code: u16,
+    hint: &'static str,
+}
+
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "ZipCI returned HTTP {}, {}", self.code, self.hint)
+    }
+}
+
 fn read(path: &Path, secret: bool) -> Result<String> {
     let file = File::options()
         .read(true)
@@ -341,7 +353,7 @@ impl Client {
                 (502, _) => "check the GitHub credential, repository access and connectivity",
                 _ => "inspect service state before retrying",
             };
-            bail!("ZipCI returned HTTP {code}, {hint}");
+            return Err(anyhow::Error::msg(HttpFailure { code, hint }));
         }
         data.truncate(end);
         Ok(data)
@@ -488,7 +500,11 @@ pub fn run(action: &str, args: impl Iterator<Item = String>) -> Result<()> {
     let result = execute(action, args.into_iter());
     if let Err(error) = &result {
         if structured && !error.is::<WaitExit>() {
-            print_json(&json!({"ok":false, "error":format!("{error:#}")}))?;
+            let mut reply = json!({"ok":false, "error":format!("{error:#}")});
+            if let Some(http) = error.downcast_ref::<HttpFailure>() {
+                reply["http_status"] = http.code.into();
+            }
+            print_json(&reply)?;
         }
     }
     result

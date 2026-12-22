@@ -482,7 +482,7 @@ write=["demo"]
             start({"target": "--help"}, 400)
             start({"sha": "HEAD"}, 400)
             mismatch = service("start", "--sha", "a" * 40, code=1)
-            assert mismatch["ok"] is False and "409" in mismatch["error"]
+            assert mismatch["ok"] is False and mismatch["http_status"] == 409
             active = service("start", "--sha", sha)
             assert active["id"] == 6 and active["phase"] == "queued" and not active["reused"]
             assert active["target"] == {"sha": sha, "review": None} and not active["rerun_of"]

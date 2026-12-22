@@ -229,6 +229,11 @@ printf 'private response content\n302'
     assert!(
         error.contains("HTTP 302") && !error.contains("private") && !error.contains("client-token")
     );
+    let out = cmd.arg("--json").output()?;
+    let error: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert_eq!(error["http_status"], 302);
+    assert!(!out.status.success() && error["ok"] == false);
+    assert!(!error.to_string().contains("private") && !error.to_string().contains("client-token"));
     Ok(())
 }
 
