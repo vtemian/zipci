@@ -520,6 +520,7 @@ impl Config {
         Ok(report)
     }
 
+    #[cfg(test)]
     fn control(&self, id: u64, rerun: bool, failed_only: bool) -> Result<Run> {
         self.control_target(id, rerun, failed_only, None)
     }

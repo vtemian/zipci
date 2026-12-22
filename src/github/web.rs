@@ -397,6 +397,7 @@ async fn events(
 struct Control {
     #[serde(default)]
     failed: bool,
+    target: Option<String>,
 }
 
 async fn control(
@@ -414,7 +415,15 @@ async fn control(
         "cancel" => false,
         _ => return Err(Code::NOT_FOUND),
     };
-    tokio::task::spawn_blocking(move || repo.control(id, rerun, body.failed))
+    if !rerun && (body.failed || body.target.is_some())
+        || body
+            .target
+            .as_ref()
+            .is_some_and(|job| body.failed || !crate::name_ok(job))
+    {
+        return Err(Code::BAD_REQUEST);
+    }
+    tokio::task::spawn_blocking(move || repo.control_target(id, rerun, body.failed, body.target))
         .await
         .map_err(|_| Code::INTERNAL_SERVER_ERROR)?
         .map(|r| Json(r.summary()))

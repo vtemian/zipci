@@ -33,6 +33,11 @@ fn requests(
 ) -> anyhow::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let (_home, mut cmd) = client(&format!("http://{}/", listener.local_addr()?))?;
+    let repo = if args.windows(2).any(|p| p == ["--repo", "other"]) {
+        "other"
+    } else {
+        "demo"
+    };
     let server = thread::spawn(move || {
         for (path, body) in pages {
             let (mut stream, _) = listener.accept().unwrap();
@@ -42,9 +47,9 @@ fn requests(
                 assert_ne!(reader.read_line(&mut headers).unwrap(), 0);
             }
             let method = if post.is_some() { "POST" } else { "GET" };
-            assert!(
-                headers.starts_with(&format!("{method} /api/repos/demo/runs{path} HTTP/1.1\r\n"))
-            );
+            assert!(headers.starts_with(&format!(
+                "{method} /api/repos/{repo}/runs{path} HTTP/1.1\r\n"
+            )));
             if let Some(payload) = post {
                 assert!(headers.contains("\r\nContent-Type: application/json\r\n"));
                 assert!(headers.contains("\r\nX-ZipCI-Request: 1\r\n"));
@@ -246,6 +251,10 @@ fn rejects_missing_ids_and_mismatched_action_flags() -> anyhow::Result<()> {
         &["cancel", "418", "--failed"][..],
         &["rerun", "--failed"],
         &["rerun", "418", "--follow"],
+        &["rerun", "418", "--failed", "--target", "unit"],
+        &["runs", "--repo", "../other"],
+        &["cancel", "418", "--target", "unit"],
+        &["show", "418", "--target", "unit"],
         &["cancel", "0"],
         &["server", "cancel", "418"],
     ] {
@@ -254,5 +263,36 @@ fn rejects_missing_ids_and_mismatched_action_flags() -> anyhow::Result<()> {
         assert!(!out.status.success());
         assert!(!String::from_utf8_lossy(&out.stderr).contains("starting curl"));
     }
+    Ok(())
+}
+
+#[test]
+fn selects_a_repository_inspects_jobs_and_retries_a_target() -> anyhow::Result<()> {
+    let details = r#"{"id":7,"jobs":[{"name":"unit","status":"failed"}]}"#;
+    assert_eq!(
+        get(
+            &["show", "7", "--repo", "other", "--json"],
+            vec![("/7", details)]
+        )?
+        .trim(),
+        details
+    );
+    let results = r#"{"tests":{"failed":1}}"#;
+    assert_eq!(
+        get(&["client", "results", "7"], vec![("/7/results", results)])?.trim(),
+        results
+    );
+    let queued = r#"{"id":8,"job":"unit","rerun_of":7}"#;
+    assert_eq!(
+        requests(
+            &[
+                "rerun", "7", "--repo", "other", "--target", "unit", "--json"
+            ],
+            vec![("/7/rerun", queued)],
+            Some(r#"{"failed":false,"target":"unit"}"#)
+        )?
+        .trim(),
+        queued
+    );
     Ok(())
 }

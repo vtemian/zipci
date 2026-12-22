@@ -1495,8 +1495,10 @@ const HELP: &str = "ZipCI
 
   zipci service --help                 Connect GitHub, review and approve repositories
   zipci runs                           List recent runs on a ZipCI service
+  zipci show ID                        Inspect a run and its jobs as JSON
+  zipci results ID                     List test results and artifacts as JSON
   zipci logs ID [--job NAME] [--follow] Read remote logs
-  zipci rerun ID [--failed]            Request another attempt
+  zipci rerun ID [--failed | --target JOB] Request another attempt
   zipci cancel ID                      Request cancellation
   zipci client setup --host SSH_ALIAS   Connect to an existing worker
   zipci client onboard --host ci --verify   Connect and test a worker with sample jobs
@@ -1511,9 +1513,11 @@ Other commands include worker, listen, guest, fingerprint and --version.";
 const CLIENT_HELP: &str = "ZipCI client
 
   zipci client service <status|connect|discover|preview|approve|repos> [--config FILE] [--json]
-  zipci client runs [--before ID] [--config FILE] [--json]
+  zipci client runs [--repo ALIAS] [--before ID] [--config FILE] [--json]
+  zipci client show ID [--repo ALIAS] [--config FILE] [--json]
+  zipci client results ID [--repo ALIAS] [--config FILE] [--json]
   zipci client logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
-  zipci client rerun ID [--failed] [--config FILE] [--json]
+  zipci client rerun ID [--failed | --target JOB] [--config FILE] [--json]
   zipci client cancel ID [--config FILE] [--json]
   zipci client doctor [--profile FILE] [--json]
   zipci client setup --host SSH_ALIAS [--name NAME] [--slots N] [--json]
@@ -1609,14 +1613,14 @@ fn cli() -> Result<()> {
             (false, "environment") => return environment::run(args),
             (true, "setup") => action = "setup-client".into(),
             (true, "connections") => return onboard::run(&action, args, true),
-            (true, "service" | "runs" | "logs" | "rerun" | "cancel") => {}
+            (true, "service" | "runs" | "show" | "results" | "logs" | "rerun" | "cancel") => {}
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),
         }
     }
     if matches!(
         action.as_str(),
-        "service" | "runs" | "logs" | "rerun" | "cancel"
+        "service" | "runs" | "show" | "results" | "logs" | "rerun" | "cancel"
     ) {
         return client_api::run(&action, args);
     }

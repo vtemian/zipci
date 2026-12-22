@@ -18,9 +18,11 @@ const MAX_BODY: usize = 2 * 1024 * 1024;
 const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
 const HELP: &str = "zipci runs [--before ID] [--config FILE] [--json]
 zipci logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
-zipci rerun ID [--failed] [--config FILE] [--json]
+zipci show ID [--json]
+zipci results ID [--json]
+zipci rerun ID [--failed | --target JOB] [--config FILE] [--json]
 zipci cancel ID [--config FILE] [--json]
-Default configuration is ~/.config/zipci/client.toml.";
+All accept --repo ALIAS and --config FILE (default ~/.config/zipci/client.toml).";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,6 +295,7 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
         return service::run(args);
     }
     let mut failed = false;
+    let mut repo = None;
     let (mut id, mut job, mut follow, mut offset) = (None, None, false, None);
     let (mut config, mut before, mut structured, mut help) = (None, None, false, false);
     while let Some(arg) = args.next() {
@@ -301,6 +304,16 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
                 config = Some(PathBuf::from(
                     args.next().context("--config requires FILE")?,
                 ))
+            }
+            "--repo" if repo.is_none() => {
+                let name = args.next().context("--repo requires ALIAS")?;
+                ensure!(crate::name_ok(&name), "invalid repository alias");
+                repo = Some(name);
+            }
+            "--target" if action == "rerun" && job.is_none() => {
+                let name = args.next().context("--target requires JOB")?;
+                ensure!(crate::name_ok(&name), "invalid job name");
+                job = Some(name);
             }
             "--before" if action == "runs" && before.is_none() => {
                 before = Some(run_id(&args.next().context("--before requires ID")?)?)
@@ -329,10 +342,20 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         return Ok(());
     }
+    ensure!(!(failed && job.is_some()), "choose --failed or --target");
+    let mut client = Client::load(config)?;
+    if let Some(alias) = repo {
+        client.repo = alias;
+    }
+    if matches!(action, "show" | "results") {
+        let id = id.context("expected a run ID")?;
+        let suffix = if action == "results" { "/results" } else { "" };
+        return print_json(&client.request(&format!("/{id}{suffix}"), None)?);
+    }
     if action == "logs" {
         let id = id.context("logs requires a run ID")?;
         return logs(
-            &Client::load(config)?,
+            &client,
             id,
             job.as_deref().unwrap_or("@runner"),
             follow,
@@ -342,15 +365,17 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     if matches!(action, "rerun" | "cancel") {
         let id = id.context("expected a run ID")?;
-        let run = Client::load(config)?
-            .request(&format!("/{id}/{action}"), Some(&json!({"failed":failed})))?;
+        let mut body = json!({"failed":failed});
+        if let Some(name) = job {
+            body["target"] = json!(name);
+        }
+        let run = client.request(&format!("/{id}/{action}"), Some(&body))?;
         return if structured {
             print_json(&run)
         } else {
             display(&run)
         };
     }
-    let client = Client::load(config)?;
     let page = client.request(
         &before.map(|id| format!("?before={id}")).unwrap_or_default(),
         None,

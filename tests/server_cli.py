@@ -258,6 +258,10 @@ write=['studio']
             get("/api/repos/studio/runs/99/rerun", 403, key, headers, {})
             get("/api/repos/studio/runs/99/rerun", 403, writer, body={})
             get("/api/repos/studio/runs/99/cancel", 409, writer, headers, {})
+            for action, body in [("cancel", {"target":"unit"}), ("rerun", {"target":"../etc"}),
+                                 ("rerun", {"target":"unit", "failed":True})]:
+                get("/api/repos/studio/runs/99/" + action, 400, writer, headers, body)
+            get("/api/repos/studio/runs/99/rerun", 409, writer, headers, {"target":"unit"})
             state = root / "studio.state"
             streaming(port, key, state)
             artifact = state / "attempts/1/artifacts/unit"
