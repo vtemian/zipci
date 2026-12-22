@@ -2,7 +2,7 @@
 //! is authenticated by the unmodified request body, independently of sessions.
 use super::{App, Code, Extension, Grant, Http, Json, Path, State};
 use crate::{
-    github::{self, Phase, STOP, Target},
+    github::{self, STOP, Target},
     hook,
 };
 use anyhow::{Result, ensure};
@@ -43,13 +43,12 @@ pub(super) async fn start(
         repo.update(|q| {
             // Return the same handle to concurrent callers, including when a
             // push already queued the requested scope. PR trust is separate.
-            if let Some(run) = q.runs.iter().rev().find(|r| {
-                matches!(r.phase, Phase::Queued | Phase::Running)
-                    && r.target.review.is_none()
-                    && r.target.sha == sha
-                    && r.job == body.target
-                    && !r.failed_only
-            }) {
+            if let Some(run) = q
+                .runs
+                .iter()
+                .rev()
+                .find(|r| r.covers_branch(&sha, body.target.as_deref()))
+            {
                 let mut summary = run.summary();
                 summary["reused"] = true.into();
                 return Ok(summary);

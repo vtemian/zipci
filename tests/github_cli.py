@@ -496,6 +496,10 @@ write=["demo"]
             partial = start({"target": "sample"})
             assert partial["id"] == 7 and partial["context"] == "zipci/push/sample"
             assert start({"target": "sample", "sha": sha})["id"] == 7
+            delayed = dict(push, before="c" * 40)
+            send(delayed, 204)
+            recorded = json.loads((state / "runs.json").read_text())["runs"]
+            assert len(recorded) == 7 and recorded[5]["delivery"] and not recorded[6]["delivery"]
             assert service("stop", "7")["phase"] == "cancelled"
             assert cli("cancel", "--id", 6)["run"]["phase"] == "cancelling"
             phase(6, "cancelled")
@@ -507,6 +511,8 @@ write=["demo"]
             else:
                 raise AssertionError("cancelled fetch still running")
             phase(7, "cancelled", sent=False)
+            send(delayed, 204)
+            assert service("wait", "6", code=2)["phase"] == "cancelled"
         assert not cli("check")["listener_active"]
         assert (state / "attempts/1/artifacts/sample").is_dir()
         configure(https_fetch=True, retention_attempts=1)

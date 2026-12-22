@@ -373,6 +373,14 @@ struct Run {
 }
 
 impl Run {
+    fn covers_branch(&self, sha: &str, job: Option<&str>) -> bool {
+        matches!(self.phase, Phase::Queued | Phase::Running)
+            && self.target.review.is_none()
+            && self.target.sha == sha
+            && self.job.as_deref() == job
+            && !self.failed_only
+    }
+
     // A partial success must never satisfy or supersede the full check.
     fn context(&self) -> String {
         let base = if self.target.review.is_some() {
@@ -676,6 +684,20 @@ impl Config {
             });
             if repeat || q.seen(id, &digest) {
                 return Ok(204);
+            }
+            // A manual branch start can beat its push webhook. Record the
+            // delivery on that full run so later replays stay deduplicated.
+            if target.review.is_none() {
+                if let Some(run) = q.runs.iter_mut().rev().find(|r| {
+                    r.covers_branch(&target.sha, None)
+                        && r.rerun_of.is_none()
+                        && r.delivery.is_none()
+                        && r.tag.is_none()
+                }) {
+                    run.delivery = Some(id.into());
+                    run.tag = Some(digest);
+                    return Ok(204);
+                }
             }
             q.add(target, Some(id.into()), Some(digest), None)?;
             Ok(202)
