@@ -32,8 +32,8 @@ impl Api {
             "invalid Cloudflare API token"
         );
         Ok(Self {
-            account,
-            zone,
+            account: account.to_ascii_lowercase(),
+            zone: zone.to_ascii_lowercase(),
             token: String::from_utf8(bytes)?,
         })
     }

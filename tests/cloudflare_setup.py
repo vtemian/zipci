@@ -49,14 +49,16 @@ if (root/"local").exists():
     meta["config_src"] = "local"
 routes = {zone_path: dict(id=zone, name="example.org", account=dict(id=account)), base: meta}
 if url.path == zone_path + "/dns_records":
-    store = root / "records"
+    host = body["name"] if method == "POST" else parse_qs(url.query)["name"][0]
+    assert host in ("ci.example.org", "web.example.org")
+    store = root / ("records" if host == "ci.example.org" else "web-records")
     if method == "POST":
-        assert body == dict(name="ci.example.org", type="CNAME", proxied=True, ttl=1,
+        assert body == dict(name=host, type="CNAME", proxied=True, ttl=1,
                             content=tunnel+".cfargotunnel.com")
         store.write_text(json.dumps([body]))
         result = body
     else:
-        assert method == "GET" and parse_qs(url.query)["name"] == ["ci.example.org"]
+        assert method == "GET"
         result = json.loads(store.read_text())
 elif url.path == base.rsplit("/", 1)[0]:
     if method == "POST":
@@ -169,6 +171,16 @@ with tempfile.TemporaryDirectory() as tmp:
     writes, result = apply()
     assert not writes and not result["update_ingress"] and not result["create_dns"]
     assert "/token" not in (root/"requests").read_text()
+
+    command[command.index(account)] = account.upper()
+    command[command.index(zone)] = zone.upper()
+    (root/"web-records").write_text("[]")
+    public = ["--public-app", "web.example.org=127.0.0.1:3010"]
+    writes, result = apply(*public)
+    assert writes == ["PUT", "POST"] and result["create_dns"] == ["web.example.org"]
+    cfg = json.loads((root/"config").read_text())["config"]
+    assert cfg["ingress"][-2] == dict(hostname="web.example.org", service="http://127.0.0.1:3010")
+    assert not apply(*public)[0]
 
     command[command.index("shared")] = "new viewer"
     assert not apply(fail=True)[0]  # --tunnel must never implicitly create
