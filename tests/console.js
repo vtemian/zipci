@@ -156,6 +156,12 @@
   async function test() {
     await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result") || $(".deployment") || $("#github-token") || $("#source") || $(".expired"));
     if (scenario === "reader") check($("nav .readonly").offsetWidth >= 13, "read-only indicator visible");
+    if ($(".run-link") || $(".pane h2") || $(".deployment")) {
+      const links = document.querySelectorAll("nav .pages a");
+      check(links.length === 2 && links[0].search === "?repo=app" &&
+        links[1].search === "?repo=app&view=deployments", "repository navigation");
+      check($("nav [aria-current]") === links[$(".deployment") ? 1 : 0], "active workspace section");
+    }
     if (scenario === "auth") {
       check($(".signin a").getAttribute("href") === "/auth/github?next=%2F%3Ftest%3Dauth", "return URL");
       $("#token").value = "bad";

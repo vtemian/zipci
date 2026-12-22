@@ -39,6 +39,8 @@ const paths = {
   commit: "M2 12h5m10 0h5M7 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0Z",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
   refresh: "M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6",
+  runs: "M3 12a9 9 0 1 1 18 0 9 9 0 0 1-18 0ZM10 8l6 4-6 4z",
+  plus: "M5 12h14M12 5v14",
   next: "m9 6 6 6-6 6",
   layers: "m12 3 10 5-10 5L2 8zM2 13l10 5 10-5M2 17l10 5 10-5",
   jobs: "M3 4h18v16H3zM7 9l3 3-3 3m6 0h4",
@@ -166,15 +168,26 @@ async function start() {
   const route = /^\/runs\/([^/]+)\/(\d+)$/.exec(location.pathname);
   const alias = route ? decodeURIComponent(route[1]) : query.get("repo");
   const repo = repos.find(r => r.alias === alias) || repos[0];
+  const deployments = !route && query.get("view") === "deployments";
   picker.value = repo.alias;
-  picker.onchange = () => location.assign(historyPath(picker.value));
+  picker.onchange = () => {
+    const next = repos[picker.selectedIndex];
+    location.assign(deployments ? deploymentsPath(next) : historyPath(next.alias));
+  };
   const project = el("label", {class: "project"}, icon("repo"), picker, icon("down"));
   nav.prepend(project);
   if (!repo.write) project.after(el("span", {class: "readonly", title: "Read only"}, icon("lock"), "Read only"));
-  if (alias && alias !== repo.alias || !alias && query.get("view") === "deployments") {
+  if (alias && alias !== repo.alias || !alias && deployments) {
     main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
-  } else if (route) showRun(repo, route[2]);
-  else if (query.get("view") === "deployments") showDeployments(repo);
+    return;
+  }
+  project.after(el("div", {class: "pages"},
+    el("a", {href: historyPath(repo.alias), "aria-current": deployments ? null : route ? "location" : "page"},
+      icon("runs"), "Runs"),
+    el("a", {href: deploymentsPath(repo), "aria-current": deployments ? "page" : null},
+      icon("layers"), "Deployments")));
+  if (route) showRun(repo, route[2]);
+  else if (deployments) showDeployments(repo);
   else showHistory(repo, onboarding === true);
 }
 
@@ -340,10 +353,8 @@ function showHistory(repo, onboarding) {
   more.hidden = true;
   search.oninput = filter.onchange = render;
   main.replaceChildren(
-    el("div", {class: "row spread"}, el("h1", {}, "Runs"),
-      el("div", {class: "row"},
-        onboarding ? el("a", {class: "button primary", href: "/?setup=1"}, "Add repository") : null,
-        el("a", {class: "button", href: deploymentsPath(repo)}, icon("layers"), "Deployments"))),
+    el("div", {class: "row spread"}, el("h1", {}, "Run history"),
+      onboarding ? el("a", {class: "button primary", href: "/?setup=1"}, icon("plus"), "Add repository") : null),
     overview, el("div", {class: "filters run-filters row"}, searchField(search), filter, count, refresh), columns, list,
     el("div", {class: "center"}, more));
   load(false);
@@ -947,10 +958,10 @@ function showDeployments(repo) {
   const selection = el("div");
   const content = el("div");
   const message = el("p", {role: "status", class: "muted"}, "Loading environments…");
-  const back = el("a", {href: historyPath(repo.alias)}, "Runs");
+  refresh.prepend(icon("refresh"));
   document.title = repo.repo + " · Deployments · ZipCI";
-  main.replaceChildren(back,
-    el("div", {class: "row spread heading"}, el("h1", {}, "Deployments"), refresh), message, selection, content);
+  main.replaceChildren(
+    el("div", {class: "row spread"}, el("h1", {}, "Deployments"), refresh), message, selection, content);
 
   let timer, busy = false, snapshot, candidate, revision = 0;
   let pages = [], lastID;
