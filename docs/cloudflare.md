@@ -37,7 +37,63 @@ zipci server start --config /etc/zipci/viewer.toml --viewer-only
 
 Check `http://127.0.0.1:18744/auth/providers` from the connector's network namespace. Expect GitHub enabled and token login disabled. The viewer must start successfully before publishing. Use a fixed loopback port. In containers, share the viewer's network namespace with the connector.
 
-## Plan a remotely managed tunnel
+## Connect an existing tunnel
+
+Run setup as the viewer user, on a host where the connector can reach the same loopback ports. Check **every replica** of a shared tunnel. A route to `127.0.0.1:18744` goes to that port on whichever connector receives the request. Use a separate tunnel if replicas serve different applications.
+
+Set `CF_ACCOUNT_ID` and `CF_ZONE_ID` to the Cloudflare IDs. Put a scoped Cloudflare API token in `/etc/zipci/cloudflare.token`, owned by the viewer user, mode 0600. A connector token only runs a connector. Setup needs API permissions for the following operations.
+
+| Scope | Permissions |
+| --- | --- |
+| Account | Cloudflare Tunnel Write |
+| Target zone | Zone Read and DNS Write |
+| Optional `--access-email` | Access Apps and Policies Write, plus Access Organizations Read |
+
+Use the [narrow organization read permission](https://developers.cloudflare.com/fundamentals/api/reference/permissions/) where available. Some tokens expose the [organization lookup](https://developers.cloudflare.com/api/zero-trust/organization/methods/get/) under the combined organization, identity provider and group read permission.
+
+The CLI uses `curl` and reads the API token from the file. Keep that file outside repositories, job environments and images. For read-only previews you can use the corresponding read permissions.
+
+For a remotely managed tunnel called `homelab`, run this command after starting the viewer. You can also use its UUID. Add `--dry-run --json` to preview changes using only API reads.
+
+```sh
+zipci server cloudflare setup --config /etc/zipci/viewer.toml \
+  --account "$CF_ACCOUNT_ID" --zone "$CF_ZONE_ID" \
+  --api-token-file /etc/zipci/cloudflare.token --tunnel homelab
+```
+
+ZipCI checks the zone, tunnel and DNS, merges the requested routes before the existing catch-all, verifies the result, then creates missing proxied CNAMEs. It reuses matching routes and records. An unknown tunnel, conflicting record, overlapping wildcard or path rule stops setup. Keep existing connectors running. Check for Worker routes on the same hosts separately.
+
+* Add `--public-app app.example.org=127.0.0.1:3000` for an explicitly public app in the same zone. Repeat the flag for additional apps. Inspect each destination first. The viewer's GitHub and Access protections apply only to the viewer.
+* Add `--access-email alice@example.org` to create a self-hosted Access app and a reusable Allow policy for the viewer. Repeat for more people. Configure a [Zero Trust identity provider](https://developers.cloudflare.com/cloudflare-one/integrations/identity-providers/) first. The connector also checks the application's audience. GitHub sign-in still controls repository access.
+* For an existing Access app, supply `--access-team SLUG --access-aud AUD` instead. Keep its existing policy. ZipCI never edits a shared policy. An email list that differs from one ZipCI already provisioned stops setup.
+* For an existing **locally managed** tunnel, include `--local-config /etc/cloudflared/config.yml` alongside `--tunnel`. Use an owned YAML file with a tunnel UUID, block-style ingress list, final catch-all and writable parent directory. ZipCI validates with the installed `cloudflared`, saves a private backup, and atomically inserts new rules while preserving the original text. Existing local rules must already match. Restart each connector that uses the file to pick up new rules. Setup leaves running services alone.
+
+If the local catch-all forwards requests to another service, ZipCI stages the new rules and defers missing DNS records. Reload the updated file on every connector, verify the routes, then repeat setup with `--confirm-reloaded`. This flag requires an unchanged local configuration. A catch-all that returns a fixed HTTP status can publish DNS immediately.
+
+## Start a new tunnel
+
+Use `--create` to create a remotely managed tunnel or reuse an exact name. Include `--run` to start the installed connector in the foreground on the viewer host. This command can run under a supervisor. It obtains a connector token from Cloudflare and passes it to the child process through `TUNNEL_TOKEN`. Use a dedicated service account.
+
+```sh
+zipci server cloudflare setup --config /etc/zipci/viewer.toml \
+  --account "$CF_ACCOUNT_ID" --zone "$CF_ZONE_ID" \
+  --api-token-file /etc/zipci/cloudflare.token --create zipci-home \
+  --access-email alice@example.org --run
+```
+
+Omit `--run` if you manage the connector separately. The route becomes usable when the connector and viewer are running. The CLI verifies configuration. Follow [Verify the route](#verify-the-route) to check browser access.
+
+### Recovery and concurrent edits
+
+Cloudflare [replaces the full tunnel configuration](https://developers.cloudflare.com/api/tunnels/config/methods/update/). ZipCI rechecks the version immediately before updating and reads back the result. Avoid simultaneous dashboard or Terraform edits because the API cannot make that check and write atomic.
+
+Before applying, save the existing viewer route and its origin settings. An interrupted run may leave resources in place. Inspect `--dry-run --json` and rerun after resolving the error.
+
+1. To roll back, remove only the DNS records and ingress rules created by this invocation. For an existing remote viewer route, restore its previous Access settings and preserve other changes made since setup.
+2. For a local tunnel, review the backup at the path printed by setup. Restore its contents if no other edits have been made, or merge the previous rules back by hand. Restart each connector.
+3. Confirm the new route is no longer in use before removing a new Access app or policy. Keep shared tunnels and policies intact.
+
+## Generate a plan offline
 
 Create or select a tunnel in Cloudflare and run its connector on the host. Keep the connector token in your service's secret store. Set `TUNNEL_ID` to the tunnel UUID. Run the planner as the viewer user.
 
@@ -46,7 +102,7 @@ zipci server cloudflare plan --config /etc/zipci/viewer.toml \
   --tunnel "$TUNNEL_ID" --validate --json > plan.json
 ```
 
-The planner reads only the server config and makes no account changes. Optional `--validate` runs the installed `cloudflared` ingress validator. It cannot verify DNS, Access policies, application credentials or service health.
+The offline `plan` command reads only the server config and makes no account changes. Optional `--validate` runs the installed `cloudflared` ingress validator. It cannot verify DNS, Access policies, application credentials or service health.
 
 * Review `config.ingress` and add the viewer's published application route in Cloudflare. For an existing tunnel, preserve other routes and origin settings. Place specific hosts before overlapping wildcard rules and keep one final catch-all.
 * Review `dns` for the expected proxied CNAME records. The dashboard may create these when you add a route. Check for an existing record or Worker on the same hostname before switching traffic.

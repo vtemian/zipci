@@ -15,7 +15,7 @@ MAC = "aarch64-apple-darwin"
 LINUX = "x86_64-unknown-linux-musl"
 FILES = {
     "LICENSE", "THIRD-PARTY-NOTICES", "README.md", "Cargo.toml", "zipci.toml",
-    "docs/benchmarks.md", "docs/caching.md", "docs/client-api.md", "docs/console.md",
+    "docs/benchmarks.md", "docs/caching.md", "docs/client-api.md", "docs/cloudflare.md", "docs/console.md",
     "docs/deployments.md", "docs/first-worker.md", "docs/github.md", "docs/github-checks.md", "docs/github-integration.md",
     "docs/install.md", "docs/pipelines.md", "docs/releases.md", "docs/results.md", "docs/server.md", "docs/snapshots.md", "docs/workers.md",
     "skills/zipci/SKILL.md",
