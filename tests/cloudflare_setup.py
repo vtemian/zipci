@@ -104,7 +104,12 @@ elif url.path == base + "/configurations":
         store.write_text(json.dumps(dict(version=4, config=config)))
     result = json.loads(store.read_text())
     if method == "PUT":
-        if (root/"created").exists():
+        if result["config"] in (None, {}):
+            assert body["config"] == dict(ingress=[
+                dict(hostname="ci.example.org", service="http://127.0.0.1:18744"),
+                dict(service="http_status:404"),
+            ])
+        elif (root/"created").exists():
             assert body["config"]["ingress"][-1] == dict(service="http_status:404")
         else:
             assert body["config"]["ingress"][0] == other
@@ -115,7 +120,8 @@ elif url.path == base + "/configurations":
         store.write_text(json.dumps(result))
     else:
         assert method == "GET"
-        result["config"]["warp-routing"] = {"enabled": True}
+        if isinstance(result.get("config"), dict):
+            result["config"]["warp-routing"] = {"enabled": True}
         if (root/"drift").exists():
             result["version"] += (root/"requests").read_text().count("/configurations")
 else:
@@ -164,6 +170,24 @@ with tempfile.TemporaryDirectory() as tmp:
     command[command.index(tunnel)] = "shared"
     assert apply(fail=True)[0] == []  # The A record still conflicts.
     (root/"records").write_text("[]")
+    # A missing or malformed field must not trigger writes.
+    for state in [dict(version=0), dict(version=0, config=[]), dict(config=None),
+                  dict(version=1, config=dict(ingress=[])),
+                  dict(version=1, config=dict(originRequest={}))]:
+        (root/"config").write_text(json.dumps(state))
+        assert not apply(fail=True)[0]
+    # A private-only tunnel starts with null. After a reset GET adds only warp-routing.
+    for state in [dict(version=0, config=None), dict(version=2, config={})]:
+        (root/"config").write_text(json.dumps(state))
+        writes, result = apply("--dry-run")
+        assert not writes and not result["create_tunnel"] and result["update_ingress"]
+        (root/"drift").touch()
+        assert not apply(fail=True)[0]
+        (root/"drift").unlink()
+        assert apply()[0] == ["PUT", "POST"]
+        assert not apply()[0]
+        (root/"config").unlink()
+        (root/"records").write_text("[]")
     (root/"drift").touch()
     assert apply(fail=True)[0] == []
     (root/"drift").unlink()
