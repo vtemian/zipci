@@ -267,6 +267,65 @@ fn rejects_bad_log_requests_without_sending_credentials() -> anyhow::Result<()> 
 }
 
 #[test]
+fn controls_the_configured_branch_and_reports_job_status() -> anyhow::Result<()> {
+    let queued = r#"{"id":7,"phase":"queued","target":{"sha":"abc"}}"#;
+    assert_eq!(
+        requests(&["start", "--json"], vec![("", queued)], Some("{}"))?.trim(),
+        queued
+    );
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let started = requests(
+        &[
+            "client", "start", "--target", "unit", "--sha", sha, "--json",
+        ],
+        vec![("", queued)],
+        Some(r#"{"sha":"0123456789abcdef0123456789abcdef01234567","target":"unit"}"#),
+    )?;
+    assert_eq!(started.trim(), queued);
+    let detail = r#"{"id":7,"jobs":[{"name":"unit","status":"failed"}],"phase":"failure","target":{"sha":"abc"}}"#;
+    let status = get(&["status", "7", "--json"], vec![("/7", detail)])?;
+    assert_eq!(status.trim(), detail);
+    let text = get(&["client", "status", "7"], vec![("/7", detail)])?;
+    assert!(text.contains("failure") && text.contains("failed       unit"));
+    let stopped = r#"{"id":7,"phase":"cancelling"}"#;
+    assert_eq!(
+        requests(
+            &["stop", "7", "--json"],
+            vec![("/7/cancel", stopped)],
+            Some(r#"{"failed":false}"#)
+        )?
+        .trim(),
+        stopped
+    );
+    Ok(())
+}
+
+#[test]
+fn rejects_invalid_controls_as_json_before_sending_credentials() -> anyhow::Result<()> {
+    for args in [
+        &["start", "42"][..],
+        &["start", "--sha", "HEAD"],
+        &["start", "--target", "-bad"],
+        &["start", "--config"],
+        &["start", "--failed"],
+        &["status"],
+        &["stop", "0"],
+        &["stop", "7", "--target", "unit"],
+    ] {
+        let (home, mut cmd) = client("https://ci.example.org")?;
+        let out = cmd
+            .env("PATH", home.path())
+            .args(args)
+            .arg("--json")
+            .output()?;
+        let error: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert!(!out.status.success() && error["ok"] == false, "{args:?}");
+        assert!(!error.to_string().contains("starting curl"));
+    }
+    Ok(())
+}
+
+#[test]
 fn posts_rerun_and_cancel_with_the_requested_scope() -> anyhow::Result<()> {
     let next = r#"{"id":419,"phase":"queued","target":{"sha":"abc"},"rerun_of":418}"#;
     let text = requests(

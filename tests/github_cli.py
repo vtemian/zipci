@@ -338,6 +338,15 @@ write=["demo"]
             if status == 200:
                 return json.loads(data)
 
+    def service(*args, code=0):
+        client = root / "client.toml"
+        client.write_text(f'server="http://127.0.0.1:{port}"\nrepo="demo"\ntoken_file="dashboard-token"\n')
+        client.chmod(0o600)
+        out = subprocess.run([binary, *args, "--config", client, "--json"], capture_output=True, timeout=8)
+        assert out.returncode == code, (args, out.stderr)
+        assert dashboard_token.encode() not in out.stdout + out.stderr
+        return json.loads(out.stdout)
+
     setup = ["init", "--repo", "demo/app", "--branch", "main", "--state", state,
              "--listen", "127.0.0.1:0", "--secret-file", root / "secret",
              "--token-file", root / "token", "--profile", profile, "--approver", 42]
@@ -472,18 +481,22 @@ write=["demo"]
             start({"branch": "untrusted"}, 422)
             start({"target": "--help"}, 400)
             start({"sha": "HEAD"}, 400)
-            start({"sha": "a" * 40}, 409)
-            active = start({"sha": sha})
+            mismatch = service("start", "--sha", "a" * 40, code=1)
+            assert mismatch["ok"] is False and "409" in mismatch["error"]
+            active = service("start", "--sha", sha)
             assert active["id"] == 6 and active["phase"] == "queued" and not active["reused"]
             assert active["target"] == {"sha": sha, "review": None} and not active["rerun_of"]
             wait_for((root / "started").exists)
+            assert service("status", "6")["phase"] == "running"
+            assert service("runs", "--sha", sha)["runs"][0]["id"] == 6
+            assert "cache hit" in service("logs", "4", "--page")["text"]
             cli("rerun", "--id", 6, fail=True)
             again = start({})
             assert again["id"] == 6 and again["reused"] and again["phase"] == "running"
             partial = start({"target": "sample"})
             assert partial["id"] == 7 and partial["context"] == "zipci/push/sample"
             assert start({"target": "sample", "sha": sha})["id"] == 7
-            assert cli("cancel", "--id", 7)["run"]["phase"] == "cancelled"
+            assert service("stop", "7")["phase"] == "cancelled"
             assert cli("cancel", "--id", 6)["run"]["phase"] == "cancelling"
             phase(6, "cancelled")
             assert statuses[-1] == ("zipci/push", "error")

@@ -17,6 +17,9 @@ mod service;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
 const HELP: &str = "zipci runs [--sha SHA] [--before ID] [--config FILE] [--json]
+zipci start [--sha SHA] [--target JOB] [--config FILE] [--json]
+zipci status ID [--config FILE] [--json]
+zipci stop ID [--config FILE] [--json]
 zipci logs ID [--job NAME] [--follow | --page] [--offset N] [--config FILE] [--json]
 zipci show ID [--json]
 zipci results ID [--json]
@@ -27,7 +30,27 @@ zipci deploy list [--before ID]
 zipci deploy request RUN_ID --environment NAME
 zipci deploy <approve|reject|rollback|confirm-applied|confirm-unchanged> DEPLOYMENT_ID
 Deployment commands return JSON. Review the current state and authorization before any write.
+Start uses the configured branch tip. Use --sha to require an exact commit.
+Stop requests cancellation. Check status until the run is terminal.
 All accept --repo ALIAS and --config FILE (default ~/.config/zipci/client.toml).";
+
+pub fn supports(action: &str) -> bool {
+    matches!(
+        action,
+        "service"
+            | "deploy"
+            | "show"
+            | "results"
+            | "artifact"
+            | "start"
+            | "runs"
+            | "status"
+            | "logs"
+            | "rerun"
+            | "cancel"
+            | "stop"
+    )
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -177,6 +200,7 @@ impl Client {
                     .all(|b| b.is_ascii_alphanumeric() || b"-._~+/=".contains(&b)),
             "invalid client token"
         );
+        let starting = path.ends_with("/runs") && body.is_some();
         let mut curl = Command::new("curl");
         curl.args([
             "--disable",
@@ -191,6 +215,9 @@ impl Client {
             // Preview and approval may inspect six workflows over sequential API calls.
             if path.starts_with("setup") {
                 "150"
+            } else if starting {
+                // A manual start verifies both API access and the configured Git remote.
+                "75"
             } else {
                 "15"
             },
@@ -251,6 +278,7 @@ impl Client {
             let hint = match (code, path) {
                 (401, _) => "check the service token",
                 (403, _) => "check service permissions",
+                (409, _) if starting => "expected SHA differs from the configured branch tip",
                 (409, "setup/approve") => {
                     "check registered repositories, key uniqueness and a fresh preview"
                 }
@@ -370,6 +398,32 @@ fn run_id(text: &str) -> Result<u64> {
     Ok(n)
 }
 
+fn display_detail(run: &Value, structured: bool) -> Result<()> {
+    if structured {
+        return print_json(run);
+    }
+    display(run)?;
+    if let Some(stage) = run["failure_stage"].as_str() {
+        println!(
+            "  Failure during {}",
+            stage
+                .chars()
+                .filter(|&c| !unsafe_char(c))
+                .collect::<String>()
+        );
+    }
+    for job in run["jobs"].as_array().context("missing jobs")? {
+        let name = job["name"].as_str().context("missing job name")?;
+        let status = job["status"].as_str().context("missing job status")?;
+        ensure!(
+            crate::name_ok(name) && crate::name_ok(status),
+            "invalid job detail"
+        );
+        println!("  {status:<12} {name}");
+    }
+    Ok(())
+}
+
 pub fn run(action: &str, args: impl Iterator<Item = String>) -> Result<()> {
     let args: Vec<_> = args.collect();
     let structured = args.iter().any(|a| a == "--json");
@@ -409,6 +463,7 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     } else {
         None
     };
+    let action = if action == "stop" { "cancel" } else { action };
     let list = action == "runs" || deploy.as_deref() == Some("list");
     let mut failed = false;
     let mut sha = None;
@@ -433,7 +488,7 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             "--output" if action == "artifact" && output.is_none() => {
                 output = Some(PathBuf::from(next().context("--output requires NEW_FILE")?))
             }
-            "--target" if action == "rerun" && job.is_none() => {
+            "--target" if matches!(action, "start" | "rerun") && job.is_none() => {
                 let name = next().context("--target requires JOB")?;
                 ensure!(crate::name_ok(&name), "invalid job name");
                 job = Some(name);
@@ -443,7 +498,7 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
                 ensure!(crate::name_ok(&name), "invalid environment name");
                 environment = Some(name);
             }
-            "--sha" if action == "runs" && sha.is_none() => {
+            "--sha" if matches!(action, "start" | "runs") && sha.is_none() => {
                 let revision = next().context("--sha requires SHA")?;
                 ensure!(
                     crate::github::valid_sha(&revision),
@@ -463,7 +518,9 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             "--follow" if action == "logs" && mode == LogMode::Snapshot => mode = LogMode::Follow,
             "--page" if action == "logs" && mode == LogMode::Snapshot => mode = LogMode::Page,
             "--failed" if action == "rerun" && !failed => failed = true,
-            _ if !list && id.is_none() && !arg.starts_with('-') => id = Some(run_id(&arg)?),
+            _ if !list && action != "start" && id.is_none() && !arg.starts_with('-') => {
+                id = Some(run_id(&arg)?)
+            }
             "--json" if !structured => structured = true,
             "--help" | "-h" => help = true,
             _ => bail!("{HELP}"),
@@ -512,6 +569,12 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             &output.context("--output required")?,
         );
     }
+    if action == "status" {
+        let id = id.context("expected a run ID")?;
+        let run = client.request(&format!("/{id}"), None)?;
+        ensure!(run["id"] == id, "unexpected run ID");
+        return display_detail(&run, structured);
+    }
     if matches!(action, "show" | "results") {
         let id = id.context("expected a run ID")?;
         let suffix = if action == "results" { "/results" } else { "" };
@@ -528,13 +591,20 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             structured,
         );
     }
-    if matches!(action, "rerun" | "cancel") {
-        let id = id.context("expected a run ID")?;
-        let mut body = json!({"failed":failed});
-        if let Some(name) = job {
-            body["target"] = json!(name);
+    if matches!(action, "start" | "rerun" | "cancel") {
+        let (path, mut body) = if action == "start" {
+            (String::new(), json!({}))
+        } else {
+            let id = id.context("expected a run ID")?;
+            (format!("/{id}/{action}"), json!({"failed":failed}))
+        };
+        if let Some(sha) = sha {
+            body["sha"] = json!(sha);
         }
-        let run = client.request(&format!("/{id}/{action}"), Some(&body))?;
+        if let Some(job) = job {
+            body["target"] = json!(job);
+        }
+        let run = client.request(&path, Some(&body))?;
         return if structured {
             print_json(&run)
         } else {

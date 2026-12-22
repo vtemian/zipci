@@ -1496,6 +1496,9 @@ const HELP: &str = "ZipCI
   zipci deploy --help                  Inspect deployments and manage approvals
   zipci service --help                 Connect GitHub, review and approve repositories
   zipci runs [--sha SHA]               List recent runs on a ZipCI service
+  zipci start [--sha SHA] [--target JOB] Start CI on the configured branch
+  zipci status ID                      Inspect a run and its jobs
+  zipci stop ID                        Request cancellation
   zipci show ID                        Inspect a run and its jobs as JSON
   zipci results ID                     List test results and artifacts as JSON
   zipci logs ID [--job NAME] [--follow | --page] Read remote logs
@@ -1517,6 +1520,9 @@ const CLIENT_HELP: &str = "ZipCI client
   zipci client service <status|connect|discover|preview|approve|repos> [--config FILE] [--json]
   zipci client runs [--repo ALIAS] [--sha SHA] [--before ID] [--config FILE] [--json]
   zipci client artifact ID --path JOB/FILE --output NEW_FILE [--repo ALIAS] [--config FILE] [--json]
+  zipci client start [--sha SHA] [--target JOB] [--repo ALIAS] [--config FILE] [--json]
+  zipci client status ID [--repo ALIAS] [--config FILE] [--json]
+  zipci client stop ID [--repo ALIAS] [--config FILE] [--json]
   zipci client show ID [--repo ALIAS] [--config FILE] [--json]
   zipci client results ID [--repo ALIAS] [--config FILE] [--json]
   zipci client logs ID [--job NAME] [--follow | --page] [--offset N] [--config FILE] [--json]
@@ -1617,27 +1623,12 @@ fn cli() -> Result<()> {
             (false, "environment") => return environment::run(args),
             (true, "setup") => action = "setup-client".into(),
             (true, "connections") => return onboard::run(&action, args, true),
-            (
-                true,
-                "service" | "deploy" | "runs" | "show" | "results" | "artifact" | "logs" | "rerun"
-                | "cancel",
-            ) => {}
+            (true, name) if client_api::supports(name) => {}
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),
         }
     }
-    if matches!(
-        action.as_str(),
-        "service"
-            | "deploy"
-            | "runs"
-            | "show"
-            | "results"
-            | "artifact"
-            | "logs"
-            | "rerun"
-            | "cancel"
-    ) {
+    if client_api::supports(&action) {
         return client_api::run(&action, args);
     }
     if action == "--version" {
