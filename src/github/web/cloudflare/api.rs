@@ -40,7 +40,7 @@ impl Api {
 
     // Disable curlrc, proxies and redirects. Send the bearer token through
     // stdin only. API responses can contain connector tokens or private routes.
-    fn request(&self, path: &str) -> Result<Value> {
+    fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let mut child = command("curl")
             .args([
                 "--disable",
@@ -49,7 +49,9 @@ impl Api {
                 "--config",
                 "-",
                 "--request",
-                "GET",
+                method,
+                "--header",
+                "Content-Type: application/json",
                 "--fail",
                 "--silent",
                 "--max-time",
@@ -63,11 +65,15 @@ impl Api {
             .stderr(Stdio::null())
             .spawn()
             .context("starting curl for Cloudflare")?;
-        let sent = writeln!(
-            child.stdin.take().unwrap(),
-            "header = \"Authorization: Bearer {}\"",
-            self.token
-        );
+        let mut input = format!("header = \"Authorization: Bearer {}\"\n", self.token);
+        if let Some(data) = body {
+            // Quote the body again for the curl configuration parser.
+            input.push_str(&format!(
+                "data-binary = {}\n",
+                serde_json::json!(data.to_string())
+            ));
+        }
+        let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
         let result = child.wait_with_output()?;
         ensure!(
             sent.is_ok() && result.status.success(),
@@ -84,14 +90,18 @@ impl Api {
     }
 
     pub fn get(&self, path: &str) -> Result<Value> {
-        Ok(self.request(path)?["result"].take())
+        Ok(self.request("GET", path, None)?["result"].take())
+    }
+
+    pub fn write(&self, method: &str, path: &str, data: &Value) -> Result<Value> {
+        Ok(self.request(method, path, Some(data))?["result"].take())
     }
 
     pub fn list(&self, path: &str) -> Result<Vec<Value>> {
         let mut items = vec![];
         let sep = if path.contains('?') { '&' } else { '?' };
         for page in 1..=100 {
-            let data = self.request(&format!("{path}{sep}page={page}&per_page=50"))?;
+            let data = self.request("GET", &format!("{path}{sep}page={page}&per_page=50"), None)?;
             let rows = data["result"]
                 .as_array()
                 .context("invalid Cloudflare list")?;

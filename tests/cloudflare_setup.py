@@ -1,4 +1,4 @@
-"""Exercise the setup CLI with a local, read-only Cloudflare API double."""
+"""Exercise the setup CLI with a stateful Cloudflare API double."""
 import json
 import os
 from pathlib import Path
@@ -34,19 +34,51 @@ url = urlsplit(args[-1])
 with (root / "requests").open("a") as log:
     print(args[args.index("--request")+1], url.path, file=log)
 assert args[0] == "--disable" and args[args.index("--proto")+1] == "=https"
-assert args[args.index("--config")+1] == "-" and args[args.index("--request")+1] == "GET"
-assert all(token not in arg for arg in args) and "Authorization: Bearer " + token in sys.stdin.read()
+method=args[args.index("--request")+1]
+lines=sys.stdin.read().splitlines()
+assert args[args.index("--config")+1] == "-"
+assert all(token not in arg for arg in args) and "Authorization: Bearer " + token in lines[0]
+body = None if method == "GET" else json.loads(json.loads(lines[1].removeprefix("data-binary = ")))
+assert all("unrelated.example.org" not in a for a in args)
 assert url.scheme == "https" and url.netloc == "api.cloudflare.com"
 base = f"/client/v4/accounts/{account}/cfd_tunnel/{tunnel}"
 zone_path = f"/client/v4/zones/{zone}"
 other = dict(hostname="unrelated.example.org", service="http://127.0.0.1:8000")
-routes = {zone_path: dict(id=zone, name="example.org", account=dict(id=account)),
-          base: dict(id=tunnel, config_src="cloudflare", name="shared"),
-          base + "/configurations": dict(version=4, config=dict(ingress=[other, dict(service="http_status:404")]))}
+meta = dict(id=tunnel, config_src="cloudflare", name="shared")
+routes = {zone_path: dict(id=zone, name="example.org", account=dict(id=account)), base: meta}
 if url.path == zone_path + "/dns_records":
-    assert parse_qs(url.query)["name"] == ["ci.example.org"]
-    result = json.loads((root / "records").read_text())
+    store = root / "records"
+    if method == "POST":
+        assert body == dict(name="ci.example.org", type="CNAME", proxied=True, ttl=1,
+                            content=tunnel+".cfargotunnel.com")
+        store.write_text(json.dumps([body]))
+        result = body
+    else:
+        assert method == "GET" and parse_qs(url.query)["name"] == ["ci.example.org"]
+        result = json.loads(store.read_text())
+elif url.path == base.rsplit("/", 1)[0]:
+    assert method == "GET" and parse_qs(url.query)["name"] == ["shared"]
+    result = [meta]
+elif url.path == base + "/configurations":
+    store = root / "config"
+    if not store.exists():
+        config = dict(ingress=[other, dict(service="http_status:403")], originRequest=dict(connectTimeout=12))
+        store.write_text(json.dumps(dict(version=4, config=config)))
+    result = json.loads(store.read_text())
+    if method == "PUT":
+        assert body["config"]["ingress"][0] == other
+        assert body["config"]["ingress"][-1] == dict(service="http_status:403")
+        assert body["config"]["originRequest"] == dict(connectTimeout=12)
+        assert "warp-routing" not in body["config"]
+        result = dict(version=5,config=body["config"])
+        store.write_text(json.dumps(result))
+    else:
+        assert method == "GET"
+        result["config"]["warp-routing"] = {"enabled": True}
+        if (root/"drift").exists():
+            result["version"] += (root/"requests").read_text().count("/configurations")
 else:
+    assert method == "GET"
     result = routes[url.path]
 print(json.dumps(dict(success=True, result=result, result_info=dict(page=1, total_pages=1))))
 """
@@ -75,3 +107,24 @@ with tempfile.TemporaryDirectory() as tmp:
             plan = json.loads(run.stdout)
             assert plan["ok"] and plan["dry_run"] and plan["tunnel_id"] == tunnel
             assert plan["update_ingress"] and plan["create_dns"] == ["ci.example.org"]
+
+    def apply(*extra, fail=False):
+        (root/"requests").write_text("")
+        run = subprocess.run(command+list(extra), env=dict(os.environ, PATH=str(root)),
+                             capture_output=True, text=True, timeout=30)
+        assert all(s not in run.stdout+run.stderr for s in [token, "unrelated.example.org", "private-client"])
+        assert (run.returncode != 0) == fail, run.stderr
+        writes = [line.split()[0] for line in (root/"requests").read_text().splitlines()
+                  if not line.startswith("GET ")]
+        return writes, None if fail else json.loads(run.stdout)
+
+    command.remove("--dry-run")
+    command[command.index(tunnel)] = "shared"
+    assert apply(fail=True)[0] == []  # The A record still conflicts.
+    (root/"records").write_text("[]")
+    (root/"drift").touch()
+    assert apply(fail=True)[0] == []
+    (root/"drift").unlink()
+    assert apply()[0] == ["PUT", "POST"]
+    writes, result = apply()
+    assert not writes and not result["update_ingress"] and not result["create_dns"]
