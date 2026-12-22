@@ -37,6 +37,8 @@ zipci server start --config /etc/zipci/viewer.toml --viewer-only
 
 Check `http://127.0.0.1:18744/auth/providers` from the connector's network namespace. Expect GitHub enabled and token login disabled. The viewer must start successfully before publishing. Use a fixed loopback port. In containers, share the viewer's network namespace with the connector.
 
+Keep Cloudflare's [X-Forwarded-Proto](https://developers.cloudflare.com/fundamentals/reference/http-headers/#x-forwarded-proto) header intact. The read-only viewer requires a single `https` value on forwarded requests and sends a one-year HSTS policy for that hostname. A proxy in front of the viewer must overwrite client-supplied scheme headers. Direct loopback probes can omit both `X-Forwarded-Proto` and `CF-Ray`.
+
 ## Connect an existing tunnel
 
 Run setup as the viewer user, on a host where the connector can reach the same loopback ports. Check **every replica** of a shared tunnel. A route to `127.0.0.1:18744` goes to that port on whichever connector receives the request. Use a separate tunnel if replicas serve different applications.

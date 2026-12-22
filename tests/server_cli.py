@@ -40,7 +40,7 @@ def oauth_only(binary, root, settings, viewer=False):
             private(config, invalid)
             result = subprocess.run(cmd, capture_output=True, timeout=5)
             assert result.returncode and b"--viewer-only" in result.stderr
-        standalone = readonly
+        standalone = readonly.replace("https://ci.example.org'", "https://CI.example.org:443'")
     private(config, standalone)
     with subprocess.Popen(cmd,
                           env=dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"]),
@@ -66,6 +66,21 @@ def oauth_only(binary, root, settings, viewer=False):
             link = "/runs/other/42?job=%40runner&next=%2F%2Finvalid.example"
             visit("/")
             if viewer:
+                tls = {"X-Forwarded-Proto": "https"}
+                visit(link, 403, headers={"CF-Ray": "example"})
+                for proto in ("http", "http, https", "https, http", ""):
+                    blocked = visit(link, 403, headers={"X-Forwarded-Proto": proto})
+                    assert not blocked.getheader("Set-Cookie")
+                for path, code in [("/auth/providers", 200), (link, 303),
+                                   ("/api/repos", 401), ("/api/setup", 404)]:
+                    proxied = visit(path, code, headers=tls)
+                    assert proxied.getheader("Strict-Transport-Security") == "max-age=31536000"
+                    assert "no-transform" in proxied.getheader("Cache-Control")
+                assert not visit("/auth/providers").getheader("Strict-Transport-Security")
+                for extra in [{}, {"Origin": "https://another.example.org"},
+                              {"Origin": "https://ci.example.org:8443"}]:
+                    visit("/auth/logout", 403, method="POST",
+                          headers={**tls, **extra, "X-ZipCI-Request": "1"})
                 visit("/api/repos", 401, headers={"Cf-Access-Authenticated-User-Email":"test@example.org"})
                 visit("/api/setup", 404)
                 for path in ["/api/repos/other/runs", "/api/repos/other/runs/42/rerun", "/auth/token", "/github/other"]:
@@ -83,7 +98,8 @@ def oauth_only(binary, root, settings, viewer=False):
             location = challenge.getheader("Location")
             assert location.startswith("https://github.com/login/oauth/authorize?")
             params = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
-            assert params["redirect_uri"] == ["https://ci.example.org/auth/github/callback"]
+            base = "https://CI.example.org:443" if viewer else "https://ci.example.org"
+            assert params["redirect_uri"] == [base + "/auth/github/callback"]
             assert "next" not in params and all("/runs/" not in v for values in params.values() for v in values)
             assert params["code_challenge_method"] == ["S256"]
             private(root / "challenge", params["code_challenge"][0])
@@ -106,7 +122,8 @@ def oauth_only(binary, root, settings, viewer=False):
             if viewer:
                 visit("/api/repos/other/runs", 401, headers={**cookie,"Authorization":"Bearer dummy"})
                 visit("/api/repos/other/deployments", 404, method="POST", headers={**cookie,"X-ZipCI-Request":"1"})
-            visit("/auth/logout", method="POST", headers={**cookie, "X-ZipCI-Request": "1"})
+            forwarded = {**tls, "Origin": "https://ci.example.org"} if viewer else {}
+            visit("/auth/logout", method="POST", headers={**cookie, **forwarded, "X-ZipCI-Request": "1"})
             visit("/", headers=cookie)
             visit(link, 303, headers=cookie)
         finally:
