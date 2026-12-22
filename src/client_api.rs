@@ -20,6 +20,7 @@ const HELP: &str = "zipci runs [--before ID] [--config FILE] [--json]
 zipci logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
 zipci show ID [--json]
 zipci results ID [--json]
+zipci artifact ID --path JOB/FILE --output NEW_FILE [--json]
 zipci rerun ID [--failed | --target JOB] [--config FILE] [--json]
 zipci cancel ID [--config FILE] [--json]
 All accept --repo ALIAS and --config FILE (default ~/.config/zipci/client.toml).";
@@ -118,6 +119,45 @@ impl Client {
     }
 
     fn api(&self, path: &str, body: Option<&Value>) -> Result<Value> {
+        let bytes = self.transfer(path, body, MAX_BODY, "application/json")?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn artifact(&self, id: u64, name: &str, output: &Path) -> Result<()> {
+        ensure!(!self.repo.is_empty(), "missing repository alias");
+        ensure!(
+            crate::wire::path_ok(name)
+                && name
+                    .split_once('/')
+                    .is_some_and(|(job, _)| crate::name_ok(job)),
+            "expected JOB/FILE"
+        );
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", name)
+            .finish();
+        let path = format!("repos/{}/runs/{id}/artifacts?{query}", self.repo);
+        let bytes = self.transfer(
+            &path,
+            None,
+            crate::results::MAX_DOWNLOAD as usize,
+            "application/octet-stream",
+        )?;
+        let mut file =
+            tempfile::NamedTempFile::new_in(output.parent().context("missing output directory")?)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(output)
+            .context("cannot publish artifact to new output file")?;
+        print_json(&json!({"id":id,"path":name,"bytes":bytes.len()}))
+    }
+
+    fn transfer(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        limit: usize,
+        accept: &str,
+    ) -> Result<Vec<u8>> {
         let text = read(&self.token_file, true).context("reading client token")?;
         let token = text.trim_end_matches(['\r', '\n']);
         ensure!(
@@ -140,9 +180,9 @@ impl Client {
             "--max-time",
             "15",
             "--max-filesize",
-            &MAX_BODY.to_string(),
+            &limit.to_string(),
             "--header",
-            "Accept: application/json",
+            &format!("Accept: {accept}"),
             "--write-out",
             "\n%{http_code}",
         ]);
@@ -178,20 +218,23 @@ impl Client {
             .stdout
             .take()
             .unwrap()
-            .take((MAX_BODY + STATUS_BYTES + 1) as u64)
+            .take((limit + STATUS_BYTES + 1) as u64)
             .read_to_end(&mut data);
         let status = child.wait()?;
         sent?;
         ensure!(
-            received? <= MAX_BODY + STATUS_BYTES && status.success(),
+            received? <= limit + STATUS_BYTES && status.success(),
             "ZipCI request failed or response too large"
         );
-        let (body, code) = std::str::from_utf8(&data)?
-            .rsplit_once('\n')
+        let end = data
+            .len()
+            .checked_sub(STATUS_BYTES)
             .context("missing HTTP status")?;
-        let code = code.parse::<u16>()?;
+        ensure!(data[end] == b'\n', "missing HTTP status");
+        let code = std::str::from_utf8(&data[end + 1..])?.parse::<u16>()?;
         ensure!((200..300).contains(&code), "ZipCI returned HTTP {code}");
-        Ok(serde_json::from_str(body)?)
+        data.truncate(end);
+        Ok(data)
     }
 }
 
@@ -296,6 +339,7 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     let mut failed = false;
     let mut repo = None;
+    let (mut path, mut output) = (None, None);
     let (mut id, mut job, mut follow, mut offset) = (None, None, false, None);
     let (mut config, mut before, mut structured, mut help) = (None, None, false, false);
     while let Some(arg) = args.next() {
@@ -309,6 +353,14 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
                 let name = args.next().context("--repo requires ALIAS")?;
                 ensure!(crate::name_ok(&name), "invalid repository alias");
                 repo = Some(name);
+            }
+            "--path" if action == "artifact" && path.is_none() => {
+                path = Some(args.next().context("--path requires JOB/FILE")?)
+            }
+            "--output" if action == "artifact" && output.is_none() => {
+                output = Some(PathBuf::from(
+                    args.next().context("--output requires NEW_FILE")?,
+                ))
             }
             "--target" if action == "rerun" && job.is_none() => {
                 let name = args.next().context("--target requires JOB")?;
@@ -346,6 +398,13 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut client = Client::load(config)?;
     if let Some(alias) = repo {
         client.repo = alias;
+    }
+    if action == "artifact" {
+        return client.artifact(
+            id.context("expected a run ID")?,
+            &path.context("--path required")?,
+            &output.context("--output required")?,
+        );
     }
     if matches!(action, "show" | "results") {
         let id = id.context("expected a run ID")?;
