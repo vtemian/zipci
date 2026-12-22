@@ -12,7 +12,7 @@ Save the service access token in a separate file owned by you with mode 0600 or 
 
 ## Run from a script
 
-Use a [development build](install.md#development-build) from the same revision on both machines. Inspect `zipci --help --json` offline. Its `run_control` object lists commands, permissions, flags, phases, log cursors and exit codes. Use `zipci service repos --json` to confirm the repository alias, branch and write access. Keep the same server and alias for the entire run. IDs are local to a repository.
+Use [ZipCI 0.2.1](install.md) on the client and worker. Restart the service after upgrading the worker. Inspect `zipci --help --json` offline. Its `run_control` object lists commands, permissions, flags, phases, log cursors and exit codes. Use `zipci service repos --json` to confirm the repository alias, branch and write access. Keep the same server and alias for the entire run. IDs are local to a repository.
 
 This Bash example uses `jq` and an already approved repository. Run it from a checkout at the intended, pushed branch tip. A webhook is optional for manual starts.
 
