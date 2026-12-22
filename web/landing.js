@@ -110,7 +110,7 @@ const trials = document.querySelector(".trials");
 const slider = trials.querySelector("input");
 const ticks = trials.querySelectorAll("button");
 const measure = document.querySelector("#measure");
-const timings = {cold: [2089.74, 1968.08, 2548.72], edit: [1499.96, 1489.80, 1539], warm: [5.91, 9.91, 9.17]};
+const timings = {cold: [2089.74, 1968.08, 2548.72], edit: [1499.96, 1489.80, 1664.53], warm: [5.91, 9.91, 9.17]};
 const phases = Object.entries(timings).map(([name, values]) => {
   const output = document.querySelector("fieldset strong." + name);
   return {output, labels: [output.textContent, ...values.map(value => value.toFixed(2) + " ms")]};
