@@ -27,6 +27,12 @@ fn targets(app: &Value) -> Vec<&str> {
         }
     }
     names
+        .into_iter()
+        .map(|name| {
+            let value = name.split_once("://").map_or(name, |(_, rest)| rest);
+            value.strip_suffix('/').unwrap_or(value)
+        })
+        .collect()
 }
 
 // Access allows one wildcard per label, including partial labels. Paths
@@ -155,7 +161,7 @@ pub(super) fn configure(
             "POST",
             &format!("{base}/apps"),
             &json!({
-                "name":name,"type":"self_hosted","session_duration":"8h",
+                "name":name,"domain":host,"type":"self_hosted","session_duration":"8h",
                 "destinations":[{"type":"public","uri":host}],
                 "policies":[{"id":p,"precedence":1}]
             }),

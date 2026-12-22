@@ -85,7 +85,7 @@ elif url.path.startswith(f"/client/v4/accounts/{account}/access/"):
                 assert body["include"] == [{"email":{"email":"me@example.org"}}]
                 result = dict(body, id="a"*8+tunnel[8:], reusable=True)
             else:
-                assert body["type"] == "self_hosted"
+                assert body["type"] == "self_hosted" and body["domain"] == "ci.example.org"
                 assert body["destinations"] == [dict(type="public", uri="ci.example.org")]
                 assert body["policies"] == [dict(id="a"*8+tunnel[8:], precedence=1)]
                 result = dict(body, id="b"*8+tunnel[8:], aud="c"*64)
@@ -205,12 +205,18 @@ elif sys.argv[1:] != ["--version"]:
     assert not apply(*grant)[0]
     assert not apply("--access-email", "other@example.org", fail=True)[0]
     app = json.loads((root/"apps").read_text())
+    app["destinations"][0]["uri"] = "https://ci.example.org/"
+    (root/"apps").write_text(json.dumps(app))
+    assert not apply(*grant)[0]
     app["destinations"][0]["overrides"] = [dict(behavior="public", path_pattern="/api/*")]
     (root/"apps").write_text(json.dumps(app))
     assert not apply(*grant,fail=True)[0]
-    for domain in ["*.example.org", "ci*.example.org", "*.*.org/auth/*"]:
+    for domain in ["*.example.org", "ci*.example.org", "*.*.org/auth/*", "https://ci.example.org"]:
         (root/"apps").write_text(json.dumps({"name":"Unrelated","domain":domain}))
         assert not apply(*grant,fail=True)[0]
+    (root/"apps").write_text(json.dumps({"name":"Other","destinations":[
+        {"type":"public","uri":"https://ci.example.org:443/api/*"}]}))
+    assert not apply(*grant,fail=True)[0]
 
     command[command.index("--create")] = "--tunnel"
     command[command.index("new viewer")] = tunnel
