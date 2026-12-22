@@ -60,9 +60,11 @@ if "fetch" in args:
         assert all(secret not in a and auth not in a for a in args)
     else:
         assert args[-2] == "git@github.com:demo/app.git"
-    assert args[-1] in ("+refs/heads/main:refs/zipci/incoming", "+refs/pull/7/head:refs/zipci/incoming")
+    head = (root / "repo/.git/refs/heads/main").read_text().strip()
+    exact = "+" + head + ":refs/zipci/incoming"
+    assert args[-1] in ("+refs/heads/main:refs/zipci/incoming", exact)
     if (root / "missing-pr-ref").exists():
-        assert args[-1].startswith("+refs/pull/")
+        assert args[-1] == exact
         (root / "missing-pr-ref").unlink()
         sys.exit(128)
     args[-2] = str(root / "repo")
@@ -126,7 +128,7 @@ def test(binary, root, kvm_profile=None):
     git("add", "zipci.toml")
     git("commit", "-qm", "test")
     sha = git("rev-parse", "HEAD")
-    git("update-ref", "refs/pull/7/head", sha)
+    # Simulate the interval before GitHub exposes refs/pull/7/head.
     profile.write_text(f"id='{'a' * 64}'\nfirecracker='absent'\nsnapshot='s'\nmemory='m'\nrootfs='r'\n")
     profile.chmod(0o600)
 

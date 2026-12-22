@@ -933,7 +933,15 @@ impl Config {
             );
         }
         let reference = match &r.target.review {
-            Some(pr) => format!("refs/pull/{}/head", pr.number),
+            // The synthetic refs/pull/N/head may lag a signed delivery. trusted()
+            // checks this exact same-repository head both before and after fetch.
+            Some(_) => {
+                ensure!(
+                    r.target.sha.len() == 40 && r.target.sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid PR head"
+                );
+                r.target.sha.clone()
+            }
             None => format!("refs/heads/{}", self.branch),
         };
         let (mut fetch, url) = self.git_remote()?;
@@ -950,16 +958,14 @@ impl Config {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        // A PR delivery may arrive before the corresponding Git ref is visible.
+        // The object can take time to reach the Git server serving this worker.
         // Keep the original deadline and require the exact verified head on every attempt.
         let deadline = Instant::now() + Duration::from_secs(300);
         let mut delays = [1, 3].into_iter();
         loop {
-            let phase = self.supervise(
-                r.id,
-                &mut fetch,
-                deadline.saturating_duration_since(Instant::now()),
-            )?;
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "fetch timed out");
+            let phase = self.supervise(r.id, &mut fetch, remaining)?;
             if phase == Phase::Cancelled {
                 return Ok(phase);
             }
@@ -979,7 +985,9 @@ impl Config {
                     if self.cancelled(r.id)? {
                         return Ok(Phase::Cancelled);
                     }
-                    thread::sleep(Duration::from_millis(200));
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    ensure!(!remaining.is_zero(), "fetch timed out");
+                    thread::sleep(Duration::from_millis(200).min(remaining));
                 }
                 continue;
             }
