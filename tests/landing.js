@@ -5,15 +5,23 @@ function check(expected) {
   if (actual !== expected) throw Error(actual + " instead of " + expected);
 }
 
+function editSpanish(source) {
+  $("#es").value = source;
+  $("#es").dispatchEvent(new Event("input", {bubbles: true}));
+  if ($(".toggle").textContent !== "Break a test" || [...document.querySelectorAll(".jobs b")].some(job => job.textContent !== "Ready")) {
+    throw Error("Editing should clear the example undo action and stale results");
+  }
+}
+
 try {
   check("Passed Passed Passed");
   check("Cached Cached Cached");
   $(".toggle").click();
   if (!$("#result").textContent.includes("{name}")) throw Error("Expected a placeholder error");
   check("Cached Cached Failed");
-  $("#es").value = "{";
+  editSpanish("{");
   check("Cached Failed Skipped");
-  $("#es").value = $("#es").defaultValue.replace("Hola", "Buenos días");
+  editSpanish($("#es").defaultValue.replace("Hola", "Buenos días"));
   check("Cached Passed Passed");
   $(".reset").click();
   check("Passed Passed Passed");
