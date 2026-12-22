@@ -1560,7 +1560,7 @@ Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
 
 const SERVER_HELP: &str = "ZipCI server (Linux KVM)
 
-  zipci server start [--config FILE] [--viewer-only]
+  zipci server start [--config FILE] [--viewer-only] [--record-source ALIAS=DIR]
   zipci server cloudflare setup --help
   zipci server cloudflare plan --config FILE [--tunnel UUID] [--access-team SLUG --access-aud AUD]
       [--public-app HOST=IP:PORT ...] [--validate] [--json]

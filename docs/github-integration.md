@@ -181,3 +181,11 @@ zipci server github record --config /etc/zipci/local.toml --recover
 The first command prints a run ID to stderr, archives combined output as runner diagnostics and returns the command's exit code on successful recording. A nested `zipci run` at that SHA also records job logs and artifacts. Use one run per invocation and keep secrets out of the output. The next recording or `--recover` marks interrupted attempts as errors and performs incremental retention without replaying them. A surviving foreground command holds the recording lock until it exits.
 
 For a read-only [dashboard](server.md), set `dispatch = false` and map a repository alias to the same config. The recorder leaves status publication to your scheduler. Dashboard reruns, cancellation and deployment are disabled for recordings.
+
+To show commit subjects for existing and future recordings, give the dashboard the trusted local checkout or bare mirror used by the scheduler. Use an absolute path and repeat the option for each recording alias.
+
+```sh
+zipci server start --config /etc/zipci/server.toml --record-source app=/srv/git/app.git
+```
+
+The dashboard looks up each missing title by the run's exact SHA. It shows the Git subject (up to 200 characters) in history, search and run details. Only point an alias at a repository whose commit subjects its readers may see. The lookup never fetches objects or changes the archive. If a commit is unavailable, the usual run label remains.

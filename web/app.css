@@ -148,7 +148,7 @@ time, .duration { font-variant-numeric: tabular-nums }
 .runs .empty { display: grid; gap: 12px; justify-items: center }
 .columns, .run {
   display: grid; align-items: center; gap: clamp(12px, 1.3vw, 18px); padding-inline: 20px;
-  grid-template-columns: minmax(0, 1fr) 24% max(105px, 11.5%) 11% 135px 16px;
+  grid-template-columns: minmax(0, 1fr) max(180px, 18%) max(100px, 10%) max(90px, 9.5%) 135px 16px;
 }
 .columns {
   padding-block: 9px; background: var(--soft); border-bottom: 1px solid var(--rule);
@@ -158,8 +158,8 @@ time, .duration { font-variant-numeric: tabular-nums }
 .run + .run { border-top: 1px solid var(--rule) }
 .run:hover, .run:focus-within { background: var(--soft) }
 .run-info { display: flex; align-items: baseline; gap: 12px }
-.run-info .mono { flex: none; min-width: 48px; max-width: 40% }
-.run-link { color: var(--ink); text-decoration: none; font-size: 14px; font-weight: 540; letter-spacing: -.01em }
+.run-info .mono { flex: none; min-width: 40px; max-width: 40% }
+.run-link { color: var(--ink); text-decoration: none; font-size: 14px; font-weight: 500; text-wrap: pretty }
 .run-link::after { content: ""; position: absolute; inset: 0 }
 .run .refs { margin: 0; gap: 4px 12px }
 .run .mono { font-size: 13px }

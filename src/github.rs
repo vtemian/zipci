@@ -11,6 +11,7 @@ pub(crate) mod jobs;
 pub(crate) mod logs;
 mod record;
 mod retention;
+mod subjects;
 pub(crate) mod web;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
@@ -1073,23 +1074,8 @@ impl Config {
         if !self.trusted(&run.target)? {
             return Ok(Phase::Stale);
         }
-        let subject = git()
-            .arg("-C")
-            .arg(&repo)
-            .args([
-                "show",
-                "-s",
-                "--no-show-signature",
-                "--format=%s",
-                &run.target.sha,
-            ])
-            .output()?;
-        if subject.status.success() {
-            let title = String::from_utf8_lossy(&subject.stdout)
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(200)
-                .collect();
+        let sha = run.target.sha.as_str();
+        if let Some(title) = subjects::lookup(&repo, &BTreeSet::from([sha]))?.remove(sha) {
             self.update(|q| {
                 q.get(run.id)?.title = Some(title);
                 Ok(())
