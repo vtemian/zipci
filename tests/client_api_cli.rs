@@ -131,12 +131,22 @@ fn wait_prints_one_snapshot_and_distinguishes_ci_outcomes() -> anyhow::Result<()
 fn wait_deadline_also_limits_a_stalled_first_status_request() -> anyhow::Result<()> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     let (_home, mut cmd) = client(&format!("http://{}", listener.local_addr()?))?;
-    let began = std::time::Instant::now();
+    // Measure the stalled connection, excluding process startup on busy hosts.
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let began = std::time::Instant::now();
+        stream.read_to_end(&mut Vec::new()).unwrap();
+        began.elapsed()
+    });
     let out = cmd
         .args(["wait", "1", "--json", "--timeout", "1"])
         .output()?;
-    assert!(began.elapsed().as_secs() < 5);
     assert_eq!(out.status.code(), Some(124), "{out:?}");
+    let elapsed = server.join().unwrap();
+    assert!(
+        (800..1500).contains(&elapsed.as_millis()),
+        "elapsed {elapsed:?}"
+    );
     let result: serde_json::Value = serde_json::from_slice(&out.stdout)?;
     assert_eq!(result["id"], 1);
     assert_eq!(result["timed_out"], true);
