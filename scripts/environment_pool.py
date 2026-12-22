@@ -8,6 +8,7 @@ from pathlib import Path
 import pwd
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -23,14 +24,35 @@ def digest(value):
 
 
 def trusted(path):
-    info = path.lstat()
-    require(info.st_uid == os.geteuid() and not info.st_mode & 0o022 and not path.is_symlink(),
-            "unsafe pool or recipe permissions")
+    # Walk from the root without following links. An untrusted user must
+    # never be able to exchange a validated directory or its contents.
+    require(path.is_absolute() and ".." not in path.parts, "expected absolute path")
+    uid = os.geteuid()
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_PATH", os.O_RDONLY)
+    fd = os.open("/", flags)
+    try:
+        for part in path.parts[1:-1]:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+            info = os.fstat(fd)
+            # Sticky temp roots protect the next entry, whose owner we also verify.
+            require(info.st_uid in (0, uid) and (
+                not info.st_mode & 0o022 or info.st_mode & stat.S_ISVTX
+            ), "unsafe ancestor")
+        info = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+        require(info.st_uid == uid and not info.st_mode & 0o022
+                and (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)),
+                "unsafe pool or recipe permissions")
+    finally:
+        os.close(fd)
 
 
 def recipe_id(recipe):
+    trusted(recipe)
+    trusted(recipe / "build")
     files = {}
-    for path in [recipe, *sorted(recipe.rglob("*"))]:
+    for path in sorted(recipe.rglob("*")):
         trusted(path)
         if path.is_file():
             with path.open("rb") as stream:
@@ -101,6 +123,9 @@ def resolve(config, request):
     trusted(pool)
     read = git_reader(config)
     names = config["profiles"]
+    require(isinstance(names, list) and names and all(
+        re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", name) for name in names
+    ), "invalid profile list")
     with (pool / ".lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         files = manifests(read, commit, config["inputs"])

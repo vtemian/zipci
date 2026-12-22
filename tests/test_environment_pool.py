@@ -14,7 +14,7 @@ class Pool(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()
         self.repo, self.recipe, self.pool = [self.root / p for p in ("repo", "recipe", "pool")]
         for path in (self.repo, self.recipe, self.pool):
             path.mkdir(mode=0o700)
@@ -64,6 +64,17 @@ cat "$1/source/dependencies.lock" > "$1/guest/test/profile.toml"
         result = json.loads(out.stdout)
         self.assertEqual(result["commit"], self.sha)
         return Path(result["profile"])
+
+    def test_reject_unsafe_operator_paths_and_missing_profiles(self):
+        self.root.chmod(0o777)
+        self.get(error="unsafe ancestor")
+        self.root.chmod(0o700)
+        config = json.loads(self.config.read_text())
+        self.config.write_text(json.dumps({**config, "profiles": []}))
+        self.get(error="invalid profile list")
+        self.config.write_text(json.dumps({**config, "profiles": [".."]}))
+        self.get(error="invalid profile list")
+        self.assertEqual(list(self.pool.iterdir()), [])
 
     def test_select_by_content(self):
         first = self.get()
