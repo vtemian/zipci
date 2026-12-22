@@ -351,6 +351,7 @@ impl Client {
                     "check the native pipeline or migrate unsupported workflows"
                 }
                 (502, _) => "check the GitHub credential, repository access and connectivity",
+                (503, _) if starting => "check the repository dispatcher and queue before retrying",
                 _ => "inspect service state before retrying",
             };
             return Err(anyhow::Error::msg(HttpFailure { code, hint }));

@@ -34,6 +34,12 @@ pub(super) async fn start(
         return Err(Code::BAD_REQUEST);
     }
     tokio::task::spawn_blocking(move || {
+        // A dashboard with dispatch=false may have a separate queue worker.
+        // Check the live owner both before and after the network round trip.
+        let available = || !STOP.load(Ordering::Relaxed) && repo.listener_active().unwrap_or(false);
+        if !available() {
+            return Err(Code::SERVICE_UNAVAILABLE);
+        }
         // Resolve the operator's branch outside the queue lock. The supplied SHA
         // is only a precondition. The worker verifies the fetched tip again.
         let sha = repo.check_access().map_err(|_| Code::BAD_GATEWAY)?;
@@ -41,6 +47,7 @@ pub(super) async fn start(
             return Err(Code::CONFLICT);
         }
         repo.update(|q| {
+            ensure!(available(), "repository dispatcher unavailable");
             // Return the same handle to concurrent callers, including when a
             // push already queued the requested scope. PR trust is separate.
             if let Some(run) = q

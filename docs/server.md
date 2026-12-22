@@ -84,7 +84,7 @@ Use regular files owned by the service account, mode `0600` or `0400`. Keep dire
 * `admin = true` grants build access across repositories and enables setup when an onboarding directory is configured.
 * [Deployments](deployments.md) require explicit repository write and deploy or approval grants. Use separate people for requests and approvals.
 
-Each repository starts its own worker. Configure [worker pools, profiles and job secrets](github-integration.md#choose-workers-and-job-credentials) per repository. Set top-level `dispatch = false` for a dashboard over existing repository state with separate queue workers. This disables integrated webhook receivers and onboarding. Only one dispatcher can own a repository at a time.
+Each repository starts its own worker. Configure [worker pools, profiles and job secrets](github-integration.md#choose-workers-and-job-credentials) per repository. Set top-level `dispatch = false` for a dashboard over existing repository state with separate queue workers. This disables integrated webhook receivers and onboarding. Only one dispatcher can own a repository at a time. Manual starts require a live dispatcher for that repository. Without one, the API returns HTTP 503.
 
 ## Follow a build
 

@@ -1,4 +1,5 @@
 """Start the real dashboard on loopback with two independent repository states."""
+import fcntl
 import os
 import urllib.parse
 import gzip
@@ -259,7 +260,12 @@ write=['studio']
             get("/api/repos/other/runs/1/events?job=unit", 404)
             get("/api/repos/studio/runs", 403, key, headers, {})
             get("/api/repos/studio/runs", 403, writer, body={})
-            get("/api/repos/studio/runs", 502, writer, headers, {})
+            get("/api/repos/studio/runs", 503, writer, headers, {})
+            # A separate dispatcher can own the queue while dispatch=false.
+            with (root / "studio.state/serve.lock").open("w") as owner:
+                fcntl.flock(owner, fcntl.LOCK_EX)
+                get("/api/repos/studio/runs", 502, writer, headers, {})
+            get("/api/repos/studio/runs", 503, writer, headers, {})
             assert get("/api/repos/studio/runs") == {"runs": []}
             get("/api/repos/studio/runs/99/rerun", 403, key, headers, {})
             get("/api/repos/studio/runs/99/rerun", 403, writer, body={})
