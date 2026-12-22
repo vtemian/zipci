@@ -11,6 +11,7 @@ pub(crate) mod jobs;
 pub(crate) mod logs;
 mod record;
 mod retention;
+mod subjects;
 pub(crate) mod web;
 use crate::hook;
 use anyhow::{Context, Result, bail, ensure};
@@ -730,14 +731,6 @@ fn git() -> Command {
     cmd
 }
 
-fn commit_subject(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw)
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(200)
-        .collect()
-}
-
 fn git_ssh() -> Command {
     let mut cmd = git();
     cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2");
@@ -1081,19 +1074,8 @@ impl Config {
         if !self.trusted(&run.target)? {
             return Ok(Phase::Stale);
         }
-        let subject = git()
-            .arg("-C")
-            .arg(&repo)
-            .args([
-                "show",
-                "-s",
-                "--no-show-signature",
-                "--format=%s",
-                &run.target.sha,
-            ])
-            .output()?;
-        if subject.status.success() {
-            let title = commit_subject(&subject.stdout);
+        let sha = run.target.sha.as_str();
+        if let Some(title) = subjects::lookup(&repo, &BTreeSet::from([sha]))?.remove(sha) {
             self.update(|q| {
                 q.get(run.id)?.title = Some(title);
                 Ok(())

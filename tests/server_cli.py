@@ -184,7 +184,7 @@ write=['studio']
 
     git("init", "-q", "-b", "main")
     subject = "Fix <markup> in café invoices"
-    git("commit", "--allow-empty", "-qm", subject, "-m", "This body is private.")
+    git("commit", "--allow-empty", "-qm", "\u202e" + subject + "\u2069", "-m", "This body is private.")
     first = git("rev-parse", "HEAD")
     record(first)
     git("commit", "--allow-empty", "-qm", "Second revision")

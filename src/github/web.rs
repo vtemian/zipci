@@ -6,8 +6,7 @@ mod oauth;
 mod results;
 mod session;
 mod setup;
-mod subjects;
-use super::{Config, archive, logs, private_meta};
+use super::{Config, archive, logs, private_meta, subjects};
 use crate::hook;
 use anyhow::{Result, ensure};
 use axum::{
