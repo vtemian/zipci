@@ -269,8 +269,12 @@ default = ('listen = "127.0.0.1:8080"\n'
 if not have_settings:
     publish(settings, default)
 # Never guess where to send owner credentials for a customized listener.
-if not have_client and settings.read_bytes() == default.encode():
-    publish(client, 'server = "http://127.0.0.1:8080"\ntoken_file = "owner.token"\n')
+expected = 'server = "http://127.0.0.1:8080"\ntoken_file = "owner.token"\n'
+if settings.read_bytes() == default.encode():
+    if not have_client:
+        publish(client, expected)
+    if client.read_bytes() == expected.encode():
+        print("default")
 """
 
 
@@ -284,11 +288,11 @@ def dashboard(user):
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == user.pw_uid and
             stat.S_IMODE(info.st_mode) == 0o700, f"expected a private worker directory at {folder}")
     result = run_as(user, "/usr/bin/python3", "-I", "-c", DASHBOARD, folder,
-                    timeout=30, stdout=subprocess.DEVNULL)
+                    timeout=30, stdout=subprocess.PIPE)
     require(result.returncode == 0, f"could not initialize dashboard files in {folder}")
     client = folder / "client.toml"
     return {"dashboard_config": str(folder / "server.toml"), "owner_token_file": str(folder / "owner.token"),
-            "client_config": str(client) if client.is_file() else None}
+            "client_config": str(client) if result.stdout == b"default\n" else None}
 
 
 def setup():

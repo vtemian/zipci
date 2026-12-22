@@ -105,7 +105,7 @@ class ProvisionGuards(unittest.TestCase):
             self.assertEqual(python, "/usr/bin/python3")
             self.assertEqual(args[:2], ("-I", "-c"))
             self.assertEqual(args[-1], self.root / "dashboard")
-            self.assertEqual(kwargs["stdout"], subprocess.DEVNULL)
+            self.assertEqual(kwargs["stdout"], subprocess.PIPE)
             return subprocess.run([sys.executable, *args], stdin=subprocess.DEVNULL,
                                   stderr=subprocess.PIPE, **kwargs)
 
@@ -134,10 +134,16 @@ class ProvisionGuards(unittest.TestCase):
         self.assertEqual(config.read_text().splitlines(), [
             'listen = "127.0.0.1:8080"', f'onboarding = "{folder}"', '', '[repos]', '',
             '[[tokens]]', f'file = "{token}"', 'admin = true'])
+        generated = config.read_text()
+        config.write_text("custom")
+        self.assertIsNone(self.dashboard()["client_config"])
+        config.write_text(generated)
+        self.assertEqual(self.dashboard(), report)
         client.write_text("custom client")
+        self.assertIsNone(self.dashboard()["client_config"])
         config.write_text("custom")
         token.chmod(0o400)
-        self.assertEqual(self.dashboard(), report)
+        self.assertIsNone(self.dashboard()["client_config"])
         self.assertEqual(config.read_text(), "custom")
         self.assertEqual(client.read_text(), "custom client")
         client.unlink()

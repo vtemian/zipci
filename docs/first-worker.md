@@ -35,6 +35,8 @@ for remote access. The initial administrator token is in
 `/srv/zipci/dashboard/owner.token`. Keep that file private. The setup report
 includes the paths to the files and omits the token itself. Use the generated
 `client_config` to [add a repository from a terminal](client-api.md#connect-github-from-a-terminal).
+When server or client settings differ from the defaults, setup preserves the files and reports a null
+`client_config`. [Configure the client manually](client-api.md) for the actual listener before sending credentials.
 A [browser console](console.md) is optional.
 
 ## First run
