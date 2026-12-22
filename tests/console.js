@@ -403,8 +403,10 @@
       const log = $(".output").getBoundingClientRect();
       check(error.top >= log.top && error.bottom <= log.bottom && scrollY === 0, "wrapped error in log viewport");
       $(".log").style.marginTop = innerHeight + "px";
+      check($(".line.error").getBoundingClientRect().top > innerHeight, "failure starts below the screen");
       $(".jump").click();
-      check($(".line.error").getBoundingClientRect().bottom <= innerHeight + 1, "jump reveals error on a short screen");
+      const revealed = $(".line.error").getBoundingClientRect();
+      check(revealed.top >= 0 && revealed.bottom <= innerHeight + 1, "jump reveals error on a short screen");
       $(".log").style.marginTop = "";
       window.scrollTo(0, 0);
       $(".output").style.width = "240px";
