@@ -139,6 +139,9 @@ class ProvisionGuards(unittest.TestCase):
         self.assertIsNone(self.dashboard()["client_config"])
         config.write_text(generated)
         self.assertEqual(self.dashboard(), report)
+        with client.open("r+b") as stream:
+            stream.truncate(16 * 1024 * 1024)
+        self.assertIsNone(self.dashboard()["client_config"])
         client.write_text("custom client")
         self.assertIsNone(self.dashboard()["client_config"])
         config.write_text("custom")

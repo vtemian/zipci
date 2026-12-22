@@ -247,6 +247,11 @@ def exists(path):
         sys.exit(f"expected a private, worker-owned regular file at {path}")
     return True
 
+def matches(path, text):
+    expected = text.encode()
+    with path.open("rb") as stream:
+        return stream.read(len(expected) + 1) == expected
+
 def publish(path, text):
     # Publish a complete file exclusively. A concurrent creator wins.
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8") as temp:
@@ -270,10 +275,10 @@ if not have_settings:
     publish(settings, default)
 # Never guess where to send owner credentials for a customized listener.
 expected = 'server = "http://127.0.0.1:8080"\ntoken_file = "owner.token"\n'
-if settings.read_bytes() == default.encode():
+if matches(settings, default):
     if not have_client:
         publish(client, expected)
-    if client.read_bytes() == expected.encode():
+    if matches(client, expected):
         print("default")
 """
 
