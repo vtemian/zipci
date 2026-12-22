@@ -302,8 +302,10 @@ function runSummary(repo, runs) {
   };
   const chart = el("div", {class: "trend"},
     el("div", {class: "row spread"}, "Run duration", caption), plot);
-  return el("section", {class: "summary", "aria-label": "Recent completed runs with timings"},
-    metric("Pass rate", Math.round(100 * passed / sample.length) + "%", passed + " of " + sample.length + " passed"),
+  const rate = Math.round(100 * passed / sample.length) + "%";
+  const passRate = metric("Pass rate", rate, passed + " of " + sample.length + " passed");
+  passRate.style.setProperty("--pass-rate", rate);
+  return el("section", {class: "summary", "aria-label": "Recent completed runs with timings"}, passRate,
     metric("Median duration", duration(median), "Last " + sample.length + " timed runs"), chart);
 }
 
@@ -323,7 +325,8 @@ function showHistory(repo, onboarding) {
   const list = el("ol", {class: "runs", "aria-label": "Run history"});
   const overview = el("div");
   const columns = el("div", {class: "columns", "aria-hidden": "true"},
-    ...["Run", "Status", "Duration", "Created"].map(label => el("span", {}, label)));
+    el("span", {}, "Run"), el("span", {}, "Source"), el("span", {}, "Status"),
+    el("span", {class: "duration-column"}, "Duration"), el("span", {}, "Created"));
   const count = el("span", {role: "status", class: "muted"}, "Loading…");
   let runs = [];
   // Keep relative times current without re-rendering links or resetting filters.
@@ -345,15 +348,14 @@ function showHistory(repo, onboarding) {
     columns.hidden = !matches.length;
     list.replaceChildren(...matches.map(run => {
       const label = runTitle(repo, run);
-      const source = refs(repo, run);
-      source.prepend(el("span", {class: "mono"}, "#" + run.id));
       const created = timestamp(run.created);
       created.textContent = creationLabel(run.created);
       return el("li", {class: "run"},
         el("div", {class: "run-info"},
+          el("span", {class: "mono muted"}, "#" + run.id),
           el("a", {href: runPath(repo, run.id), class: "run-link", title: label,
-            "aria-label": label + " · Run #" + run.id}, label), source),
-        badge(run.phase),
+            "aria-label": label + " · Run #" + run.id}, label)),
+        refs(repo, run), badge(run.phase),
         el("span", {class: "duration", title: live(run.phase) ? "Duration at last refresh" : "Run duration"}, elapsed(run)),
         created, icon("next"));
     }));
