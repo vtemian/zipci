@@ -651,6 +651,14 @@ fn routes(app: App) -> Router {
             asset("image/svg+xml", include_str!("../../web/stack.svg")),
         )
         .route(
+            "/build.mjs",
+            asset(js, include_str!("../../examples/build-demo/build.mjs")),
+        )
+        .route(
+            "/pipeline.mjs",
+            asset(js, include_str!("../../examples/build-demo/pipeline.mjs")),
+        )
+        .route(
             "/checks.mjs",
             asset(js, include_str!("../../examples/translations/checks.mjs")),
         )

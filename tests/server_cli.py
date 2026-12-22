@@ -252,6 +252,7 @@ write=['studio']
                                ("/app.css", "text/css"), ("/app.js", "text/javascript"),
                                ("/about", "text/html"), ("/landing.css", "text/css"),
                                ("/landing.js", "text/javascript"), ("/checks.mjs", "text/javascript"),
+                               ("/build.mjs", "text/javascript"), ("/pipeline.mjs", "text/javascript"),
                                ("/stack.svg", "image/svg+xml")):
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 conn.request("GET", path, headers={"Accept": "text/html"})
