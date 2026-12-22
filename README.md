@@ -4,11 +4,20 @@ Self-hosted CI for trusted projects on bare metal. Run independent jobs in paral
 
 ## Operate CI through an agent
 
-The [ZipCI skill](skills/zipci/SKILL.md) takes an agent from a fresh worker to a verified GitHub run without opening the dashboard. [Install ZipCI 0.2.0](docs/install.md) on the client and worker, then install the bundled skill.
+An agent can start a build, check individual jobs, read logs and stop a run from a terminal. Use matching [development builds](docs/install.md#development-build) on the client and worker for these controls. After [configuring the CLI](docs/client-api.md), select the approved repository alias and keep the returned run ID.
 
 ```sh
-zipci client skill --install codex
+zipci --help --json
+zipci service repos --json
+zipci start --repo demo --json
+zipci status 418 --repo demo --json
+zipci logs 418 --repo demo --job unit --page --json
+zipci wait 418 --repo demo --timeout 120 --json
 ```
+
+Replace `418` with the ID from `start`. Use `zipci stop 418 --repo demo --json` to cancel. A timeout ends the wait and leaves CI running. [Run from a script](docs/client-api.md#run-from-a-script) covers commit pinning, exit codes and retries.
+
+Install the [ZipCI skill](skills/zipci/SKILL.md) with `zipci client skill --install codex` to give your agent setup and recovery instructions.
 
 Choose `claude` or `agents` for other skill directories. Restart the agent or give it the skill directly. Try these requests.
 

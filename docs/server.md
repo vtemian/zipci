@@ -80,7 +80,7 @@ write = ["app"]
 Use regular files owned by the service account, mode `0600` or `0400`. Keep directories private and credentials outside repositories. Give each token at least 32 random printable characters without spaces. Use separate credentials per person. Keep at least one sign-in method configured. Restart after changing permissions or rotating login tokens to end existing sessions.
 
 * `read` includes history, job logs, test reports and artifact downloads.
-* `write` includes read access, cancellation and reruns.
+* `write` includes read access, manual branch starts, cancellation and reruns.
 * `admin = true` grants build access across repositories and enables setup when an onboarding directory is configured.
 * [Deployments](deployments.md) require explicit repository write and deploy or approval grants. Use separate people for requests and approvals.
 
@@ -101,6 +101,8 @@ zipci cancel 418
 ```
 
 For API clients, send a ZipCI bearer token. Read `/api/repos` for authorized aliases and `/api/repos/ALIAS/runs` for history. Append `/ID` for job details, `/ID/events?job=NAME` for server-sent events, or `/ID/logs?job=NAME&offset=0` for JSON pages. Resume with the last event ID or the returned offset. Offsets are opaque cursors. Send `X-ZipCI-Request: 1` and JSON on mutations.
+
+To [start a run](client-api.md#run-from-a-script), send `POST /api/repos/ALIAS/runs` with `{}` or optional fields `sha` (expected branch tip) and `target` (job). The service checks repository write access and resolves the configured branch. It returns the run summary with `id`, `phase`, `target.sha` and `reused`. A SHA mismatch returns 409. Record-only repositories reject writes. Use `GET /api/repos/ALIAS/runs?sha=SHA` to find attempts by commit. Use `POST /api/repos/ALIAS/runs/ID/cancel` with `{}` to request cancellation and read the run again to confirm the outcome.
 
 ## Operate the service
 

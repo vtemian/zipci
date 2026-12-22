@@ -10,6 +10,42 @@ token_file = "token"
 
 Save the service access token in a separate file owned by you with mode 0600 or 0400. Relative token paths resolve beside the config file. Only literal loopback addresses such as `http://127.0.0.1:8080` may use plain HTTP. The client connects directly and rejects redirects.
 
+## Run from a script
+
+Use a [development build](install.md#development-build) from the same revision on both machines. Inspect `zipci --help --json` offline. Its `run_control` object lists commands, permissions, flags, phases, log cursors and exit codes. Use `zipci service repos --json` to confirm the repository alias, branch and write access. Keep the same server and alias for the entire run. IDs are local to a repository.
+
+This Bash example uses `jq` and an already approved repository. Run it from a checkout at the intended, pushed branch tip. A webhook is optional for manual starts.
+
+```bash
+set -euo pipefail
+opts=(--repo demo --json)
+sha=$(git rev-parse --verify HEAD)
+run=$(zipci start --sha "$sha" "${opts[@]}")
+id=$(jq -er '.id' <<<"$run")
+zipci status "$id" "${opts[@]}"
+
+code=0
+result=$(zipci wait "$id" --timeout 120 "${opts[@]}") || code=$?
+jq '{id,phase,timed_out,failure_stage,status_sent,error,
+     failed:[.jobs[]? | select(.status=="failed") | .name]}' <<<"$result"
+exit "$code"
+```
+
+`start` resolves the configured branch on the server. Omit `--sha` to run its current tip. Supply a full lowercase SHA to require that exact tip. A mismatch returns HTTP 409 without queuing work. The worker verifies the tip again at fetch time and marks a moved revision `stale`. PR runs still require the configured GitHub event and trust policy. Use `--target JOB` for one job and its prerequisites under a separate check.
+
+A matching queued or running branch attempt returns its existing ID with `reused: true`. New starts return `reused: false`. Completed runs can run again. After an interrupted write, check `zipci runs --sha "$sha" --repo demo --json` before repeating it. Match the desired job scope, PR and attempt.
+
+`status ID` returns the current run and jobs immediately. A successful read exits zero even for failed CI. `wait ID` polls until execution finishes or the deadline passes. Its default is 300 seconds. Set `--timeout` to 1 through 86400 seconds. Each invocation prints one JSON document with `--json`.
+
+| Wait exit | Meaning | Next action |
+| --- | --- | --- |
+| 0 | Run succeeded | Check `status_sent` if GitHub publication matters. |
+| 2 | Run ended in `failure`, `error`, `stale` or `cancelled` | Inspect `phase`, `failure_stage` and `jobs`. |
+| 124 | Deadline reached | Read `timed_out: true` and the last snapshot if available. Resume waiting on the same ID. |
+| 1 | Command or request failed | Inspect `error` and `http_status` when present. |
+
+A timeout never requests cancellation. To stop an authorized run, use `zipci stop ID --repo demo --json` and check its final phase. A queued attempt can go directly to `cancelled`. A running attempt can return `cancelling` first.
+
 ## Connect GitHub from a terminal
 
 On a fresh worker, [server setup](first-worker.md) creates a private client config for the default loopback listener. Start the server under the worker account. In a second shell on that worker, run the following commands. The examples use Bash and `jq`.
@@ -105,23 +141,23 @@ zipci results 418 "${opts[@]}"
 zipci artifact 418 --path unit/junit.xml --output ./report.xml "${opts[@]}"
 ```
 
-Poll `show` with a deadline until the run leaves queued, running or cancelling. Check `failure_stage`, `jobs`, `data_expired`, `status_pending` and `status_sent`. Verify the matching status on GitHub independently of the exit code of the CLI request.
+Use `zipci wait 418 --timeout 120 "${opts[@]}"` to wait through queued, running and cancelling phases. Check `failure_stage`, `jobs`, `data_expired`, `status_pending` and `status_sent`. Verify the matching status on GitHub independently of the exit code of the CLI request.
 
 ## Select a repository
 
-Pass `--repo ALIAS` to any run or deployment command to override the saved alias. The following examples assume the default client file and repository. `zipci runs` lists the latest 50 runs, newest first. Use `zipci runs --before 418` for older runs or `zipci client runs --json` for the complete page as JSON.
+Pass `--repo ALIAS` to any run or deployment command to override the saved alias. The following examples assume the default client file and repository. `zipci runs` lists the latest 50 runs, newest first. Add `--sha SHA` to filter by exact commit before pagination. Use `zipci runs --before 418` for older runs or `zipci client runs --json` for the complete page as JSON.
 
 ## Read logs
 
 ```sh
 zipci logs 418
 zipci logs 418 --job django --follow
-zipci client logs 418 --job django --json --offset 123
+zipci client logs 418 --job django --page --json --offset 123
 ```
 
 By default, the command prints available runner diagnostics. Use `--job` for one job’s output. Add `--follow` to poll until that stream finishes. Plain text filters terminal controls except tabs and newlines.
 
-With `--json`, each line contains one page with `text`, `offset` and `done`. To resume the same stream, pass the last `offset` unchanged. The cursor refers to compressed blocks and can differ from the length of the displayed text.
+Use `--page` for exactly one request, including when no new output is available. It cannot be combined with `--follow`. With `--json`, each line contains one page with `text`, `offset` and `done`. To resume the same stream, pass the last `offset` unchanged. The cursor refers to compressed blocks and can differ from the length of the displayed text.
 
 ## Control a run
 
@@ -132,6 +168,6 @@ zipci rerun 418 --target unit
 zipci cancel 418
 ```
 
-A rerun requests a new attempt. Wait for a terminal attempt before retrying. Add `--failed` to reuse verified successes or `--target JOB` to retry one reported job with its prerequisites and a separate status. An unqualified retry retains the original scope. Follow the returned ID and verify the SHA and attempt. Cancellation may return `cancelling` while the worker stops. Use `--json` for the returned run object. All commands also accept the `zipci client` prefix.
+A rerun requests a new attempt. Wait for a terminal attempt before retrying. Add `--failed` to reuse verified successes or `--target JOB` to retry one reported job with its prerequisites and a separate status. An unqualified retry retains the original scope. Follow the returned ID and verify the SHA and attempt. `cancel` is an alias for `stop`. Cancellation may return `cancelling` while the worker stops. Use `--json` for the returned run object. All commands also accept the `zipci client` prefix.
 
 The client sends each request once. A nonzero exit with `--json` can include a JSON error. After an uncertain write, check `service status`, `service repos`, `runs` or `deploy list` as appropriate before repeating it. See [deployment controls](deployments.md#request-approve-and-roll-back) for opt-in environments.
