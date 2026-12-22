@@ -34,6 +34,7 @@
   window.confirm = () => true;
   const sample = {id: 101, phase: "failure", created: 1710000000, started: 1710000001, finished: 1710000071,
     title: "Validate <img src=x> markup", target: {sha: "01020304abcd", review: {number: 12}}, attempt: 2};
+  if (scenario === "history") Date.now = () => (sample.created + 180) * 1000;
   const repo = {alias: "app", repo: "org/application", branch: "main", write: scenario !== "reader"};
   window.addEventListener("error", event => { issue = event.message; });
   window.addEventListener("unhandledrejection", event => { issue = String(event.reason); });
@@ -156,6 +157,12 @@
   async function test() {
     await until(() => $("#token") || $(".run-link") || $(".pane h2") || $(".result") || $(".deployment") || $("#github-token") || $("#source") || $(".expired"));
     if (scenario === "reader") check($("nav .readonly").offsetWidth >= 13, "read-only indicator visible");
+    if ($(".run-link") || $(".pane h2") || $(".deployment")) {
+      const links = document.querySelectorAll("nav .pages a");
+      check(links.length === 2 && links[0].search === "?repo=app" &&
+        links[1].search === "?repo=app&view=deployments", "repository navigation");
+      check($("nav [aria-current]") === links[$(".deployment") ? 1 : 0], "active workspace section");
+    }
     if (scenario === "auth") {
       check($(".signin a").getAttribute("href") === "/auth/github?next=%2F%3Ftest%3Dauth", "return URL");
       $("#token").value = "bad";
@@ -208,10 +215,14 @@
     } else if (scenario === "history") {
       check(!$("nav .readonly") && $("nav select").getAttribute("aria-label") === "Repository", "writer workspace");
       check($("nav select").value === "app" && document.querySelectorAll(".run").length === 50, "load first page");
+      check($(".run-filters [role=status]").textContent === "50 loaded", "partial count");
       check($(".run-link").pathname === "/runs/app/101" && !$(".run img"), "escaped title and run link");
       check($(".refs a").href.endsWith("/org/application/pull/12"), "review target");
       check($(".refs a.mono").href.endsWith("/commit/01020304abcd"), "commit reference");
       check($(".run .badge").textContent === "Failed" && $(".run-link").title === sample.title, "readable result and title");
+      check($(".run .refs").textContent.includes("#101") && $(".run-link").ariaLabel.includes("#101"), "run identity");
+      check($(".columns").textContent.includes("Created") && $(".run time").textContent === "3 minutes ago" &&
+        $(".run time").title && Date.parse($(".run time").dateTime) === sample.created * 1000, "relative and exact creation times");
       const filters = $(".filters select").getBoundingClientRect();
       const refresh = $(".filters button").getBoundingClientRect();
       check(refresh.top < filters.bottom && filters.top < refresh.bottom, "filter and refresh share a row");
@@ -235,6 +246,12 @@
       $(".filters input").dispatchEvent(new Event("input"));
       check($(".run-link").pathname === "/runs/app/51" && $(".center button").hidden, "search older runs");
       check($(".run-link").textContent.includes("Push to main") && $(".duration").textContent === "—", "missing metadata");
+      $(".filters select").value = "failure";
+      $(".filters select").dispatchEvent(new Event("change"));
+      check(!$(".run-link") && $(".runs .empty button"), "offer to reset empty search");
+      $(".runs .empty button").click();
+      check(document.querySelectorAll(".run").length === 51 && document.activeElement === $(".filters input") &&
+        !$(".filters input").value && !$(".filters select").value, "restore loaded runs and search focus");
     } else if (scenario === "early") {
       await until(() => $(".line"));
       check($(".jobs").hidden && $(".pane h2").textContent === "Runner diagnostics", "no empty job list");
@@ -266,9 +283,20 @@
     } else if (scenario === "detail") {
       const choose = name => [...document.querySelectorAll(".job")].find(n => n.querySelector("strong").textContent === name).click();
       check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Input files changed · Dependency outputs changed", "cache reasons");
+      const failures = $(".jobs .failures");
+      check(failures.textContent === "1 failed" && $(".jobs h2").textContent === "3 jobs" &&
+        $(".jobs").textContent.includes("1 cached"), "count pipeline jobs only");
+      failures.click();
+      check(failures.title === "Show all jobs" && failures.getAttribute("aria-pressed") === "true", "active filter hint");
+      check(document.querySelectorAll(".job:not([hidden])").length === 1 &&
+        !$(".job[aria-pressed=true]").hidden && $(".diagnostics").hidden, "isolate failures");
       await until(() => $(".line.error"));
       check($(".line.error").textContent.includes("guest exited with 1"), "guest exit marker");
       check($(".number").textContent === "1" && $(".log-foot .row").hidden, "short failure uses one page");
+      $(".needs button").click();
+      check(failures.title === "Show only failed jobs" && failures.getAttribute("aria-pressed") === "false", "reset filter hint");
+      check($(".pane h2").textContent === "build" &&
+        !$(".diagnostics").hidden, "reveal a dependency outside the failed jobs");
       choose("release");
       check($(".reason").textContent === "Dependency failed", "blocked");
       $(".needs button").click();
@@ -374,6 +402,13 @@
       const error = $(".line.error").getBoundingClientRect();
       const log = $(".output").getBoundingClientRect();
       check(error.top >= log.top && error.bottom <= log.bottom && scrollY === 0, "wrapped error in log viewport");
+      $(".log").style.marginTop = innerHeight + "px";
+      check($(".line.error").getBoundingClientRect().top > innerHeight, "failure starts below the screen");
+      $(".jump").click();
+      const revealed = $(".line.error").getBoundingClientRect();
+      check(revealed.top >= 0 && revealed.bottom <= innerHeight + 1, "jump reveals error on a short screen");
+      $(".log").style.marginTop = "";
+      window.scrollTo(0, 0);
       $(".output").style.width = "240px";
       window.dispatchEvent(new Event("resize"));
       const wrapped = $(".line.error").getBoundingClientRect();

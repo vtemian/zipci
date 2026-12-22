@@ -39,6 +39,9 @@ const paths = {
   commit: "M2 12h5m10 0h5M7 12a5 5 0 1 0 10 0 5 5 0 1 0-10 0Z",
   search: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6",
   refresh: "M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6",
+  runs: "M3 12a9 9 0 1 1 18 0 9 9 0 0 1-18 0ZM10 8l6 4-6 4z",
+  plus: "M5 12h14M12 5v14",
+  filter: "M3 6h18M6 12h12m-9 6h6",
   next: "m9 6 6 6-6 6",
   layers: "m12 3 10 5-10 5L2 8zM2 13l10 5 10-5M2 17l10 5 10-5",
   jobs: "M3 4h18v16H3zM7 9l3 3-3 3m6 0h4",
@@ -166,15 +169,26 @@ async function start() {
   const route = /^\/runs\/([^/]+)\/(\d+)$/.exec(location.pathname);
   const alias = route ? decodeURIComponent(route[1]) : query.get("repo");
   const repo = repos.find(r => r.alias === alias) || repos[0];
+  const deployments = !route && query.get("view") === "deployments";
   picker.value = repo.alias;
-  picker.onchange = () => location.assign(historyPath(picker.value));
+  picker.onchange = () => {
+    const next = repos[picker.selectedIndex];
+    location.assign(deployments ? deploymentsPath(next) : historyPath(next.alias));
+  };
   const project = el("label", {class: "project"}, icon("repo"), picker, icon("down"));
   nav.prepend(project);
   if (!repo.write) project.after(el("span", {class: "readonly", title: "Read only"}, icon("lock"), "Read only"));
-  if (alias && alias !== repo.alias || !alias && query.get("view") === "deployments") {
+  if (alias && alias !== repo.alias || !alias && deployments) {
     main.replaceChildren(el("h1", {}, "Repository unavailable"), el("a", {href: "/"}, "Back to runs"));
-  } else if (route) showRun(repo, route[2]);
-  else if (query.get("view") === "deployments") showDeployments(repo);
+    return;
+  }
+  project.after(el("div", {class: "pages"},
+    el("a", {href: historyPath(repo.alias), "aria-current": deployments ? null : route ? "location" : "page"},
+      icon("runs"), "Runs"),
+    el("a", {href: deploymentsPath(repo), "aria-current": deployments ? "page" : null},
+      icon("layers"), "Deployments")));
+  if (route) showRun(repo, route[2]);
+  else if (deployments) showDeployments(repo);
   else showHistory(repo, onboarding === true);
 }
 
@@ -213,6 +227,17 @@ function timestamp(seconds) {
   const d = new Date(seconds * 1000);
   return el("time", {datetime: d.toISOString(), title: d.toLocaleString()},
     d.toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}));
+}
+
+function creationLabel(seconds) {
+  const minutes = Math.floor((Date.now() / 1000 - seconds) / 60);
+  if (minutes < 0 || minutes >= 7 * 1440) {
+    return new Date(seconds * 1000).toLocaleDateString(undefined, {dateStyle: "medium"});
+  }
+  if (!minutes) return "Just now";
+  const [value, unit] = minutes < 60 ? [minutes, "minute"] :
+    minutes < 1440 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / 1440), "day"];
+  return value + " " + unit + (value === 1 ? "" : "s") + " ago";
 }
 
 function runTitle(repo, run) {
@@ -289,13 +314,25 @@ function showHistory(repo, onboarding) {
     ...Object.entries(states).map(([key, [label]]) => el("option", {value: key}, label)));
   const refresh = button("Refresh", () => load(false));
   refresh.prepend(icon("refresh"));
+  const clear = button("Clear filters", () => {
+    search.value = filter.value = "";
+    render();
+    search.focus();
+  });
   const more = button("Load older runs", () => load(true));
   const list = el("ol", {class: "runs", "aria-label": "Run history"});
   const overview = el("div");
   const columns = el("div", {class: "columns", "aria-hidden": "true"},
-    ...["Status", "Run", "Source", "Duration", "Started"].map(label => el("span", {}, label)));
+    ...["Run", "Status", "Duration", "Created"].map(label => el("span", {}, label)));
   const count = el("span", {role: "status", class: "muted"}, "Loading…");
   let runs = [];
+  // Keep relative times current without re-rendering links or resetting filters.
+  const clock = setInterval(() => {
+    for (const time of list.querySelectorAll("time")) {
+      time.textContent = creationLabel(Date.parse(time.dateTime) / 1000);
+    }
+  }, 60000);
+  session.signal.addEventListener("abort", () => clearInterval(clock));
   function render() {
     const term = search.value.toLowerCase().trim();
     const matches = runs.filter(r => {
@@ -303,21 +340,26 @@ function showHistory(repo, onboarding) {
       const fields = [runTitle(repo, r), "#" + r.id, r.target.sha, pr ? "PR #" + pr : repo.branch];
       return (!filter.value || r.phase === filter.value) && fields.join(" ").toLowerCase().includes(term);
     });
-    count.textContent = matches.length === runs.length ? runs.length + " loaded" :
-      matches.length + " of " + runs.length;
+    const total = runs.length + (!more.hidden ? " loaded" : runs.length === 1 ? " run" : " runs");
+    count.textContent = matches.length === runs.length ? total : matches.length + " of " + total;
     columns.hidden = !matches.length;
     list.replaceChildren(...matches.map(run => {
       const label = runTitle(repo, run);
+      const source = refs(repo, run);
+      source.prepend(el("span", {class: "mono"}, "#" + run.id));
+      const created = timestamp(run.created);
+      created.textContent = creationLabel(run.created);
       return el("li", {class: "run"},
+        el("div", {class: "run-info"},
+          el("a", {href: runPath(repo, run.id), class: "run-link", title: label,
+            "aria-label": label + " · Run #" + run.id}, label), source),
         badge(run.phase),
-        el("a", {href: runPath(repo, run.id), class: "run-link", title: label},
-          el("span", {class: "mono"}, "#" + run.id), el("span", {}, label)),
-        refs(repo, run),
-        el("span", {class: "duration", title: "Run duration"}, elapsed(run)),
-        timestamp(run.created), icon("next"));
+        el("span", {class: "duration", title: live(run.phase) ? "Duration at last refresh" : "Run duration"}, elapsed(run)),
+        created, icon("next"));
     }));
     if (!matches.length) list.append(el("li", {class: "empty"},
-      runs.length ? "No loaded runs match these filters." : "This repository has no runs yet."));
+      runs.length ? "No loaded runs match these filters." : "This repository has no runs yet.",
+      runs.length ? clear : null));
   }
   async function load(append) {
     notice.textContent = "";
@@ -340,11 +382,10 @@ function showHistory(repo, onboarding) {
   more.hidden = true;
   search.oninput = filter.onchange = render;
   main.replaceChildren(
-    el("div", {class: "row spread"}, el("h1", {}, "Runs"),
-      el("div", {class: "row"},
-        onboarding ? el("a", {class: "button primary", href: "/?setup=1"}, "Add repository") : null,
-        el("a", {class: "button", href: deploymentsPath(repo)}, icon("layers"), "Deployments"))),
-    overview, el("div", {class: "filters run-filters row"}, searchField(search), filter, count, refresh), columns, list,
+    el("div", {class: "row spread"}, el("h1", {}, "Run history"),
+      onboarding ? el("a", {class: "button primary", href: "/?setup=1"}, icon("plus"), "Add repository") : null),
+    overview, el("div", {class: "filters run-filters row"}, searchField(search), filter, count, refresh),
+    el("div", {class: "history"}, columns, list),
     el("div", {class: "center"}, more));
   load(false);
 }
@@ -368,8 +409,7 @@ function showRun(repo, id) {
   const actions = el("div", {class: "row actions"});
   const meta = el("div");
   const content = el("div");
-  const crumb = el("div", {class: "row muted crumb"},
-    el("a", {href: historyPath(repo.alias)}, "Runs"), icon("next"),
+  const identity = el("div", {class: "row muted run-id"},
     el("span", {class: "mono"}, "Run #" + id), status);
   const view = ["tests", "artifacts"].includes(query.get("view")) ? query.get("view") : "jobs";
   const tabs = el("div", {role: "navigation", "aria-label": "Run sections", class: "tabs"});
@@ -378,8 +418,7 @@ function showRun(repo, id) {
     tabs.append(el("a", {href, "aria-current": section === view ? "page" : null},
       icon(section), section[0].toUpperCase() + section.slice(1)));
   }
-  main.replaceChildren(crumb,
-    el("div", {class: "row spread heading"}, title, actions), meta, tabs, content);
+  main.replaceChildren(el("div", {class: "run-head"}, identity, title, actions), meta, tabs, content);
   const updateJobs = view === "jobs" ? jobsPanel(repo, id, content) : null;
   let phase, pending = false, timer, version = 0;
   signal.addEventListener("abort", () => clearTimeout(timer));
@@ -421,7 +460,9 @@ function showRun(repo, id) {
         } else if (!live(phase)) {
           actions.append(button("Rerun all", () => act("Rerun all jobs", "rerun", false)));
           if (run.jobs.some(j => j.status === "failed")) {
-            actions.append(button("Retry failed", () => act("Retry failed jobs", "rerun", true), "primary"));
+            const retry = button("Retry failed", () => act("Retry failed jobs", "rerun", true), "primary");
+            retry.prepend(icon("refresh"));
+            actions.append(retry);
           }
         }
       }
@@ -486,13 +527,18 @@ function jobReason(job) {
 
 // Reflow can hide the selection on rotation. Stop tracking if the reader
 // has scrolled away, and never move the surrounding page.
-function keepInView(viewport, signal, align) {
+function keepInView(viewport, signal, failure = false) {
   let target, top;
   function reveal() {
     const area = viewport.getBoundingClientRect();
     const bounds = target.getBoundingClientRect();
-    if (align != null || bounds.top < area.top || bounds.bottom > area.bottom) {
-      viewport.scrollTop += bounds.top - area.top - Math.max(0, area.height - bounds.height) * (align ?? 0.5);
+    if (failure || bounds.top < area.top || bounds.bottom > area.bottom) {
+      // On phones the job list sits above the log. Leave a line of context
+      // when space is tight, and show more on larger screens.
+      const room = Math.max(0, area.height - bounds.height);
+      const context = Math.max(24, innerHeight - area.top - bounds.height - 16);
+      const offset = failure ? Math.min(room / 4, context) : room < 2 * bounds.height ? 0 : room / 2;
+      viewport.scrollTop += bounds.top - area.top - offset;
     }
     top = viewport.scrollTop;
   }
@@ -511,11 +557,19 @@ function keepInView(viewport, signal, align) {
 function jobsPanel(repo, id, host) {
   const jobs = el("div", {class: "job-list"});
   const revealJob = keepInView(jobs, session.signal);
-  const count = el("span", {class: "muted"});
-  const search = el("input", {type: "search", placeholder: "Find a job or status", "aria-label": "Find a job or status"});
+  const count = el("h2");
+  const cached = el("span", {class: "muted"});
+  const failedCount = el("span");
+  const failures = el("button", {type: "button", class: "failures"}, icon("filter"), failedCount);
+  function setFailedOnly(enabled) {
+    failures.setAttribute("aria-pressed", String(enabled));
+    failures.title = enabled ? "Show all jobs" : "Show only failed jobs";
+  }
+  setFailedOnly(false);
+  const search = el("input", {type: "search", placeholder: "Find a job", "aria-label": "Find a job or status"});
   const empty = el("p", {class: "muted", role: "status"});
   const sidebar = el("section", {class: "jobs", "aria-label": "Jobs"},
-    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), searchField(search), empty, jobs);
+    el("div", {class: "row"}, count, cached, failures), searchField(search), empty, jobs);
   const heading = el("div", {class: "job-heading"});
   const log = el("div", {class: "log"});
   const pane = el("section", {class: "pane", "aria-label": "Job details"}, heading, log);
@@ -532,19 +586,31 @@ function jobsPanel(repo, id, host) {
   const controls = new Map();
   function filter() {
     const term = search.value.trim().toLowerCase();
+    const failedOnly = failures.getAttribute("aria-pressed") === "true";
     let any = false;
-    for (const node of controls.values()) {
-      node.hidden = !node.textContent.toLowerCase().includes(term);
+    for (const job of all) {
+      const node = controls.get(job.name);
+      node.hidden = (failedOnly && job.status !== "failed") || !node.textContent.toLowerCase().includes(term);
       if (!node.hidden) any = true;
     }
     empty.textContent = any ? "" : "No matching jobs.";
   }
-  search.oninput = filter;
+  function applyFilters() {
+    filter();
+    const current = controls.get(visible);
+    if (current && !current.hidden) revealJob(current);
+  }
+  failures.onclick = () => {
+    setFailedOnly(failures.getAttribute("aria-pressed") !== "true");
+    applyFilters();
+  };
+  search.oninput = applyFilters;
   function select(name) {
     selected = name;
     const target = controls.get(name);
     if (target.hidden) {
       search.value = "";
+      setFailedOnly(false);
       filter();
     }
     history.replaceState(null, "", jobPath(repo, id, name));
@@ -597,10 +663,16 @@ function jobsPanel(repo, id, host) {
     const runner = {name: "@runner", status: run.phase};
     all = [...run.jobs, runner];
     sidebar.hidden = !run.jobs.length;
-    count.textContent = run.jobs.length + " total · " + run.jobs.filter(j => j.status === "cached").length + " cached";
+    count.textContent = run.jobs.length + (run.jobs.length === 1 ? " job" : " jobs");
+    const hits = run.jobs.filter(j => j.status === "cached").length;
+    cached.textContent = hits ? hits + " cached" : "";
+    const failed = run.jobs.filter(j => j.status === "failed").length;
+    failures.hidden = !failed;
+    if (!failed) setFailedOnly(false);
+    failedCount.textContent = failed + " failed";
     for (const job of all) {
       if (!controls.has(job.name)) {
-        const node = button("", () => select(job.name), "job");
+        const node = button("", () => select(job.name), job === runner ? "job diagnostics" : "job");
         jobs.insertBefore(node, controls.get("@runner") || null);
         controls.set(job.name, node);
       }
@@ -609,7 +681,7 @@ function jobsPanel(repo, id, host) {
       const key = JSON.stringify([job.status, job.elapsed_ms]);
       if (node.dataset.summary !== key) {
         node.dataset.summary = key;
-        node.replaceChildren(el("strong", {}, label), badge(job.status),
+        node.replaceChildren(el("strong", {}, label), job === runner ? icon("worker") : badge(job.status),
           job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : "");
       }
     }
@@ -658,7 +730,7 @@ function logPart(host, path, name, index, part, previous, advance, following) {
   parts.hidden = !index && !part.length;
   next.hidden = true;
   const viewport = el("div", {class: "output", role: "region", "aria-label": "Log output", tabindex: "0"});
-  const revealFailure = keepInView(viewport, request.signal, 0.25);
+  const revealFailure = keepInView(viewport, request.signal, true);
   const state = el("span", {role: "status", class: "muted"}, "Loading log…");
   const count = el("span", {class: "muted"});
   const earlier = button("Earlier", () => page(-1));
@@ -666,6 +738,7 @@ function logPart(host, path, name, index, part, previous, advance, following) {
   const jump = button("Jump to error", () => {
     search.value = "";
     render(errorLine);
+    viewport.querySelector(".line.error")?.scrollIntoView({block: "nearest"});
   }, "jump");
   jump.prepend(icon("jump"));
   const follow = button("Follow", () => {
@@ -947,10 +1020,10 @@ function showDeployments(repo) {
   const selection = el("div");
   const content = el("div");
   const message = el("p", {role: "status", class: "muted"}, "Loading environments…");
-  const back = el("a", {href: historyPath(repo.alias)}, "Runs");
+  refresh.prepend(icon("refresh"));
   document.title = repo.repo + " · Deployments · ZipCI";
-  main.replaceChildren(back,
-    el("div", {class: "row spread heading"}, el("h1", {}, "Deployments"), refresh), message, selection, content);
+  main.replaceChildren(
+    el("div", {class: "row spread"}, el("h1", {}, "Deployments"), refresh), message, selection, content);
 
   let timer, busy = false, snapshot, candidate, revision = 0;
   let pages = [], lastID;

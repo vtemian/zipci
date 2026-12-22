@@ -29,15 +29,20 @@ the runs page. Setup opens automatically when the account has no repositories.
 
 1. Choose a repository in the header. Filter **Runs** by status or search
    for a title, commit SHA, branch, PR number or run ID. Search covers the
-   loaded runs. **Load older runs** expands it by up to 50 at a time.
+   loaded runs. If nothing matches, **Clear filters** restores the loaded list.
+   **Load older runs** expands it by up to 50 at a time.
    **Refresh** starts over with the newest page.
+   **Created** shows when ZipCI queued the run. Open the run for its exact
+   creation date and time. **Duration** excludes the initial wait for a worker.
    The overview compares the latest 30 loaded runs with a pass, failure or
    error and complete timing data. Filters affect only the list. Bars show
    duration from oldest to newest, scaled to the longest run in the sample.
    Select a bar to open the run or use the arrow keys and Enter.
 2. Open a run. The **Jobs** view prefers a failed job if one exists. Select
    a job to update the URL and share a link to it with a teammate who has
-   access. Search jobs by name or status, including **Blocked** or **Cached**.
+   access. Select the failed count to show only failed jobs, or select it
+   again to see all jobs. Search by name or status, including **Blocked** or
+   **Cached**. The counts exclude **Runner diagnostics**.
 3. For a blocked job, follow its dependencies to see what stopped the run.
    For a cached job, follow the source run link when available. If no job
    started, check **Runner diagnostics**.
@@ -85,7 +90,7 @@ Job outcomes, timings, dependencies and retry links remain available.
 
 ## Deploy a successful branch run
 
-From **Runs**, open **Deployments** to see each environment's current
+Open **Deployments** in the header to see each environment's current
 deployment and history. Use **Older** to find earlier records.
 
 To deploy, open a successful branch run, choose **View deployment options**
