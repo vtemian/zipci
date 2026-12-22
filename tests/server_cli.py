@@ -66,6 +66,20 @@ def oauth_only(binary, root, settings, viewer=False):
             link = "/runs/other/42?job=%40runner&next=%2F%2Finvalid.example"
             visit("/")
             if viewer:
+                tls = {"X-Forwarded-Proto": "https"}
+                visit(link, 403, headers={"CF-Ray": "example"})
+                for proto in ("http", "http, https", "https, http", ""):
+                    blocked = visit(link, 403, headers={"X-Forwarded-Proto": proto})
+                    assert not blocked.getheader("Set-Cookie")
+                for path, code in [("/auth/providers", 200), (link, 303),
+                                   ("/api/repos", 401), ("/api/setup", 404)]:
+                    proxied = visit(path, code, headers=tls)
+                    assert proxied.getheader("Strict-Transport-Security") == "max-age=31536000"
+                    assert "no-transform" in proxied.getheader("Cache-Control")
+                assert not visit("/auth/providers").getheader("Strict-Transport-Security")
+                for extra in [{}, {"Origin": "https://another.example.org"}]:
+                    visit("/auth/logout", 403, method="POST",
+                          headers={**tls, **extra, "X-ZipCI-Request": "1"})
                 visit("/api/repos", 401, headers={"Cf-Access-Authenticated-User-Email":"test@example.org"})
                 visit("/api/setup", 404)
                 for path in ["/api/repos/other/runs", "/api/repos/other/runs/42/rerun", "/auth/token", "/github/other"]:
@@ -106,7 +120,8 @@ def oauth_only(binary, root, settings, viewer=False):
             if viewer:
                 visit("/api/repos/other/runs", 401, headers={**cookie,"Authorization":"Bearer dummy"})
                 visit("/api/repos/other/deployments", 404, method="POST", headers={**cookie,"X-ZipCI-Request":"1"})
-            visit("/auth/logout", method="POST", headers={**cookie, "X-ZipCI-Request": "1"})
+            forwarded = {**tls, "Origin": "https://ci.example.org"} if viewer else {}
+            visit("/auth/logout", method="POST", headers={**cookie, **forwarded, "X-ZipCI-Request": "1"})
             visit("/", headers=cookie)
             visit(link, 303, headers=cookie)
         finally:

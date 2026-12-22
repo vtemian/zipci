@@ -530,21 +530,46 @@ async fn run_page(
 
 // Enforce the public viewer boundary at the origin, even without an edge proxy.
 // Access headers never confer a ZipCI session or repository grant.
-async fn viewer(req: Request, next: Next) -> Response {
+async fn viewer(State(app): State<App>, req: Request, next: Next) -> Response {
+    // The connector talks HTTP over loopback. Check the visitor's scheme before
+    // beginning OAuth, but keep direct loopback health checks available.
+    let headers = req.headers();
+    let mut schemes = headers.get_all("x-forwarded-proto").iter();
+    let scheme = schemes.next();
+    let https = scheme.is_some_and(|s| s == "https") && schemes.next().is_none();
+    let forwarded = scheme.is_some() || headers.contains_key("cf-ray");
     let path = req.uri().path();
     let allowed = match req.method().as_str() {
         "GET" | "HEAD" => !path.starts_with("/api/setup") && !path.starts_with("/github/"),
         "POST" => path == "/auth/logout",
         _ => false,
     };
-    let status = if !allowed {
-        Code::NOT_FOUND
-    } else if req.headers().contains_key("authorization") {
-        Code::UNAUTHORIZED
+    let mut response = if forwarded && !https {
+        Code::FORBIDDEN.into_response()
+    } else if !allowed {
+        Code::NOT_FOUND.into_response()
+    } else if headers.contains_key("authorization") {
+        Code::UNAUTHORIZED.into_response()
+    } else if https
+        && req.method() == "POST"
+        && headers.get("origin").and_then(|v| v.to_str().ok()) != app.public_url.as_deref()
+    {
+        Code::FORBIDDEN.into_response()
     } else {
-        return next.run(req).await;
+        next.run(req).await
     };
-    (status, [("cache-control", "private, no-store")]).into_response()
+    let headers = response.headers_mut();
+    headers.insert(
+        "cache-control",
+        "private, no-store, no-transform".parse().unwrap(),
+    );
+    if https {
+        headers.insert(
+            "strict-transport-security",
+            "max-age=31536000".parse().unwrap(),
+        );
+    }
+    response
 }
 
 fn routes(app: App) -> Router {
@@ -609,7 +634,7 @@ fn routes(app: App) -> Router {
         )
         .with_state(app.clone());
     if app.viewer_only {
-        router.layer(middleware::from_fn(viewer))
+        router.layer(middleware::from_fn_with_state(app, viewer))
     } else {
         router
     }
