@@ -255,6 +255,10 @@ impl Request {
             remote.args(["server", "environment", "--stdin", "--json"]),
             self,
         )?;
+        self.worker(response)
+    }
+
+    fn worker(&self, response: Value) -> Result<Worker> {
         let reply: Worker =
             serde_json::from_value(response).context("invalid environment response")?;
         let valid_hash = |s: &str| {
@@ -455,4 +459,77 @@ pub fn run(args: impl Iterator<Item = String>) -> Result<()> {
             Err(e)
         }
     }
+}
+
+pub(crate) struct Selection {
+    pub profile: String,
+    pub profiles: Option<String>,
+    pub identity: Option<String>,
+}
+
+// Only the operator's command line can select a provider. The socket receives
+// no repository paths, shell commands, credentials or manifest contents.
+pub(crate) fn select(mode: &str, repo: &Repository, pipeline: &Pipeline) -> Result<Selection> {
+    let Some(socket) = mode.strip_prefix("unix:") else {
+        ensure!(
+            matches!(mode, "tools" | "dependencies"),
+            "expected --provision tools, dependencies or unix:/path/to/socket"
+        );
+        ensure!(
+            pipeline.jobs.values().all(|job| job.profile.is_none()),
+            "named profiles require a socket provider"
+        );
+        let req = detect(
+            repo,
+            pipeline,
+            &BTreeSet::new(),
+            mode == "dependencies",
+            true,
+        )?;
+        req.check()?;
+        let worker = req.worker(build(&req)?)?;
+        return Ok(Selection {
+            profile: worker.profile,
+            profiles: None,
+            identity: Some(worker.profile_id),
+        });
+    };
+    use std::{net::Shutdown, os::unix::net::UnixStream, time::Duration};
+    ensure!(
+        Path::new(socket).is_absolute(),
+        "expected absolute provider socket"
+    );
+    let mut stream = UnixStream::connect(socket).context("connecting to environment provider")?;
+    stream.set_write_timeout(Some(Duration::from_secs(10)))?;
+    stream.set_read_timeout(Some(Duration::from_secs(3600)))?;
+    let request = json!({"schema":1,"commit":repo.commit,"environment":pipeline.environment});
+    writeln!(stream, "{request}")?;
+    stream.shutdown(Shutdown::Write)?;
+    let mut bytes = Vec::new();
+    stream.take(8193).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= 8192, "oversized provider response");
+    #[derive(Deserialize)]
+    struct Response {
+        schema: u32,
+        commit: String,
+        profile: String,
+        profiles: Option<String>,
+    }
+    let response: Response = serde_json::from_slice(&bytes)
+        .context("environment unavailable, check the provider log")?;
+    ensure!(
+        response.schema == 1
+            && response.commit == repo.commit
+            && Path::new(&response.profile).is_absolute()
+            && response
+                .profiles
+                .as_ref()
+                .is_none_or(|p| Path::new(p).is_absolute()),
+        "invalid environment provider revision or path"
+    );
+    Ok(Selection {
+        profile: response.profile,
+        profiles: response.profiles,
+        identity: None,
+    })
 }
