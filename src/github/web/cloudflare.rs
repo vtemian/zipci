@@ -1,6 +1,7 @@
 //! Offline plans and account-aware onboarding for Cloudflare Tunnel.
 mod access;
 mod api;
+mod local;
 mod setup;
 use super::{Settings, hook};
 use anyhow::{Context, Result, ensure};

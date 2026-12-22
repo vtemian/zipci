@@ -45,6 +45,8 @@ base = f"/client/v4/accounts/{account}/cfd_tunnel/{tunnel}"
 zone_path = f"/client/v4/zones/{zone}"
 other = dict(hostname="unrelated.example.org", service="http://127.0.0.1:8000")
 meta = dict(id=tunnel, config_src="cloudflare", name="shared")
+if (root/"local").exists():
+    meta["config_src"] = "local"
 routes = {zone_path: dict(id=zone, name="example.org", account=dict(id=account)), base: meta}
 if url.path == zone_path + "/dns_records":
     store = root / "records"
@@ -179,7 +181,10 @@ with tempfile.TemporaryDirectory() as tmp:
     connector.write_text(f"""#!{sys.executable} -I
 import os, sys
 from pathlib import Path
-if sys.argv[1:] != ["--version"]:
+if sys.argv[1:3] == ["tunnel","--config"]:
+    assert sys.argv[4:] == ["ingress","validate"]
+    assert "ci.example.org" in Path(sys.argv[3]).read_text()
+elif sys.argv[1:] != ["--version"]:
     assert sys.argv[1:] == ["tunnel", "run"]
     assert os.environ["TUNNEL_TOKEN"] == "hidden-connector-token"
     Path(__file__).with_name("started").touch()
@@ -201,3 +206,30 @@ if sys.argv[1:] != ["--version"]:
     assert not apply("--access-email", "other@example.org", fail=True)[0]
     (root/"apps").write_text(json.dumps({"name":"Unrelated","domain":"*.example.org"}))
     assert not apply(*grant,fail=True)[0]
+
+    command[command.index("--create")] = "--tunnel"
+    command[command.index("new viewer")] = tunnel
+    local = root / "local"
+    original = f"""tunnel: {tunnel}
+credentials-file: /etc/cloudflared/existing.json
+ingress:
+  # Existing routes and settings must survive
+  - hostname: app.example.org
+    service: http://127.0.0.1:8081
+  - service: http_status:403
+"""
+    local.write_text(original)
+    local.chmod(0o600)
+    assert not apply(fail=True)[0]
+    command += ["--local-config",local]
+    assert not apply("--dry-run")[0] and local.read_text() == original
+    assert not list(root.glob("*.bak"))
+    writes, result = apply()
+    assert not writes and Path(result["backup"]).read_text() == original
+    assert "/configurations" not in (root/"requests").read_text()
+    merged = local.read_text()
+    assert merged.startswith(original.split("  - service: http_status")[0])
+    assert "ci.example.org" in merged and merged.endswith("  - service: http_status:403\n")
+    assert not apply()[1]["backup"] and local.read_text() == merged
+    local.write_text(original.replace(tunnel, "c"*8+tunnel[8:]))
+    assert not apply(fail=True)[0]

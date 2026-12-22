@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, os::unix::process::CommandExt, path::Path};
 const HELP: &str = "zipci server cloudflare setup --config VIEWER.toml --account ID --zone ID
   --api-token-file FILE (--tunnel NAME_OR_UUID | --create NAME) [--dry-run]
   [--public-app HOST=IP:PORT ...] [--access-email EMAIL ... | --access-team SLUG --access-aud AUD]
-  [--json] [--run]
+  [--local-config CLOUDFLARED.yml] [--json] [--run]
 
 --create reuses an exact name if present. --run starts cloudflared in the foreground.
 Omit --run for a connector already running on the viewer host.";
@@ -59,7 +59,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "--json" if !json => json = true,
             "--public-app" => apps.push(args.next().context(HELP)?),
             "--config" | "--account" | "--zone" | "--api-token-file" | "--tunnel" | "--create"
-            | "--access-team" | "--access-aud" => {
+            | "--access-team" | "--access-aud" | "--local-config" => {
                 ensure!(flags.insert(k, args.next().context(HELP)?).is_none(), HELP);
             }
             _ => anyhow::bail!(HELP),
@@ -110,11 +110,21 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         "hostname or account does not match the Cloudflare zone"
     );
 
-    let mut id = find_tunnel(&api, &selector)?;
+    let file = flags.remove("--local-config");
+    ensure!(
+        !create || file.is_none(),
+        "--local-config requires --tunnel"
+    );
+    let mut id = find_tunnel(&api, &selector, file.is_some())?;
     let creating = id.is_none();
     ensure!(create || !creating, "no live tunnel with that name");
     let collection = format!("accounts/{}/cfd_tunnel", api.account);
-    let before = if let Some(id) = &id {
+    let local = file
+        .map(|f| super::local::Local::read(Path::new(&f), id.as_deref().unwrap()))
+        .transpose()?;
+    let before = if let Some(l) = &local {
+        json!({"config":l.config})
+    } else if let Some(id) = &id {
         snapshot(&api, &format!("{collection}/{id}/configurations"))?
     } else {
         json!({"config":{"ingress":[{"service":"http_status:404"}]}})
@@ -130,6 +140,19 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut create_access = false;
     if !emails.is_empty() {
         let host = routes.hosts().next().unwrap();
+        if local.is_some() {
+            ensure!(
+                !config["ingress"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["hostname"]
+                        .as_str()
+                        .is_some_and(|h| h.eq_ignore_ascii_case(host))
+                        && r["originRequest"]["access"].is_null()),
+                "refusing to alter an existing local route"
+            );
+        }
         let rule = next["ingress"]
             .as_array_mut()
             .unwrap()
@@ -145,6 +168,17 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "invalid viewer origin settings"
         );
         create_access = super::access::configure(&api, host, emails, rule, dry)?;
+    }
+    let backup = if let Some(l) = &local {
+        l.save(&next, dry)?
+    } else {
+        None
+    };
+    if let Some(saved) = &backup {
+        eprintln!(
+            "Saved the previous cloudflared config at {}",
+            saved.display()
+        );
     }
     if !dry {
         if creating {
@@ -163,14 +197,16 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         let current = id.as_deref().context("missing tunnel ID")?;
         let path = format!("{collection}/{current}/configurations");
-        publish(&api, &path, &before, &next)?;
+        if local.is_none() {
+            publish(&api, &path, &before, &next)?;
+        }
         publish_dns(&api, &dns, current)?;
     }
     if json {
         println!(
             "{}",
             json!({"ok":true,"dry_run":dry,"tunnel_id":id,"create_tunnel":creating,
-            "create_access":create_access, "update_ingress":create_access || next!=*config,"create_dns":dns,"viewer":routes.base})
+            "backup":backup, "create_access":create_access, "update_ingress":create_access || next!=*config,"create_dns":dns,"viewer":routes.base})
         );
     } else {
         println!(
@@ -189,6 +225,14 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         );
     }
     if run_connector && !dry {
+        if let Some(l) = local {
+            return Err(command("cloudflared")
+                .args(["tunnel", "--config"])
+                .arg(l.path)
+                .arg("run")
+                .exec())
+            .context("starting the local cloudflared connector");
+        }
         let id = id.context("missing connector tunnel")?;
         let token = api.get(&format!("{collection}/{id}/token"))?;
         let token = token
@@ -203,13 +247,16 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             .exec())
         .context("starting cloudflared");
     }
+    if backup.is_some() && !json {
+        println!("Restart each connector using this local config to load the routes.");
+    }
     if creating && !dry && !json {
         println!("Start a connector on this host, or repeat setup with --run.");
     }
     Ok(())
 }
 
-fn find_tunnel(api: &Api, selector: &str) -> Result<Option<String>> {
+fn find_tunnel(api: &Api, selector: &str, local: bool) -> Result<Option<String>> {
     let path = format!("accounts/{}/cfd_tunnel", api.account);
     let meta = if tunnel_id(selector) {
         let id = selector.to_ascii_lowercase();
@@ -236,8 +283,9 @@ fn find_tunnel(api: &Api, selector: &str) -> Result<Option<String>> {
         meta
     };
     ensure!(
-        meta["deleted_at"].is_null() && meta["config_src"] == "cloudflare",
-        "expected a live remotely managed tunnel"
+        meta["deleted_at"].is_null()
+            && meta["config_src"] == if local { "local" } else { "cloudflare" },
+        "tunnel management mismatch, use --local-config only for locally managed tunnels"
     );
     let id = meta["id"]
         .as_str()
