@@ -17,7 +17,7 @@ mod service;
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
 const HELP: &str = "zipci runs [--before ID] [--config FILE] [--json]
-zipci logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
+zipci logs ID [--job NAME] [--follow | --page] [--offset N] [--config FILE] [--json]
 zipci show ID [--json]
 zipci results ID [--json]
 zipci artifact ID --path JOB/FILE --output NEW_FILE [--json]
@@ -314,11 +314,18 @@ fn display(run: &Value) -> Result<()> {
     Ok(())
 }
 
+#[derive(PartialEq)]
+enum LogMode {
+    Snapshot,
+    Page,
+    Follow,
+}
+
 fn logs(
     client: &Client,
     id: u64,
     job: &str,
-    follow: bool,
+    mode: LogMode,
     mut offset: u64,
     structured: bool,
 ) -> Result<()> {
@@ -346,7 +353,7 @@ fn logs(
             write!(out, "{safe}")?;
             out.flush()?;
         }
-        if done || (!follow && next == offset) {
+        if done || mode == LogMode::Page || (mode == LogMode::Snapshot && next == offset) {
             return Ok(());
         }
         if next == offset {
@@ -406,7 +413,7 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut failed = false;
     let mut repo = None;
     let (mut path, mut output) = (None, None);
-    let (mut id, mut job, mut follow, mut offset) = (None, None, false, None);
+    let (mut id, mut job, mut mode, mut offset) = (None, None, LogMode::Snapshot, None);
     let (mut config, mut before, mut structured, mut help) = (None, None, false, false);
     while let Some(arg) = args.next() {
         let mut next = || args.next().filter(|v| !v.starts_with('-') && !v.is_empty());
@@ -444,7 +451,8 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             "--offset" if action == "logs" && offset.is_none() => {
                 offset = Some(next().context("--offset requires N")?.parse::<u64>()?)
             }
-            "--follow" if action == "logs" && !follow => follow = true,
+            "--follow" if action == "logs" && mode == LogMode::Snapshot => mode = LogMode::Follow,
+            "--page" if action == "logs" && mode == LogMode::Snapshot => mode = LogMode::Page,
             "--failed" if action == "rerun" && !failed => failed = true,
             _ if !list && id.is_none() && !arg.starts_with('-') => id = Some(run_id(&arg)?),
             "--json" if !structured => structured = true,
@@ -506,7 +514,7 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             &client,
             id,
             job.as_deref().unwrap_or("@runner"),
-            follow,
+            mode,
             offset.unwrap_or_default(),
             structured,
         );

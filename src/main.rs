@@ -1498,7 +1498,7 @@ const HELP: &str = "ZipCI
   zipci runs                           List recent runs on a ZipCI service
   zipci show ID                        Inspect a run and its jobs as JSON
   zipci results ID                     List test results and artifacts as JSON
-  zipci logs ID [--job NAME] [--follow] Read remote logs
+  zipci logs ID [--job NAME] [--follow | --page] Read remote logs
   zipci rerun ID [--failed | --target JOB] Request another attempt
   zipci cancel ID                      Request cancellation
   zipci client setup --host SSH_ALIAS   Connect to an existing worker
@@ -1519,7 +1519,7 @@ const CLIENT_HELP: &str = "ZipCI client
   zipci client artifact ID --path JOB/FILE --output NEW_FILE [--repo ALIAS] [--config FILE] [--json]
   zipci client show ID [--repo ALIAS] [--config FILE] [--json]
   zipci client results ID [--repo ALIAS] [--config FILE] [--json]
-  zipci client logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
+  zipci client logs ID [--job NAME] [--follow | --page] [--offset N] [--config FILE] [--json]
   zipci client rerun ID [--failed | --target JOB] [--config FILE] [--json]
   zipci client cancel ID [--config FILE] [--json]
   zipci client doctor [--profile FILE] [--json]

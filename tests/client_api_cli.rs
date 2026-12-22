@@ -211,6 +211,38 @@ fn resumes_default_runner_logs_and_stops_when_caught_up() -> anyhow::Result<()> 
 }
 
 #[test]
+fn reads_exactly_one_log_page_and_preserves_the_resume_cursor() -> anyhow::Result<()> {
+    let text = get(
+        &[
+            "logs", "418", "--page", "--json", "--job", "test", "--offset", "9",
+        ],
+        vec![(
+            "/418/logs?job=test&offset=9",
+            r#"{"text":"more","offset":75,"done":false}"#,
+        )],
+    )?;
+    let page: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(page["offset"], 75);
+    assert_eq!(page["done"], false);
+    assert_eq!(page["text"], "more");
+    for args in [
+        ["--follow", "--page"],
+        ["--page", "--follow"],
+        ["--page", "--page"],
+    ] {
+        let (home, mut cmd) = client("https://ci.example.org")?;
+        let out = cmd
+            .env("PATH", home.path())
+            .args(["logs", "418"])
+            .args(args)
+            .output()?;
+        assert!(!out.status.success());
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("starting curl"));
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_bad_log_requests_without_sending_credentials() -> anyhow::Result<()> {
     let (home, mut cmd) = client("https://ci.example.org")?;
     let out = cmd
