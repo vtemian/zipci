@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZipCI · Self-hosted continuous integration</title>
+  <meta name="description" content="Build and test trusted projects on your own hardware. ZipCI reuses passing results and runs independent jobs in parallel in Firecracker microVMs.">
+  <link rel="stylesheet" href="/landing.css">
+</head>
+<body>
+  <header>
+    <nav class="frame" aria-label="Main">
+      <a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 28 25"><path fill="#ff581e" stroke="none" d="M6 2h22l-4 5H2zm8 7h8l-9 7H5zM4 18h21l-4 5H0z"/></svg>ZipCI</a>
+      <a href="#how-it-works">How it works</a>
+      <a href="#benchmark">Benchmark</a>
+      <a href="https://github.com/vtemian/zipci#readme">Docs</a>
+      <a class="button" href="/?signin=1">Open console <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+    </nav>
+  </header>
+  <main>
+    <section class="frame hero">
+      <div>
+        <p class="eyebrow">Self-hosted continuous integration</p>
+        <h1>Fast builds on<br>your hardware.</h1>
+        <p>ZipCI builds and tests each commit on servers you control. Reuse unchanged results and run the remaining jobs in parallel.</p>
+        <div class="actions">
+          <a class="button" href="#get-started">Get started <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+          <a href="https://github.com/vtemian/zipci">View on GitHub <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+        </div>
+      </div>
+      <img width="600" height="500" src="/stack.svg" alt="">
+    </section>
+    <section class="frame features" id="how-it-works" aria-label="How it works">
+      <div>
+        <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3v12m0 6a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm0 6c0 6-7 3-10 7"/></svg> Start with a push</h2>
+        <p>Connect a GitHub repository or start a run from the CLI. Define jobs and dependencies in a small TOML or YAML file.</p>
+      </div>
+      <div>
+        <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Reuse passing results</h2>
+        <p>Turn on caching for deterministic jobs. When the inputs match, ZipCI skips the job and reuses its last successful result.</p>
+      </div>
+      <div>
+        <h2><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg> Run jobs in parallel</h2>
+        <p>Each job that needs to run gets a fresh Firecracker microVM from a snapshot. Independent jobs run side by side.</p>
+      </div>
+    </section>
+    <section id="benchmark">
+      <div class="frame split">
+        <div>
+          <p class="eyebrow">Benchmark</p>
+          <h2>What happens when one file changes?</h2>
+          <p>We changed <code>codec.py</code> in a pipeline with two Python test suites. ZipCI reran the codec tests and reused the result for the records tests.</p>
+          <a href="https://github.com/vtemian/zipci/blob/main/docs/matched.md">Read the benchmark <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+        </div>
+        <fieldset>
+          <legend class="hidden">Compare benchmark runs</legend>
+          <div class="switch">
+            <label><input class="hidden" name="phase" type="radio" id="cold">First run</label>
+            <label><input class="hidden" name="phase" type="radio" id="edit" checked>One file changed</label>
+            <label><input class="hidden" name="phase" type="radio" id="warm">Run again</label>
+          </div>
+          <div aria-live="polite" aria-atomic="true">
+            <p>Median run time
+              <strong class="cold">2.09 s</strong>
+              <strong class="edit">1.50 s</strong>
+              <strong class="warm">9.2 ms</strong>
+            </p>
+            <p><code>codec.py</code>
+              <span class="cold edit ran"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg> Ran</span>
+              <span class="warm"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Cached</span>
+            </p>
+            <p><code>records.py</code>
+              <span class="cold ran"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg> Ran</span>
+              <span class="edit warm"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Cached</span>
+            </p>
+          </div>
+          <small>Three local CLI trials on a prepared Ubuntu worker. Setup and fetch excluded.</small>
+        </fieldset>
+      </div>
+    </section>
+    <section class="frame split" id="get-started">
+      <div>
+        <p class="eyebrow">Get started</p>
+        <h2>Preview your pipeline.</h2>
+        <p>Install the CLI on macOS and preview a trusted Git repository locally. To run jobs, connect an x86-64 Ubuntu worker with KVM.</p>
+        <a href="https://github.com/vtemian/zipci/blob/main/docs/install.md">Installation guide <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+      </div>
+      <div class="terminal">
+        <p><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM7 9l3 3-3 3m6 0h4"/></svg> From your repository</p>
+        <code>brew install vtemian/tap/zipci</code>
+        <code>zipci client onboard --dry-run --json</code>
+      </div>
+    </section>
+  </main>
+  <footer class="frame">
+    <a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 28 25"><path fill="#ff581e" stroke="none" d="M6 2h22l-4 5H2zm8 7h8l-9 7H5zM4 18h21l-4 5H0z"/></svg>ZipCI</a>
+    <a href="https://github.com/vtemian/zipci/blob/main/LICENSE">MIT License</a>
+    <a href="https://github.com/vtemian/zipci#readme">Documentation</a>
+    <a href="https://github.com/vtemian/zipci">GitHub</a>
+    <a href="/?signin=1">Open console <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+  </footer>
+</body>
+</html>
