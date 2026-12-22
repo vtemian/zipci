@@ -1,97 +1,134 @@
-import {catalog, compare} from "/checks.mjs";
+import {createPipeline} from "/pipeline.mjs";
 
 const demo = document.querySelector(".playground");
 const launcher = demo.querySelector(".launcher");
+const build = demo.querySelector(".build");
 const run = demo.querySelector(".run");
-const tabs = demo.querySelectorAll(".tabs [aria-controls]");
-const [en, es] = demo.querySelectorAll("textarea");
 const toggle = demo.querySelector(".toggle");
+const reset = demo.querySelector(".reset");
 const result = demo.querySelector("#result");
-const jobs = demo.querySelectorAll(".jobs b");
-const cache = new Map();
-let number = 0;
+const download = demo.querySelector("[download]");
+const jobs = [...demo.querySelectorAll("[data-job]")];
+const runner = createPipeline();
+const command = result.textContent;
+const edit = demo.querySelector(".edit-source");
+const source = demo.querySelector("#source");
+const graph = demo.querySelector(".graph");
+const markdown = demo.querySelector("#markdown");
+const theme = demo.querySelector("#theme");
+const tabs = source.querySelectorAll("button");
 let original;
+let number = 0;
+let summary = command;
 
-function select(tab) {
-  for (const button of tabs) {
-    button.setAttribute("aria-pressed", String(button === tab));
-    document.getElementById(button.getAttribute("aria-controls")).hidden = button !== tab;
+function clearBuild() {
+  if (download.hasAttribute("href")) URL.revokeObjectURL(download.href);
+  download.removeAttribute("href");
+  download.hidden = true;
+  delete launcher.dataset.run;
+  for (const job of jobs) {
+    delete job.dataset.state;
+    delete job.dataset.log;
+    job.querySelector("span").textContent = job.dataset.initial;
+    job.setAttribute("aria-pressed", "false");
+  }
+  summary = result.textContent = command;
+}
+
+for (const job of jobs) {
+  const name = job.dataset.job;
+  job.dataset.initial = job.querySelector("span").textContent;
+  job.onclick = () => {
+    const active = job.getAttribute("aria-pressed") !== "true";
+    jobs.forEach(other => other.setAttribute("aria-pressed", String(active && job === other)));
+    result.textContent = active ? job.dataset.log || "node run.mjs " + name : summary;
+  };
+}
+
+function selectFile(selected) {
+  for (const tab of tabs) {
+    tab.setAttribute("aria-pressed", String(selected === tab));
+    document.getElementById(tab.getAttribute("aria-controls")).hidden = selected !== tab;
   }
 }
-tabs.forEach(tab => tab.onclick = () => select(tab));
+tabs.forEach(tab => tab.onclick = () => selectFile(tab));
 
-function state(job, text) {
-  job.className = text;
-  job.textContent = text;
+function showSource(open) {
+  graph.hidden = open;
+  source.hidden = !open;
+  edit.setAttribute("aria-expanded", String(open));
+  edit.querySelector("span").textContent = open ? "Pipeline" : "Edit source";
 }
+edit.onclick = () => showSource(source.hidden);
 
-function edited() {
-  for (const job of jobs) state(job, "Ready");
-  delete launcher.dataset.run;
-  result.className = "";
-  result.textContent = "";
-  toggle.textContent = original === undefined ? "Break a test" : "Undo break";
-}
-
-en.oninput = edited;
-es.oninput = () => {
+function clearFault() {
   original = undefined;
-  edited();
+  toggle.textContent = "Break test";
+}
+source.oninput = event => {
+  if (event.target === markdown) clearFault();
+  clearBuild();
 };
 
-toggle.onclick = () => {
-  select(tabs[1]);
-  if (original === undefined) {
-    original = es.value;
-    es.value = es.value.includes("{name}") ? es.value.replace("{name}", "") : es.value + "!";
-  } else {
-    es.value = original;
-    original = undefined;
+async function execute() {
+  if (run.disabled) return;
+  showSource(false);
+  clearBuild();
+  run.disabled = toggle.disabled = edit.disabled = reset.disabled = true;
+  build.setAttribute("aria-busy", "true");
+  let failure;
+  let hits = 0;
+  const artifact = await runner.run(markdown.value, theme.value, async (name, state, value) => {
+    const job = jobs.find(button => button.dataset.job === name);
+    job.dataset.state = job.querySelector("span").textContent = state;
+    if (state === "Cached") hits++;
+    if (state === "Failed") failure = value;
+    const output = {html: "page.html", css: "style.css", test: "2 assertions", bundle: "index.html"};
+    const log = state === "Failed" ? value : name + " · " + state + (value ? " · " + output[name] : "");
+    job.dataset.log = log;
+    summary = failure || log;
+    const selected = graph.querySelector('[aria-pressed="true"]');
+    if (!selected || selected === job) result.textContent = selected ? log : summary;
+    // Leave time to see the dependencies light up, without presenting animation time as build time.
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const ms = state === "Running" ? (name === "html" ? 640 : 460) : state === "Cached" ? 120 : 0;
+      if (ms) await new Promise(resolve => setTimeout(resolve, ms));
+    }
+  });
+  if (artifact) {
+    download.href = URL.createObjectURL(new Blob([artifact], {type: "text/html"}));
+    download.hidden = false;
   }
-  edited();
+  summary = "#" + ++number + " · " + (failure || `Build passed · ${hits}/4 cached`);
+  if (!graph.querySelector('[aria-pressed="true"]')) result.textContent = summary;
+  replay(launcher, failure ? "error" : hits === jobs.length ? "cached" : "fresh");
+  build.setAttribute("aria-busy", "false");
+  run.disabled = toggle.disabled = edit.disabled = reset.disabled = false;
+}
+
+run.onclick = execute;
+toggle.onclick = () => {
+  if (original === undefined) {
+    original = markdown.value;
+    markdown.value = original.replace(/^# +/gm, "");
+    toggle.textContent = "Fix & rerun";
+    selectFile(tabs[0]);
+  } else {
+    markdown.value = original;
+    clearFault();
+  }
   execute();
 };
-
-demo.querySelector(".reset").onclick = () => {
-  cache.clear();
+reset.onclick = () => {
+  runner.reset();
   number = 0;
-  original = undefined;
-  en.value = en.defaultValue;
-  es.value = es.defaultValue;
-  select(tabs[0]);
-  edited();
+  markdown.value = markdown.defaultValue;
+  theme.value = theme.defaultValue;
+  selectFile(tabs[0]);
+  clearFault();
+  showSource(false);
+  clearBuild();
 };
-
-function execute() {
-  const errors = [];
-  function check(index, inputs, action) {
-    const key = JSON.stringify([index, ...inputs]);
-    if (cache.has(key)) {
-      state(jobs[index], "Cached");
-      return cache.get(key);
-    }
-    try {
-      const value = action();
-      if (cache.size >= 60) cache.delete(cache.keys().next().value);
-      cache.set(key, value);
-      state(jobs[index], "Passed");
-      return value;
-    } catch (error) {
-      state(jobs[index], "Failed");
-      errors.push((["en.json · ", "es.json · ", ""][index] + error.message).slice(0, 144));
-    }
-  }
-
-  const english = check(0, [en.value], () => catalog(en.value));
-  const spanish = check(1, [es.value], () => catalog(es.value));
-  if (english && spanish) check(2, [en.value, es.value], () => compare(english, spanish));
-  else state(jobs[2], "Skipped");
-  const hits = [...jobs].filter(job => job.className === "Cached").length;
-  result.className = errors.length ? "error" : "";
-  result.textContent = `#${++number} · ` + (errors.join(" ") || `${3 - hits} passed · ${hits} cached`);
-  const outcome = errors.length ? "error" : hits === jobs.length ? "cached" : "fresh";
-  replay(launcher, outcome);
-}
 
 demo.onkeydown = event => {
   if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
@@ -113,7 +150,6 @@ machine.onpointermove = event => {
   const shift = (event.clientX - box.left) / box.width - 0.5;
   machine.style.setProperty("--shift", shift * 42 + "px");
 };
-run.onclick = execute;
 demo.hidden = false;
 
 // Local CLI wall times in milliseconds, in trial order from docs/matched.md.

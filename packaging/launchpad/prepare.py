@@ -22,7 +22,8 @@ CRATES = "registry+https://github.com/rust-lang/crates.io-index"
 SOURCES = ("Cargo.toml", "Cargo.lock", "LICENSE", "zipci.toml", "src", "tests", "scripts",
            "examples/shared-fixtures/zipci.toml", "skills/zipci/SKILL.md")
 WEB = ("web/index.html", "web/app.js", "web/app.css", "web/landing.html", "web/landing.js",
-       "web/landing.css", "web/stack.svg", "examples/translations/checks.mjs")
+       "web/landing.css", "web/stack.svg", "examples/translations/checks.mjs",
+       "examples/build-demo/build.mjs", "examples/build-demo/pipeline.mjs")
 CONFIG = """[source.crates-io]
 replace-with = "vendored"
 

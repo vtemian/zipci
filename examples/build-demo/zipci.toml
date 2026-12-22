@@ -1,0 +1,21 @@
+[jobs.html]
+command = "node examples/build-demo/run.mjs html"
+inputs = ["examples/build-demo/build.mjs", "examples/build-demo/run.mjs", "examples/build-demo/index.md"]
+cache = true
+
+[jobs.css]
+command = "node examples/build-demo/run.mjs css"
+inputs = ["examples/build-demo/build.mjs", "examples/build-demo/run.mjs", "examples/build-demo/theme.css"]
+cache = true
+
+[jobs.test]
+needs = ["html", "css"]
+command = "node examples/build-demo/run.mjs test"
+inputs = ["examples/build-demo/build.mjs", "examples/build-demo/run.mjs"]
+cache = true
+
+[jobs.bundle]
+needs = ["test"]
+command = "node examples/build-demo/run.mjs bundle"
+inputs = ["examples/build-demo/build.mjs", "examples/build-demo/run.mjs"]
+cache = true

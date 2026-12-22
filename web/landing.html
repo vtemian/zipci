@@ -39,33 +39,52 @@
             <use class="lid" href="/stack.svg#lid"/>
           </svg>
         </div>
-        <div class="editor">
-          <div class="tabs">
-            <button aria-pressed="true" aria-controls="en">en.json</button>
-            <button aria-pressed="false" aria-controls="es">es.json</button>
-            <button class="toggle">Break a test</button>
-            <button class="reset" title="Reset demo" aria-label="Reset demo"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6"/></svg></button>
+        <div class="build" aria-label="Site build demo" role="group">
+          <div class="build-head">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3v12m0 6a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm0 6c0 6-7 3-10 7"/></svg> main
+            <a href="https://github.com/vtemian/zipci/blob/main/examples/build-demo/zipci.toml">zipci.toml <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+            <button class="edit-source" aria-expanded="false" aria-controls="source"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-14-4 16"/></svg><span>Edit source</span></button>
+            <button class="reset" title="Reset build" aria-label="Reset build"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6"/></svg></button>
           </div>
-          <textarea id="en" aria-label="Edit en.json" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="4096">{
-  "hello": "Hello, {name}!",
-  "save": "Save changes",
-  "cancel": "Cancel"
+          <div id="source" hidden>
+            <button aria-pressed="true" aria-controls="markdown">index.md</button>
+            <button aria-pressed="false" aria-controls="theme">theme.css</button>
+            <textarea id="markdown" aria-label="Edit index.md" spellcheck="false" maxlength="4096"># Orbit
+Build status for the crew.
+## Systems online
+All services are operational.</textarea>
+            <textarea id="theme" aria-label="Edit theme.css" spellcheck="false" maxlength="4096" hidden>:root {
+  --accent: #ff581e;
 }</textarea>
-          <textarea id="es" aria-label="Edit es.json" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="4096" hidden>{
-  "hello": "¡Hola, {name}!",
-  "save": "Guardar cambios",
-  "cancel": "Cancelar"
-}</textarea>
+          </div>
+          <div class="graph">
+            <button data-job="html" aria-pressed="false">
+              <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-14-4 16"/></svg> Build HTML</strong>
+              <span>Ready</span>
+            </button>
+            <button data-job="css" aria-pressed="false">
+              <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 13l10 5 10-5M2 17l10 5 10-5"/></svg> Build CSS</strong>
+              <span>Ready</span>
+            </button>
+            <svg class="merge" aria-hidden="true" viewBox="0 0 74 92" preserveAspectRatio="none">
+              <path d="M0 1H16Q36 1 36 21V26Q36 46 56 46H74M0 91H16Q36 91 36 71V66Q36 46 56 46"/>
+            </svg>
+            <button data-job="test" aria-pressed="false">
+              <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 3h6m-5 0v7L4 19q-1 2 2 2h12q3 0 2-2l-6-9V3M8 14h8"/></svg> Test</strong>
+              <span>Waiting</span>
+            </button>
+            <div class="edge"></div>
+            <button data-job="bundle" aria-pressed="false">
+              <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7l9-5 9 5v10l-9 5-9-5zM3 7l9 5 9-5M12 12v10m-5-17 9 5"/></svg> Bundle</strong>
+              <span>Waiting</span>
+            </button>
+          </div>
+          <div class="log"><output id="result">zipci client run --jobs 2</output></div>
           <div class="run-bar">
-            <button class="run" aria-keyshortcuts="Meta+Enter Control+Enter" title="Run checks (⌘ or Ctrl + Enter)" aria-controls="result"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg> Run checks</button>
-            <a href="https://github.com/vtemian/zipci/tree/main/examples/translations">View pipeline <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+            <button class="run" aria-keyshortcuts="Meta+Enter Control+Enter" title="Run build (⌘ or Ctrl + Enter)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg> Run build</button>
+            <button class="toggle">Break test</button>
+            <a download="index.html" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 20h16"/></svg> index.html</a>
           </div>
-          <div class="jobs">
-            <span>English <b class="Ready">Ready</b></span>
-            <span>Spanish <b class="Ready">Ready</b></span>
-            <span>Keys &amp; variables <b class="Ready">Ready</b></span>
-          </div>
-          <p role="status" id="result"></p>
         </div>
       </div>
       <noscript><img width="600" height="500" src="/stack.svg" alt=""></noscript>
