@@ -283,9 +283,18 @@
     } else if (scenario === "detail") {
       const choose = name => [...document.querySelectorAll(".job")].find(n => n.querySelector("strong").textContent === name).click();
       check($(".pane h2").textContent === "unit" && $(".reason").textContent === "Input files changed · Dependency outputs changed", "cache reasons");
+      const failures = $(".jobs .failures");
+      check(failures.textContent === "1 failed" && $(".jobs h2").textContent === "3 jobs" &&
+        $(".jobs").textContent.includes("1 cached"), "count pipeline jobs only");
+      failures.click();
+      check(document.querySelectorAll(".job:not([hidden])").length === 1 &&
+        !$(".job[aria-pressed=true]").hidden && $(".diagnostics").hidden, "isolate failures");
       await until(() => $(".line.error"));
       check($(".line.error").textContent.includes("guest exited with 1"), "guest exit marker");
       check($(".number").textContent === "1" && $(".log-foot .row").hidden, "short failure uses one page");
+      $(".needs button").click();
+      check(failures.getAttribute("aria-pressed") === "false" && $(".pane h2").textContent === "build" &&
+        !$(".diagnostics").hidden, "reveal a dependency outside the failed jobs");
       choose("release");
       check($(".reason").textContent === "Dependency failed", "blocked");
       $(".needs button").click();
@@ -391,6 +400,11 @@
       const error = $(".line.error").getBoundingClientRect();
       const log = $(".output").getBoundingClientRect();
       check(error.top >= log.top && error.bottom <= log.bottom && scrollY === 0, "wrapped error in log viewport");
+      $(".log").style.marginTop = innerHeight + "px";
+      $(".jump").click();
+      check($(".line.error").getBoundingClientRect().bottom <= innerHeight + 1, "jump reveals error on a short screen");
+      $(".log").style.marginTop = "";
+      window.scrollTo(0, 0);
       $(".output").style.width = "240px";
       window.dispatchEvent(new Event("resize"));
       const wrapped = $(".line.error").getBoundingClientRect();

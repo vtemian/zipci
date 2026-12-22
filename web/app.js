@@ -41,6 +41,7 @@ const paths = {
   refresh: "M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6",
   runs: "M3 12a9 9 0 1 1 18 0 9 9 0 0 1-18 0ZM10 8l6 4-6 4z",
   plus: "M5 12h14M12 5v14",
+  filter: "M3 6h18M6 12h12m-9 6h6",
   next: "m9 6 6 6-6 6",
   layers: "m12 3 10 5-10 5L2 8zM2 13l10 5 10-5M2 17l10 5 10-5",
   jobs: "M3 4h18v16H3zM7 9l3 3-3 3m6 0h4",
@@ -408,8 +409,7 @@ function showRun(repo, id) {
   const actions = el("div", {class: "row actions"});
   const meta = el("div");
   const content = el("div");
-  const crumb = el("div", {class: "row muted crumb"},
-    el("a", {href: historyPath(repo.alias)}, "Runs"), icon("next"),
+  const identity = el("div", {class: "row muted run-id"},
     el("span", {class: "mono"}, "Run #" + id), status);
   const view = ["tests", "artifacts"].includes(query.get("view")) ? query.get("view") : "jobs";
   const tabs = el("div", {role: "navigation", "aria-label": "Run sections", class: "tabs"});
@@ -418,8 +418,7 @@ function showRun(repo, id) {
     tabs.append(el("a", {href, "aria-current": section === view ? "page" : null},
       icon(section), section[0].toUpperCase() + section.slice(1)));
   }
-  main.replaceChildren(crumb,
-    el("div", {class: "row spread heading"}, title, actions), meta, tabs, content);
+  main.replaceChildren(el("div", {class: "run-head"}, identity, title, actions), meta, tabs, content);
   const updateJobs = view === "jobs" ? jobsPanel(repo, id, content) : null;
   let phase, pending = false, timer, version = 0;
   signal.addEventListener("abort", () => clearTimeout(timer));
@@ -461,7 +460,9 @@ function showRun(repo, id) {
         } else if (!live(phase)) {
           actions.append(button("Rerun all", () => act("Rerun all jobs", "rerun", false)));
           if (run.jobs.some(j => j.status === "failed")) {
-            actions.append(button("Retry failed", () => act("Retry failed jobs", "rerun", true), "primary"));
+            const retry = button("Retry failed", () => act("Retry failed jobs", "rerun", true), "primary");
+            retry.prepend(icon("refresh"));
+            actions.append(retry);
           }
         }
       }
@@ -526,13 +527,18 @@ function jobReason(job) {
 
 // Reflow can hide the selection on rotation. Stop tracking if the reader
 // has scrolled away, and never move the surrounding page.
-function keepInView(viewport, signal, align) {
+function keepInView(viewport, signal, failure = false) {
   let target, top;
   function reveal() {
     const area = viewport.getBoundingClientRect();
     const bounds = target.getBoundingClientRect();
-    if (align != null || bounds.top < area.top || bounds.bottom > area.bottom) {
-      viewport.scrollTop += bounds.top - area.top - Math.max(0, area.height - bounds.height) * (align ?? 0.5);
+    if (failure || bounds.top < area.top || bounds.bottom > area.bottom) {
+      // On phones the job list sits above the log. Leave a line of context
+      // when space is tight, and show more on larger screens.
+      const room = Math.max(0, area.height - bounds.height);
+      const context = Math.max(24, innerHeight - area.top - bounds.height - 16);
+      const offset = failure ? Math.min(room / 4, context) : room < 2 * bounds.height ? 0 : room / 2;
+      viewport.scrollTop += bounds.top - area.top - offset;
     }
     top = viewport.scrollTop;
   }
@@ -551,11 +557,15 @@ function keepInView(viewport, signal, align) {
 function jobsPanel(repo, id, host) {
   const jobs = el("div", {class: "job-list"});
   const revealJob = keepInView(jobs, session.signal);
-  const count = el("span", {class: "muted"});
-  const search = el("input", {type: "search", placeholder: "Find a job or status", "aria-label": "Find a job or status"});
+  const count = el("h2");
+  const cached = el("span", {class: "muted"});
+  const failedCount = el("span");
+  const failures = el("button", {type: "button", class: "failures", "aria-pressed": "false",
+    title: "Show only failed jobs"}, icon("filter"), failedCount);
+  const search = el("input", {type: "search", placeholder: "Find a job", "aria-label": "Find a job or status"});
   const empty = el("p", {class: "muted", role: "status"});
   const sidebar = el("section", {class: "jobs", "aria-label": "Jobs"},
-    el("div", {class: "row spread"}, el("h2", {}, "Jobs"), count), searchField(search), empty, jobs);
+    el("div", {class: "row"}, count, cached, failures), searchField(search), empty, jobs);
   const heading = el("div", {class: "job-heading"});
   const log = el("div", {class: "log"});
   const pane = el("section", {class: "pane", "aria-label": "Job details"}, heading, log);
@@ -572,19 +582,31 @@ function jobsPanel(repo, id, host) {
   const controls = new Map();
   function filter() {
     const term = search.value.trim().toLowerCase();
+    const failedOnly = failures.getAttribute("aria-pressed") === "true";
     let any = false;
-    for (const node of controls.values()) {
-      node.hidden = !node.textContent.toLowerCase().includes(term);
+    for (const job of all) {
+      const node = controls.get(job.name);
+      node.hidden = (failedOnly && job.status !== "failed") || !node.textContent.toLowerCase().includes(term);
       if (!node.hidden) any = true;
     }
     empty.textContent = any ? "" : "No matching jobs.";
   }
-  search.oninput = filter;
+  function applyFilters() {
+    filter();
+    const current = controls.get(visible);
+    if (current && !current.hidden) revealJob(current);
+  }
+  failures.onclick = () => {
+    failures.setAttribute("aria-pressed", String(failures.getAttribute("aria-pressed") !== "true"));
+    applyFilters();
+  };
+  search.oninput = applyFilters;
   function select(name) {
     selected = name;
     const target = controls.get(name);
     if (target.hidden) {
       search.value = "";
+      failures.setAttribute("aria-pressed", "false");
       filter();
     }
     history.replaceState(null, "", jobPath(repo, id, name));
@@ -637,10 +659,16 @@ function jobsPanel(repo, id, host) {
     const runner = {name: "@runner", status: run.phase};
     all = [...run.jobs, runner];
     sidebar.hidden = !run.jobs.length;
-    count.textContent = run.jobs.length + " total · " + run.jobs.filter(j => j.status === "cached").length + " cached";
+    count.textContent = run.jobs.length + (run.jobs.length === 1 ? " job" : " jobs");
+    const hits = run.jobs.filter(j => j.status === "cached").length;
+    cached.textContent = hits ? hits + " cached" : "";
+    const failed = run.jobs.filter(j => j.status === "failed").length;
+    failures.hidden = !failed;
+    if (!failed) failures.setAttribute("aria-pressed", "false");
+    failedCount.textContent = failed + " failed";
     for (const job of all) {
       if (!controls.has(job.name)) {
-        const node = button("", () => select(job.name), "job");
+        const node = button("", () => select(job.name), job === runner ? "job diagnostics" : "job");
         jobs.insertBefore(node, controls.get("@runner") || null);
         controls.set(job.name, node);
       }
@@ -649,7 +677,7 @@ function jobsPanel(repo, id, host) {
       const key = JSON.stringify([job.status, job.elapsed_ms]);
       if (node.dataset.summary !== key) {
         node.dataset.summary = key;
-        node.replaceChildren(el("strong", {}, label), badge(job.status),
+        node.replaceChildren(el("strong", {}, label), job === runner ? icon("worker") : badge(job.status),
           job.elapsed_ms != null ? el("span", {class: "duration"}, duration(job.elapsed_ms)) : "");
       }
     }
@@ -698,7 +726,7 @@ function logPart(host, path, name, index, part, previous, advance, following) {
   parts.hidden = !index && !part.length;
   next.hidden = true;
   const viewport = el("div", {class: "output", role: "region", "aria-label": "Log output", tabindex: "0"});
-  const revealFailure = keepInView(viewport, request.signal, 0.25);
+  const revealFailure = keepInView(viewport, request.signal, true);
   const state = el("span", {role: "status", class: "muted"}, "Loading log…");
   const count = el("span", {class: "muted"});
   const earlier = button("Earlier", () => page(-1));
@@ -706,6 +734,7 @@ function logPart(host, path, name, index, part, previous, advance, following) {
   const jump = button("Jump to error", () => {
     search.value = "";
     render(errorLine);
+    viewport.querySelector(".line.error")?.scrollIntoView({block: "nearest"});
   }, "jump");
   jump.prepend(icon("jump"));
   const follow = button("Follow", () => {

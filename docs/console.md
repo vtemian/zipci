@@ -40,7 +40,9 @@ the runs page. Setup opens automatically when the account has no repositories.
    Select a bar to open the run or use the arrow keys and Enter.
 2. Open a run. The **Jobs** view prefers a failed job if one exists. Select
    a job to update the URL and share a link to it with a teammate who has
-   access. Search jobs by name or status, including **Blocked** or **Cached**.
+   access. Select the failed count to show only failed jobs, or select it
+   again to see all jobs. Search by name or status, including **Blocked** or
+   **Cached**. The counts exclude **Runner diagnostics**.
 3. For a blocked job, follow its dependencies to see what stopped the run.
    For a cached job, follow the source run link when available. If no job
    started, check **Runner diagnostics**.

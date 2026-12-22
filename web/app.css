@@ -181,7 +181,7 @@ time, .duration { font-variant-numeric: tabular-nums }
   display: inline-flex; gap: 7px; justify-self: start; color: var(--muted);
   font-size: 13px; font-weight: 530; line-height: 1.4; flex-wrap: nowrap;
 }
-.run .badge, .crumb .badge, .job-summary .badge {
+.run .badge, .run-id .badge, .job-summary .badge {
   gap: 6px; padding: 4px 10px 4px 8px; border-radius: 16px;
   background: color-mix(in srgb, currentColor 9%, var(--panel));
 }
@@ -201,88 +201,108 @@ time, .duration { font-variant-numeric: tabular-nums }
 
 h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
 .heading { margin: 14px 0 8px; align-items: flex-start }
-.heading h1 { flex: 1 1 320px }
 .cancel, [data-state=failed] { color: var(--danger) }
 [data-state=passed] { color: var(--action) }
 [data-state=cached] { color: var(--link) }
-.crumb { gap: 8px; font-size: 13px }
-.crumb a { color: inherit; text-decoration: none }
-.crumb a:hover { color: var(--link); text-decoration: underline }
-.crumb .icon-next { width: 13px }
-.crumb [role=status] { display: flex; padding-left: 12px; margin-left: 4px; border-left: 1px solid var(--border) }
-.crumb + .heading { margin-top: 10px }
-.crumb + .heading h1 { font-size: clamp(21px, 2.2vw, 26px) }
+.run-head { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 10px 20px }
+.run-id { grid-column: 1 / -1; gap: 12px }
+.run-id [role=status] { display: flex }
+.run-head h1 { font-size: clamp(21px, 2.2vw, 26px); letter-spacing: -.032em }
+.actions:empty { display: none }
 .refs > span { display: inline-flex; gap: 5px; align-items: center }
 .tabs { margin-top: 16px; display: flex; gap: 24px; border-bottom: 1px solid var(--border) }
 .tabs a {
   display: inline-flex; gap: 7px; align-items: center; padding: 11px 1px;
-  color: var(--muted); font-weight: 520; font-size: 13px; text-decoration: none;
+  color: var(--muted); font-weight: 500; text-decoration: none;
 }
 .tabs a:hover, .tabs a[aria-current] { color: var(--ink) }
-.tabs a[aria-current] { box-shadow: inset 0 -2px var(--accent) }
-.workspace { display: grid; grid-template-columns: clamp(236px, 22vw, 316px) minmax(0, 1fr) }
-.jobs { border-right: 1px solid var(--border); padding: 20px 20px 0 0; min-width: 0 }
-.jobs h2 { font-size: 15px; font-weight: 600 }
-.jobs .muted, .job .duration { font-size: 12px }
+.tabs a[aria-current] { box-shadow: inset 0 -2px var(--accent); font-weight: 600 }
+.workspace { display: grid; grid-template-columns: clamp(256px, 25%, 300px) minmax(0, 1fr) }
+.jobs { border-right: 1px solid var(--rule); padding: 22px 20px 0 0; min-width: 0 }
+.jobs h2 { font-size: 16px; font-weight: 600 }
+.jobs .muted { font-size: 13px }
+.jobs .muted:empty { display: none }
+.failures { margin-left: auto; font-size: 13px; min-height: 32px; padding: 4px 9px }
+.failures[aria-pressed=true] { border-color: currentColor; color: var(--danger); background: var(--soft) }
 .jobs .search { margin: 12px 0 }
 .job-list { display: grid; gap: 2px; max-height: 65vh; overflow-y: auto; overscroll-behavior: contain }
 .job {
   width: 100%; text-align: left; background: transparent; border: 0;
   display: grid; grid-template-columns: 16px minmax(0,1fr) auto; gap: 9px; padding: 8px 10px;
 }
-.job strong { grid-column: 2; font-weight: 500; font-size: 13px; line-height: 1.4 }
-.job .badge { grid-row: 1; grid-column: 1 }
+.job strong { grid-column: 2; font-weight: 500; line-height: 1.4 }
+.job .badge, .diagnostics .icon { grid-row: 1; grid-column: 1 }
+.diagnostics { color: var(--muted); margin-top: 6px; border-top: 1px solid var(--rule); border-radius: 0 }
 .job .badge span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%) }
-.job .duration { color: var(--muted); font: 11px var(--mono) }
+.job .duration { color: var(--muted); font: 12px var(--mono) }
 .job:focus-visible { outline-offset: -2px }
-.job[aria-pressed=true] { background: var(--soft); box-shadow: inset 2px 0 var(--accent) }
+.job[aria-pressed=true] { background: var(--soft); box-shadow: inset 3px 0 var(--accent) }
 .job[aria-pressed=true] strong { font-weight: 630 }
-.pane { padding: 20px 0 0 24px; min-width: 0 }
+.pane { padding: 22px 0 0 24px; min-width: 0 }
 .jobs[hidden] + .pane { grid-column: 1 / -1; padding-left: 0 }
-.job-heading { display: flex; gap: 4px 16px; align-items: center; flex-wrap: wrap; font-size: 12px; color: var(--muted) }
-.job-summary { width: 100%; margin-bottom: 2px }
-.job-summary h2 { color: var(--ink); font-size: 17px; font-weight: 620 }
+.job-heading { display: flex; gap: 4px 10px; align-items: center; flex-wrap: wrap; color: var(--muted) }
+.job-summary { width: 100%; min-height: 32px; font-size: 13px }
+.job-summary h2 { color: var(--ink); font-size: 18px; font-weight: 600 }
 .job-summary .badge { margin-right: auto }
 .job-summary .worker { display: inline-flex; align-items: center; gap: 6px }
 .job-summary .duration { font-family: var(--mono) }
 .needs { gap: 6px }
+.reason + .needs::before { content: "·"; margin-right: 4px }
 .link { font: inherit; color: var(--link); min-height: 24px; border: 0; background: none; padding: 0 }
 .link:hover { text-decoration: underline }
 @media (max-width: 790px) {
+  .run-head { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px }
+  .run-head h1 { order: 1; width: 100% }
+  .actions { gap: 6px }
+  .actions button { font-size: 13px; padding-inline: 8px }
   .workspace { grid-template-columns: 100% }
-  .jobs { padding: 12px 0; border: none; border-bottom: 1px solid var(--border) }
+  .jobs { padding: 10px 0; border: none; border-bottom: 1px solid var(--rule) }
   .jobs .search { margin: 8px 0 }
   .job-list { grid-template-columns: repeat(auto-fit, minmax(min(224px,100%),1fr)); max-height: 116px }
   .pane { padding: 14px 0 0 }
-  .tabs { margin-top: 10px; gap: 18px }
-  .job-summary { gap: 4px 10px }
-  .job-heading { gap: 2px 10px }
+  .tabs { margin-top: 6px; gap: 18px }
+  .job-summary { gap: 4px 8px; font-size: 12px }
+  .job-heading { gap: 2px 10px; font-size: 13px }
+  .reason + .needs::before { display: none }
+}
+@media (max-width: 790px) and (max-height: 740px) {
+  .jobs { display: grid; grid-template-columns: auto 1fr auto; column-gap: 8px; align-items: center }
+  .jobs > .row { display: contents }
+  .jobs h2, .jobs > .row .muted { grid-column: 1; line-height: 1.25 }
+  .jobs .search { grid-area: 1 / 2 / 3 / 3; margin: 0 }
+  .failures { grid-area: 1 / 3 / 3 / 4 }
+  .job-list, .jobs p { grid-column: 1 / -1; margin-top: 6px }
+  .job-list { max-height: 74px }
+}
+@media (max-width: 390px) {
+  .run-id { gap: 6px; font-size: 13px }
+  .actions .icon { display: none }
 }
 
 .log {
-  --terminal: #17191b; --output: #e1e2e4; --gutter: #90949a; --divider: #35383a;
-  margin-top: 14px; border: 1px solid var(--border); border-radius: 8px; overflow: clip;
+  --terminal: #161d26; --output: #e3e9f0; --gutter: #93a3b5; --divider: #35404d;
+  margin-top: 14px; border: 1px solid var(--rule); border-radius: 10px; overflow: clip;
 }
 @media (prefers-color-scheme: dark) {
-  .log { --terminal: #101112; --divider: #2a2c2d }
+  .log { --terminal: #0d1117; --divider: #303943 }
 }
 .log-parts { font-size: 13px; padding: 8px 12px }
-.log button { min-height: 30px; padding: 4px 8px; font-size: 12px }
+.log button { min-height: 32px; padding: 4px 9px; font-size: 13px }
 .log-tools {
   background: var(--terminal); color: var(--output); border-bottom: 1px solid var(--divider);
-  padding: 8px 12px; color-scheme: dark; gap: 8px;
+  padding: 9px 14px; color-scheme: dark; gap: 8px;
 }
 .log-tools .search { flex: 1 1 130px }
 .log-tools .icon { color: var(--gutter); left: 3px }
 .log-tools input { border: none; background: transparent; padding-left: 26px; min-height: 30px }
-.log-tools input::placeholder { color: #a7abaf }
-.log-tools button { background: transparent; border-color: var(--divider) }
+.log-tools input::placeholder { color: #b0bccb }
+.log-tools button { background: transparent; border-color: #46515c }
 .log-tools button:hover:enabled { background: var(--divider) }
-.log-tools .jump, .log-tools .jump .icon { color: #ffa99a }
+.log-tools .jump, .log-tools .jump .icon { color: #ffb1a5 }
 .log-tools button[aria-pressed=true] { border-color: #54d4aa; color: #54d4aa }
 .log-tools :focus-visible, .output:focus-visible { outline: 2px solid #8dbeff; outline-offset: -2px }
 .output {
-  position: relative; background: var(--terminal); color: var(--output); font: 13px/1.65 var(--mono);
+  position: relative; background: var(--terminal); color: var(--output); font: 13px/1.75 var(--mono);
   overflow-y: auto; max-height: clamp(280px, 100dvh - 460px, 74vh); padding: 14px 0; tab-size: 4;
   overflow-anchor: none; scrollbar-color: #595c60 var(--terminal);
 }
@@ -294,20 +314,21 @@ h2 { font-size: 17px; margin: 0; letter-spacing: -.025em }
 }
 .line span { min-width: 0 }
 .number { color: var(--gutter); text-align: right; padding-inline: 1ch 16px; user-select: none; font-size: 12px }
-.line:hover { background-color: #242729 }
-.line.error { color: #ffada2; background: #3a2120; box-shadow: inset 3px 0 #ff806b }
+.line:hover { background-color: #232e39 }
+.line.error { color: #ffb1a5; background: #45292c; box-shadow: inset 3px 0 #ff9286 }
 .line.error .number { color: inherit }
-.log-foot { padding: 8px 14px; background: var(--panel); font-size: 12px; font-variant-numeric: tabular-nums }
+.log-foot { padding: 8px 14px; background: var(--panel); font-size: 13px; font-variant-numeric: tabular-nums }
 .log-foot .muted:not([role]) { margin-left: auto }
 .log-foot .row { gap: 5px }
 @media (max-width: 790px) {
-  .output { max-height: 54dvh; font-size: 12px }
+  .output { max-height: 48dvh; font-size: 12px }
+  .log { margin-top: 10px }
   .log .output { grid-template-columns: minmax(5ch, max-content) minmax(0, 1fr) }
   .line { padding-right: 8px }
   .number { padding-right: 9px; font-size: 11px }
   .log-tools, .log-foot { padding: 7px 9px }
   .log-foot .row { margin-left: auto }
-  .log-tools .search { flex-basis: 110px }
+  .log-tools .search { flex-basis: 100px }
 }
 
 .warning { padding: 15px; margin-top: 18px }
