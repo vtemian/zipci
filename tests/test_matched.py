@@ -109,23 +109,26 @@ class Matched(unittest.TestCase):
 
     def test_provider_inputs_match(self):
         pipeline = tomllib.loads((EXAMPLE / "zipci.toml").read_text())
-        rwx = (ROOT / ".rwx/matched.yml").read_text()
         github = (ROOT / ".github/workflows/matched.yml").read_text()
         self.assertEqual(json.loads((EXAMPLE / "toolchain.json").read_text()), {
             "implementation": "cpython", "version": "3.12.3",
         })
         self.assertIn("workflow_dispatch:", github)
         self.assertIn("matched-v1-${{ inputs.trial }}", github)
-        self.assertIn("format('examples/matched/{0}.py', matrix.suite)", github)
-        self.assertEqual(rwx.count("MATCHED_TRIAL: ${{ init.trial }}"), 2)
+        self.assertIn("MATCHED_TRIAL: ${{ inputs.trial }}", github)
+        self.assertIn("suite: [codec, records]", github)
+        self.assertIn(
+            "hashFiles('examples/matched/run.py', 'examples/matched/toolchain.json', "
+            "format('examples/matched/{0}.py', matrix.suite))", github,
+        )
         self.assertEqual(set(pipeline["jobs"]), {"codec", "records"})
         for suite, job in pipeline["jobs"].items():
-            task = rwx.split(f"  - key: {suite}\n")[1].split("\n  - key:")[0]
-            paths = [line.strip()[2:] for line in task.splitlines() if line.strip().startswith("- examples/")]
-            self.assertEqual(paths, job["inputs"])
+            self.assertEqual(job["inputs"], [
+                "examples/matched/run.py", "examples/matched/toolchain.json",
+                f"examples/matched/{suite}.py",
+            ])
             self.assertTrue(job["cache"])
-            self.assertIn(f"run: {job['command']}\n", task)
-            self.assertIn(job["command"].removesuffix(suite) + "$" + "{{ matrix.suite }}", github)
+            self.assertIn(f"run: {job['command']}\n", github.replace("${{ matrix.suite }}", suite))
 
 
 if __name__ == "__main__":

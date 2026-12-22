@@ -1,6 +1,6 @@
 # Compare one workload across three runners
 
-Run two independent Python suites on the same pair of trusted, public Git commits. `codec` checks streaming zlib round trips and damaged checksums. `records` checks Unicode, JSON and binary payloads. Each suite validates its own digest and emits a single `result.json`. All three definitions use Ubuntu 24.04's `/usr/bin/python3` and check for CPython 3.12.3.
+Run two independent Python suites on the same pair of trusted, public Git commits. `codec` checks streaming zlib round trips and damaged checksums. `records` checks Unicode, JSON and binary payloads. Each suite validates its own digest and emits a single `result.json`. All three runners used Ubuntu 24.04's `/usr/bin/python3` and checked for CPython 3.12.3.
 
 Choose the initial [workload](../examples/matched/zipci.toml) commit as `BASE` and the commit adding the 65,536-byte codec boundary as `EDIT`. Resolve both to full SHAs. Verify that only `examples/matched/codec.py` changed and that the pipeline, workflow definitions and toolchain are identical.
 
@@ -54,36 +54,29 @@ zipci client benchmark --profile "$PROFILE" --jobs 2 --trials 3 \
   --hardware "$HARDWARE" --rev "$BASE" --change "$EDIT" --json > /tmp/zip.json
 ```
 
-## Run the providers
+## Run GitHub Actions
 
-External runs can incur charges. Use a clean clone of the public repository. The RWX CLI can upload uncommitted changes including untracked files. Keep all evidence outside the checkout. Use the same GitHub dispatch branch throughout so its caches remain visible. Review both definitions before running any code.
+External runs can incur charges. Review the [GitHub workflow](../.github/workflows/matched.yml) and use the same dispatch branch throughout so its caches remain visible. Keep all evidence outside the checkout.
 
-For each trial set `SCOPE` to a **new** unique name such as a UUID. Keep it unchanged for that trial's three phases. With `SHA` set to the revision for each phase, run the following and wait for each provider to complete before its next phase.
+For each trial set `SCOPE` to a **new** unique name such as a UUID. Keep it unchanged for that trial's three phases. Set `SHA` to the revision for each phase and wait for the workflow to complete before starting the next phase.
 
 ```sh
 gh workflow run matched.yml -f revision="$SHA" -f trial="$SCOPE"
-rwx run .rwx/matched.yml --init commit-sha="$SHA" --init trial="$SCOPE" --wait
 ```
 
-The [GitHub workflow](../.github/workflows/matched.yml) uses separate result caches keyed by trial, suite and selected file hashes. The [RWX definition](../.rwx/matched.yml) uses the trial environment variable and [input filters](https://www.rwx.com/docs/filtering-files). Both providers can reuse setup layers across trials. Cold refers only to the suite result caches.
+The workflow uses separate result caches keyed by trial, suite and selected file hashes. Cold refers only to the suite result caches.
 
-Record the full elapsed time of each provider run including setup, queueing and upload. Use one consistent timing boundary, such as provider creation to completion. Keep the run IDs, raw timestamps, runner details and logs. Check each GitHub checkout's actual SHA and the **Run suite** versus **Verify cache hit** steps. The GitHub event SHA can identify the dispatch branch instead of the selected workload. Check RWX's clone ref and each suite's cache status with `rwx results "$RUN" --json`.
+Record the full elapsed time from workflow creation to completion, including queueing, setup and upload. Keep the run IDs, raw timestamps, runner details and logs. Check each checkout's actual SHA and the **Run suite** versus **Verify cache hit** steps. The GitHub event SHA can identify the dispatch branch instead of the selected workload.
 
 ## Verify downloaded results
 
-For each provider run, set `RUN` to its ID and use the relevant download command.
+For each GitHub Actions run, set `RUN` to its ID and download both artifacts.
 
 ```sh
 gh run download "$RUN" --dir "/tmp/gha/$RUN"
 ```
 
-```sh
-mkdir -p "/tmp/rwx/$RUN/codec" "/tmp/rwx/$RUN/records"
-rwx artifacts download "$RUN" result --task codec --output "/tmp/rwx/$RUN/codec/result.json"
-rwx artifacts download "$RUN" result --task records --output "/tmp/rwx/$RUN/records/result.json"
-```
-
-Write `/tmp/gha/metadata.json` and `/tmp/rwx/metadata.json` with the following shape. Replace every placeholder with observed data and include one row per phase per trial in ZipCI sample order. Use `github-actions` or `rwx` as the provider. Count only the two suites in `hits`.
+Write `/tmp/gha/metadata.json` with the following shape. Replace every placeholder with observed data and include one row per phase per trial in ZipCI sample order. Count only the two suites in `hits`.
 
 ```json
 {
@@ -106,10 +99,13 @@ Write `/tmp/gha/metadata.json` and `/tmp/rwx/metadata.json` with the following s
 
 ```sh
 python3 examples/matched/collect.py /tmp/zip.json /tmp/gha/metadata.json > /tmp/gha.json
-python3 examples/matched/collect.py /tmp/zip.json /tmp/rwx/metadata.json > /tmp/rwx.json
-zipci client benchmark --from /tmp/zip.json --compare /tmp/gha.json --compare /tmp/rwx.json --json
+zipci client benchmark --from /tmp/zip.json --compare /tmp/gha.json --json
 ```
 
 The importer recomputes ZipCI's artifact digests from the downloaded bytes. It checks revision, phase, scope, cache hits, runtime and output agreement. It carries forward the reviewed ZipCI workload fingerprint. Provider metadata and timing remain operator supplied. Include raw evidence, setup differences and timing resolution with any published result. This small CPU workload measures end-to-end feedback on the named hardware. It cannot establish performance for unrelated builds or identify how much of a timing gap came from hardware.
 
 Run the offline tests with `python3.12 tests/test_matched.py`. They use a temporary toolchain file for the local interpreter.
+
+## Reproduce the historical RWX runs
+
+The RWX workflow is archived. Use a separate, clean checkout of `390b4d03bfe28d0cbafa6f035e94b50e4049c31b` and follow the [original run and artifact instructions](https://github.com/vtemian/zipci/blob/390b4d03bfe28d0cbafa6f035e94b50e4049c31b/docs/matched.md#run-the-providers) with the same `BASE` and `EDIT` revisions. The RWX CLI can upload untracked files. Keep evidence outside the checkout. You can still [compare saved reports offline](benchmarks.md#compare-github-actions-and-rwx-offline).
