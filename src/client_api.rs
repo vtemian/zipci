@@ -12,6 +12,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod service;
+
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
 const HELP: &str = "zipci runs [--before ID] [--config FILE] [--json]
@@ -24,6 +26,7 @@ Default configuration is ~/.config/zipci/client.toml.";
 #[serde(deny_unknown_fields)]
 struct Client {
     server: String,
+    #[serde(default)]
     repo: String,
     token_file: PathBuf,
 }
@@ -93,7 +96,10 @@ impl Client {
             origin(&client.server),
             "server must be an HTTPS origin or literal loopback HTTP origin"
         );
-        ensure!(crate::name_ok(&client.repo), "invalid repository alias");
+        ensure!(
+            client.repo.is_empty() || crate::name_ok(&client.repo),
+            "invalid repository alias"
+        );
         client.token_file = path
             .parent()
             .context("missing config directory")?
@@ -102,6 +108,14 @@ impl Client {
     }
 
     fn request(&self, path: &str, body: Option<&Value>) -> Result<Value> {
+        ensure!(
+            !self.repo.is_empty(),
+            "missing repository alias in client config"
+        );
+        self.api(&format!("repos/{}/runs{path}", self.repo), body)
+    }
+
+    fn api(&self, path: &str, body: Option<&Value>) -> Result<Value> {
         let text = read(&self.token_file, true).context("reading client token")?;
         let token = text.trim_end_matches(['\r', '\n']);
         ensure!(
@@ -126,33 +140,37 @@ impl Client {
             "--max-filesize",
             &MAX_BODY.to_string(),
             "--header",
-            "@-",
-            "--header",
             "Accept: application/json",
             "--write-out",
             "\n%{http_code}",
         ]);
-        if let Some(data) = body {
+        let input = if let Some(data) = body {
             curl.args([
                 "--header",
                 "Content-Type: application/json",
                 "--header",
                 "X-ZipCI-Request: 1",
-                "--data-binary",
-                &data.to_string(),
+                "--config",
+                "-",
             ]);
-        }
+            // JSON-quote the compact, single-line JSON body for curl's config parser.
+            // Neither the service bearer nor GitHub credentials belong in argv.
+            format!(
+                "header = \"Authorization: Bearer {token}\"\ndata-binary = {}\n",
+                json!(data.to_string())
+            )
+        } else {
+            curl.args(["--header", "@-"]);
+            format!("Authorization: Bearer {token}\n")
+        };
         let mut child = curl
-            .arg(format!(
-                "{}/api/repos/{}/runs{path}",
-                self.server, self.repo
-            ))
+            .arg(format!("{}/api/{path}", self.server))
             .stderr(Stdio::null())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .context("starting curl")?;
-        let sent = writeln!(child.stdin.take().unwrap(), "Authorization: Bearer {token}");
+        let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
         let mut data = Vec::new();
         let received = child
             .stdout
@@ -271,6 +289,9 @@ fn run_id(text: &str) -> Result<u64> {
 }
 
 pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+    if action == "service" {
+        return service::run(args);
+    }
     let mut failed = false;
     let (mut id, mut job, mut follow, mut offset) = (None, None, false, None);
     let (mut config, mut before, mut structured, mut help) = (None, None, false, false);

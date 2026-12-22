@@ -1493,6 +1493,7 @@ impl Run<'_> {
 }
 const HELP: &str = "ZipCI
 
+  zipci service --help                 Connect GitHub, review and approve repositories
   zipci runs                           List recent runs on a ZipCI service
   zipci logs ID [--job NAME] [--follow] Read remote logs
   zipci rerun ID [--failed]            Request another attempt
@@ -1509,6 +1510,7 @@ Other commands include worker, listen, guest, fingerprint and --version.";
 
 const CLIENT_HELP: &str = "ZipCI client
 
+  zipci client service <status|connect|discover|preview|approve|repos> [--config FILE] [--json]
   zipci client runs [--before ID] [--config FILE] [--json]
   zipci client logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
   zipci client rerun ID [--failed] [--config FILE] [--json]
@@ -1607,12 +1609,15 @@ fn cli() -> Result<()> {
             (false, "environment") => return environment::run(args),
             (true, "setup") => action = "setup-client".into(),
             (true, "connections") => return onboard::run(&action, args, true),
-            (true, "runs" | "logs" | "rerun" | "cancel") => {}
+            (true, "service" | "runs" | "logs" | "rerun" | "cancel") => {}
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),
         }
     }
-    if matches!(action.as_str(), "runs" | "logs" | "rerun" | "cancel") {
+    if matches!(
+        action.as_str(),
+        "service" | "runs" | "logs" | "rerun" | "cancel"
+    ) {
         return client_api::run(&action, args);
     }
     if action == "--version" {
