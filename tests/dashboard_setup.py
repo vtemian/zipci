@@ -82,6 +82,8 @@ os.execv({shutil.which("curl")!r}, sys.argv)
         assert all(secret not in proc.stdout + proc.stderr for secret in ("mock_github", owner, hook))
         if error:
             assert proc.returncode and error in proc.stderr, proc.stderr
+            failure = json.loads(proc.stdout)
+            assert not failure["ok"] and error in failure["error"]
             return
         assert proc.returncode == 0, proc.stderr
         return json.loads(proc.stdout)

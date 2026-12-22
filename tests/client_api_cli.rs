@@ -296,3 +296,19 @@ fn selects_a_repository_inspects_jobs_and_retries_a_target() -> anyhow::Result<(
     );
     Ok(())
 }
+
+#[test]
+fn json_help_and_errors_are_machine_readable_before_setup() -> anyhow::Result<()> {
+    let (home, mut cmd) = client("https://ci.example.org")?;
+    let out = cmd
+        .env("PATH", home.path())
+        .args(["service", "--help", "--json"])
+        .output()?;
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert!(out.status.success() && value["usage"].as_str().unwrap().contains("--digest"));
+    let (_, mut cmd) = client("https://ci.example.org")?;
+    let out = cmd.args(["runs", "--repo", "..", "--json"]).output()?;
+    let value: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+    assert!(!out.status.success() && value["ok"] == false && value["error"].is_string());
+    Ok(())
+}

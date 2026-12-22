@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::path::PathBuf;
 
-const HELP: &str = "zipci service repos
+pub(super) const HELP: &str = "zipci service repos
 zipci service status
 zipci service connect --github-token-file FILE
 zipci service discover [--page N]

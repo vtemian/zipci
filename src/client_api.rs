@@ -236,7 +236,22 @@ impl Client {
             .context("missing HTTP status")?;
         ensure!(data[end] == b'\n', "missing HTTP status");
         let code = std::str::from_utf8(&data[end + 1..])?.parse::<u16>()?;
-        ensure!((200..300).contains(&code), "ZipCI returned HTTP {code}");
+        if !(200..300).contains(&code) {
+            let hint = match (code, path) {
+                (401, _) => "check the service token",
+                (403, _) => "check service permissions",
+                (409, "setup/approve") => {
+                    "check registered repositories, key uniqueness and a fresh preview"
+                }
+                (409, "setup") => "check service status before connecting again",
+                (422, "setup/preview") => {
+                    "check the native pipeline or migrate unsupported workflows"
+                }
+                (502, _) => "check the GitHub credential, repository access and connectivity",
+                _ => "inspect service state before retrying",
+            };
+            bail!("ZipCI returned HTTP {code}, {hint}");
+        }
         data.truncate(end);
         Ok(data)
     }
@@ -337,7 +352,26 @@ fn run_id(text: &str) -> Result<u64> {
     Ok(n)
 }
 
-pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+pub fn run(action: &str, args: impl Iterator<Item = String>) -> Result<()> {
+    let args: Vec<_> = args.collect();
+    let structured = args.iter().any(|a| a == "--json");
+    let usage = match action {
+        "service" => service::HELP,
+        _ => HELP,
+    };
+    if structured && args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        return print_json(&json!({"ok":true,"usage":usage}));
+    }
+    let result = execute(action, args.into_iter());
+    if let Err(error) = &result {
+        if structured {
+            print_json(&json!({"ok":false, "error":format!("{error:#}")}))?;
+        }
+    }
+    result
+}
+
+fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     if action == "service" {
         return service::run(args);
     }
