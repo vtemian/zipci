@@ -468,6 +468,25 @@ async fn index() -> axum::response::Html<&'static str> {
     axum::response::Html(include_str!("../../web/index.html"))
 }
 
+async fn landing() -> axum::response::Html<&'static str> {
+    axum::response::Html(include_str!("../../web/landing.html"))
+}
+
+async fn home(State(app): State<App>, req: Request) -> axum::response::Html<&'static str> {
+    // Keep console entry points (sign-in, setup, repository and deployment links) intact.
+    if req.uri().query().is_none()
+        && matches!(app.authenticate(req.headers()), Err(Code::UNAUTHORIZED))
+    {
+        landing().await
+    } else {
+        index().await
+    }
+}
+
+fn asset(mime: &'static str, body: &'static str) -> axum::routing::MethodRouter<App> {
+    get(move || async move { ([("content-type", mime)], body) })
+}
+
 // Only top-level HTML navigations may create OAuth state. In particular,
 // a speculative fetch must not replace the browser's pending login cookie.
 fn browser_navigation(req: &Request) -> bool {
@@ -584,6 +603,8 @@ async fn viewer(State(app): State<App>, req: Request, next: Next) -> Response {
 }
 
 fn routes(app: App) -> Router {
+    let js = "text/javascript; charset=utf-8";
+    let css = "text/css; charset=utf-8";
     let router = Router::new()
         .route("/api/repos", get(projects))
         .route("/api/setup", get(setup::status).post(setup::connect))
@@ -612,25 +633,26 @@ fn routes(app: App) -> Router {
             get(results::download),
         )
         .route_layer(middleware::from_fn_with_state(app.clone(), require))
-        .route("/", get(index))
+        .route("/", get(home))
+        .route("/about", get(landing))
         .route("/runs/{alias}/{id}", get(run_page))
+        .route("/app.js", asset(js, include_str!("../../web/app.js")))
+        .route("/app.css", asset(css, include_str!("../../web/app.css")))
         .route(
-            "/app.js",
-            get(|| async {
-                (
-                    [("content-type", "text/javascript; charset=utf-8")],
-                    include_str!("../../web/app.js"),
-                )
-            }),
+            "/landing.js",
+            asset(js, include_str!("../../web/landing.js")),
         )
         .route(
-            "/app.css",
-            get(|| async {
-                (
-                    [("content-type", "text/css; charset=utf-8")],
-                    include_str!("../../web/app.css"),
-                )
-            }),
+            "/landing.css",
+            asset(css, include_str!("../../web/landing.css")),
+        )
+        .route(
+            "/stack.svg",
+            asset("image/svg+xml", include_str!("../../web/stack.svg")),
+        )
+        .route(
+            "/checks.mjs",
+            asset(js, include_str!("../../examples/translations/checks.mjs")),
         )
         .route("/auth/github", get(oauth::start))
         .route("/auth/github/callback", get(oauth::callback))

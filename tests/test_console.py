@@ -28,7 +28,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/fixture.js":
             self.server.fixture_requested.set()
-        if path in ("/app.css", "/app.js", "/fixture.js"):
+        if path == "/about":
+            body = (ROOT / "web/landing.html").read_bytes().replace(
+                b"</body>", b'<script type="module" src="/demo-test.js"></script></body>'
+            )
+            mime = "text/html"
+        elif path in ("/landing.js", "/landing.css", "/stack.svg", "/checks.mjs", "/demo-test.js"):
+            if path == "/demo-test.js":
+                self.server.fixture_requested.set()
+            file = {"/checks.mjs": "examples/translations/checks.mjs", "/demo-test.js": "tests/landing.js"}
+            body = (ROOT / file.get(path, "web" + path)).read_bytes()
+            mime = {"/landing.css": "text/css", "/stack.svg": "image/svg+xml"}.get(path, "text/javascript")
+        elif path in ("/app.css", "/app.js", "/fixture.js"):
             file = ROOT / ("tests/console.js" if path == "/fixture.js" else "web" + path)
             mime = "text/css" if path.endswith("css") else "text/javascript"
             body = file.read_bytes()
@@ -95,6 +106,9 @@ class Console(unittest.TestCase):
                                 browser.kill()
             finally:
                 server.shutdown()
+
+    def test_landing(self):
+        self.check_page("/about", 375)
 
     def test_history(self):
         self.check_page("/?test=history")

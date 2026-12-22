@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en" id="top">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ZipCI · Self-hosted continuous integration</title>
+  <meta name="description" content="Build and test trusted projects on your own hardware. ZipCI reuses passing results and runs independent jobs in parallel in Firecracker microVMs.">
+  <script type="module" src="/landing.js"></script>
+  <link rel="stylesheet" href="/landing.css">
+</head>
+<body>
+  <header>
+    <nav class="frame" aria-label="Main">
+      <a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 28 25"><path fill="#ff581e" stroke="none" d="M6 2h22l-4 5H2zm8 7h8l-9 7H5zM4 18h21l-4 5H0z"/></svg>ZipCI</a>
+      <a href="#benchmark">Benchmark</a>
+      <a href="https://github.com/vtemian/zipci#readme">Docs</a>
+      <a class="button" href="/?signin=1">Open console <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+    </nav>
+  </header>
+  <main>
+    <section class="frame hero">
+      <div>
+        <p class="eyebrow">Self-hosted CI</p>
+        <h1>Fast builds on<br>your hardware.</h1>
+        <p>ZipCI runs jobs in parallel and reuses passing results when inputs match.</p>
+        <div class="actions">
+          <a class="button" href="#get-started">Get started <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+          <a href="https://github.com/vtemian/zipci">View on GitHub <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+        </div>
+      </div>
+      <div class="playground" hidden>
+        <div class="launcher">
+          <svg class="machine" aria-hidden="true" viewBox="0 0 600 500">
+            <use href="/stack.svg#wires"/>
+            <path class="signals" d="M19 198H55L100 216H160L218 245M566 211H512L440 247"/>
+            <use href="/stack.svg#base"/>
+            <use href="/stack.svg#guides"/>
+            <use class="chip" href="/stack.svg#chip"/>
+            <use class="lid" href="/stack.svg#lid"/>
+          </svg>
+        </div>
+        <div class="editor">
+          <div class="tabs">
+            <button aria-pressed="true" aria-controls="en">en.json</button>
+            <button aria-pressed="false" aria-controls="es">es.json</button>
+            <button class="toggle">Break a test</button>
+            <button class="reset" title="Reset demo" aria-label="Reset demo"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6"/></svg></button>
+          </div>
+          <textarea id="en" aria-label="Edit en.json" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="4096">{
+  "hello": "Hello, {name}!",
+  "save": "Save changes",
+  "cancel": "Cancel"
+}</textarea>
+          <textarea id="es" aria-label="Edit es.json" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="4096" hidden>{
+  "hello": "¡Hola, {name}!",
+  "save": "Guardar cambios",
+  "cancel": "Cancelar"
+}</textarea>
+          <div class="run-bar">
+            <button class="run" aria-keyshortcuts="Meta+Enter Control+Enter" title="Run checks (⌘ or Ctrl + Enter)" aria-controls="result"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg> Run checks</button>
+            <a href="https://github.com/vtemian/zipci/tree/main/examples/translations">View pipeline <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+          </div>
+          <div class="jobs">
+            <span>English <b class="Ready">Ready</b></span>
+            <span>Spanish <b class="Ready">Ready</b></span>
+            <span>Keys &amp; variables <b class="Ready">Ready</b></span>
+          </div>
+          <p role="status" id="result"></p>
+        </div>
+      </div>
+      <noscript><img width="600" height="500" src="/stack.svg" alt=""></noscript>
+    </section>
+    <div class="frame features">
+      <a href="https://github.com/vtemian/zipci/blob/main/docs/github-integration.md"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3v12m0 6a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm0 6c0 6-7 3-10 7"/></svg> GitHub triggers</a>
+      <a href="https://github.com/vtemian/zipci/blob/main/docs/caching.md"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Result caching</a>
+      <a href="https://github.com/vtemian/zipci/blob/main/docs/install.md#server"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg> Firecracker microVMs</a>
+    </div>
+    <section id="benchmark">
+      <div class="frame">
+        <div class="plot-title">
+          <h2>Benchmark</h2>
+          <a href="https://github.com/vtemian/zipci/blob/main/docs/matched.md" title="Local CLI on a prepared Ubuntu worker. Setup and fetch excluded.">Methodology <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+        </div>
+        <fieldset>
+          <legend class="hidden">Compare run times for two Python test suites</legend>
+          <div class="chart">
+            <div class="columns">
+              <label>
+                <input class="hidden" name="phase" type="radio" id="cold">
+                <span class="bar"><strong class="cold">2.09 s</strong></span>
+                <span>First run</span>
+              </label>
+              <label>
+                <input class="hidden" name="phase" type="radio" id="edit" checked>
+                <span class="bar"><strong class="edit">1.50 s</strong></span>
+                <span>One file changed</span>
+              </label>
+              <label>
+                <input class="hidden" name="phase" type="radio" id="warm">
+                <span class="bar"><strong class="warm">9.2 ms</strong></span>
+                <span>Run again</span>
+              </label>
+            </div>
+            <div class="trials" hidden>
+              <input id="trial" type="range" min="0" max="3" value="0" aria-label="Inspect benchmark trial">
+              <div>
+                <button>Median</button>
+                <button>Trial 1</button>
+                <button>Trial 2</button>
+                <button>Trial 3</button>
+              </div>
+            </div>
+          </div>
+          <div class="pipeline" aria-live="polite" aria-atomic="true">
+            <div class="suites">
+              <div class="suite">
+                <code><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></svg> codec.py</code>
+                <i></i>
+                <span class="ran cold edit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg> Ran</span>
+                <span class="cached warm"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Cached</span>
+              </div>
+              <div class="suite">
+                <code><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></svg> records.py</code>
+                <i></i>
+                <span class="ran cold"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg> Ran</span>
+                <span class="cached warm edit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Cached</span>
+              </div>
+            </div>
+            <svg class="join" aria-hidden="true" viewBox="0 0 100 120" preserveAspectRatio="none">
+              <path d="M0 1H24Q45 1 45 22V39Q45 60 66 60H100M0 119H24Q45 119 45 98V81Q45 60 66 60"/>
+            </svg>
+            <span class="done" aria-label="Passed" role="img"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg></span>
+          </div>
+        </fieldset>
+      </div>
+    </section>
+    <section class="frame split" id="get-started">
+      <div>
+        <h2>Preview a pipeline</h2>
+        <p>Run jobs on an x86-64 Ubuntu worker with KVM.</p>
+        <a href="https://github.com/vtemian/zipci/blob/main/docs/install.md">Installation guide <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+      </div>
+      <div class="terminal">
+        <p><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM7 9l3 3-3 3m6 0h4"/></svg> macOS · From your repository</p>
+        <code>brew install vtemian/tap/zipci</code>
+        <code>zipci client onboard --dry-run --json</code>
+      </div>
+    </section>
+  </main>
+  <footer class="frame">
+    <a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 28 25"><path fill="#ff581e" stroke="none" d="M6 2h22l-4 5H2zm8 7h8l-9 7H5zM4 18h21l-4 5H0z"/></svg>ZipCI</a>
+    <a href="https://github.com/vtemian/zipci/blob/main/LICENSE">MIT License</a>
+    <a href="https://github.com/vtemian/zipci#readme">Documentation</a>
+    <a href="https://github.com/vtemian/zipci">GitHub</a>
+    <a href="/?signin=1">Open console <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
+  </footer>
+</body>
+</html>

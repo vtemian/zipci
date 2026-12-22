@@ -1,0 +1,74 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="500" viewBox="0 0 600 500" fill="none" role="img" aria-labelledby="title">
+<title id="title">ZipCI hardware stack</title>
+<defs>
+  <linearGradient id="steel" x2="0.8" y2="1">
+    <stop stop-color="#fff"/><stop offset="1" stop-color="#e4e6e9"/>
+  </linearGradient>
+  <linearGradient id="rim">
+    <stop stop-color="#b6bcc2"/><stop offset=".04" stop-color="#eceef0"/><stop offset=".48" stop-color="#d0d5da"/>
+    <stop offset=".52" stop-color="#a1a8b1"/><stop offset=".95" stop-color="#c1c6cb"/><stop offset="1" stop-color="#d4d7da"/>
+  </linearGradient>
+  <linearGradient id="heat" x2=".95" y2="1">
+    <stop stop-color="#ffbb70"/><stop offset=".6" stop-color="#ff5c15"/><stop offset="1" stop-color="#ff8931"/>
+  </linearGradient>
+  <linearGradient id="edge">
+    <stop stop-color="#ff7429"/><stop offset=".48" stop-color="#ff581e"/><stop offset=".53" stop-color="#d13708"/><stop offset="1" stop-color="#ff6d13"/>
+  </linearGradient>
+  <linearGradient id="case">
+    <stop stop-color="#202328"/><stop offset=".06" stop-color="#474a4f"/><stop offset=".46" stop-color="#34373b"/>
+    <stop offset=".52" stop-color="#15171a"/><stop offset="1" stop-color="#32353b"/>
+  </linearGradient>
+  <radialGradient id="shade"><stop stop-color="#17191c" stop-opacity=".38"/><stop offset="1" stop-color="#17191c" stop-opacity="0"/></radialGradient>
+  <path id="plate" d="M-184 -10 -20 -92 Q0 -102 20 -92 L184 -10 Q204 0 184 10 L20 92 Q0 102 -20 92 L-184 10 Q-204 0 -184 -10Z"/>
+  <path id="wall" d="M-194 0V25Q-194 30 -184 35L-20 117Q0 127 20 117L184 35Q194 30 194 25V0Z"/>
+  <path id="trace" d="M-218 0 -20 99 Q0 109 20 99 L218 0"/>
+  <path id="vent" d="M0 0v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19"/>
+</defs>
+<g id="wires">
+<g stroke="#c3c8ce" stroke-width="1" stroke-linejoin="round">
+  <path d="M17 128 300 269 569 135M13 344 300 201 583 342M51 388 300 264 543 386M300 10V485" stroke-dasharray="4 6"/>
+  <path d="M57 100h13m-6-6v12M515 97h13m-6-6v12M38 385h13m-6-6v12M540 385h13m-6-6v12"/>
+  <path d="M264 338 101 256H44L6 237M258 371 80 282H17M330 335 486 257H553L594 237M351 355 497 282H580"/>
+</g>
+<g stroke="#ff581e" stroke-width="1.5">
+  <path d="M160 246 100 216H55L19 198M440 247 512 211H566"/>
+  <g fill="#fff"><circle cx="19" cy="198" r="4"/><circle cx="566" cy="211" r="4"/></g>
+</g>
+</g>
+<g id="base" transform="translate(300 317)">
+  <ellipse cy="73" rx="245" ry="99" fill="url(#shade)"/>
+  <use href="#plate" y="52" fill="#121418" transform="scale(.95 1)"/>
+  <use href="#wall" fill="url(#case)" transform="scale(1 1.18)"/>
+  <use href="#plate" fill="#41454a" stroke="#181a1d"/>
+  <use href="#plate" fill="#1e2125" stroke="#656970" transform="scale(.89)"/>
+  <use href="#trace" stroke="#ffffff" stroke-opacity=".22" transform="scale(.87) translate(0 13)"/>
+  <g transform="matrix(1 .5 0 1 -169 33)" stroke-linecap="round">
+    <path d="M0 0h44" stroke="#101214" stroke-width="12"/><path d="M2 0h7m8 0h7m8 0h7" stroke="#ff772e" stroke-width="4"/>
+    <use href="#vent" x="85" y="-8" stroke="#141619" stroke-width="3"/>
+  </g>
+  <g transform="matrix(1 -.5 0 1 36 96)" stroke="#0a0c0e" stroke-width="3" stroke-linecap="round">
+    <use href="#vent"/><use href="#vent" x="70"/>
+  </g>
+</g>
+<path id="guides" d="M127 141V322M473 141V322M300 219V407M224 197V365M376 197V365" stroke="#747b82" stroke-dasharray="4 6"/>
+<g id="chip" transform="translate(300 229)">
+  <use href="#wall" fill="url(#edge)" stroke="#ed4f13"/>
+  <use href="#plate" fill="url(#heat)" stroke="#ff914e"/>
+  <use href="#plate" transform="scale(.88)" stroke="#ffbf91" stroke-width="2"/>
+  <use href="#plate" transform="scale(.76)" fill="#f15414" stroke="#ff9e59"/>
+  <path d="M-169 30 -27 101M169 30 27 101" stroke="#ffb881" stroke-width="5" stroke-dasharray="1 5"/>
+</g>
+<g id="lid">
+<path d="M127 141V229M473 141V229M300 219V315" stroke="#ff581e" stroke-width="1.5" stroke-dasharray="4 5"/>
+<g transform="translate(300 130)">
+  <use href="#wall" fill="url(#rim)" stroke="#9299a1"/>
+  <use href="#plate" fill="url(#steel)" stroke="#a9afb7"/>
+  <use href="#plate" transform="scale(.98)" stroke="#fff" stroke-width="2"/>
+  <path d="M-164 18 -115 42.5M-164 23 -115 47.5M-164 28 -115 52.5" stroke="#9ba0a7" stroke-width="1.5"/>
+  <path d="M39 94 111 58" stroke="#868e96" stroke-width="6" stroke-linecap="round"/>
+  <path d="M39 94 89 69" stroke="#ff581e" stroke-width="5" stroke-linecap="round"/>
+  <g fill="#9298a0" stroke="#fff"><ellipse cx="-162" rx="5" ry="2.7"/><ellipse cx="162" rx="5" ry="2.7"/><ellipse cy="80" rx="5" ry="2.7"/><ellipse cy="-80" rx="5" ry="2.7"/></g>
+  <path fill="#ff581e" transform="matrix(3.5 -1.75 3.5 1.75 -91 3.5)" d="M6 2h22l-4 5H2zm8 7h8l-9 7H5zM4 18h21l-4 5H0z"/>
+</g>
+</g>
+</svg>
