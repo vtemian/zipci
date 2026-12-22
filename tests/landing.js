@@ -92,6 +92,12 @@ try {
   Object.defineProperty(navigator, "clipboard", {value: {writeText: text => { copied = text; }}});
   $(".local .copy").click();
   if (copied !== "brew install vtemian/tap/zipci\nzipci client onboard --dry-run") throw Error("Wrong setup commands");
+  navigator.clipboard.writeText = async () => { throw Error("Clipboard unavailable"); };
+  $(".import-foot .copy").click();
+  await Promise.resolve();
+  if (getSelection().toString() !== "zipci client import .github/workflows/ci.yml") {
+    throw Error("Expected the import command to be selected for manual copying");
+  }
   await fetch("/verdict", {method: "POST", body: "passed"});
 } catch (error) {
   await fetch("/verdict", {method: "POST", body: String(error)});
