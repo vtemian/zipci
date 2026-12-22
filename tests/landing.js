@@ -64,17 +64,13 @@ try {
   $(".reset").click();
   checkCleared();
   if ($("[data-state]")) throw Error("Reset did not clear the build");
-  $(".trials button:last-child").click();
-  if ($("strong.edit").textContent !== "1664.53 ms") throw Error("Trial selection failed");
-  for (const [phase, expected] of [["cold", "Ran Ran"], ["edit", "Ran Cached"], ["warm", "Cached Cached"]]) {
-    $("#" + phase).click();
-    const visible = [...document.querySelectorAll(".suite span")].filter(node => node.offsetWidth);
-    if (visible.map(node => node.textContent.trim()).join(" ") !== expected) {
-      throw Error("Incorrect suite results for " + phase);
-    }
+  for (const command of ["python3 -m unittest", "go test ./...", "node --test"]) {
+    $(`.languages input[value="${command}"]`).click();
+    const [workflow, converted] = document.querySelectorAll(".conversion pre");
+    if (!workflow.textContent.endsWith("- run: " + command) ||
+        !converted.textContent.includes(`command = "env bash -ec '${command}'"`) ||
+        !converted.textContent.includes("cache = false")) throw Error("Incorrect job preview for " + command);
   }
-  $(".trials button").click();
-  if ($("strong.warm").textContent !== "9.2 ms") throw Error("Could not return to median");
   await fetch("/verdict", {method: "POST", body: "passed"});
 } catch (error) {
   await fetch("/verdict", {method: "POST", body: String(error)});

@@ -46,61 +46,37 @@ h1 { margin: 23px 0 22px; font-size: clamp(48px, 5.7vw, 76px); line-height: 1.03
 .split { grid-template-columns: 41% 51%; justify-content: space-between; padding-block: 84px; }
 .split h2 { margin: 18px 0 16px; font-size: clamp(34px, 3.5vw, 44px); font-weight: 630; line-height: 1.1; letter-spacing: -.05em; }
 .split h2 + p { font-size: 17px; line-height: 1.6; margin-bottom: 18px; }
-#benchmark { background: var(--surface); padding-block: 58px; }
-.plot-title { display: flex; justify-content: space-between; align-items: center; margin-bottom: 30px; }
-.plot-title h2 { font-size: clamp(26px, 3vw, 36px); letter-spacing: -.05em; font-weight: 630; }
-.plot-title a { font-size: 15px; }
+#github-actions { background: var(--surface); padding-block: 62px; }
+.import-head, .import-foot, .file > div { display: flex; align-items: center; gap: 12px; }
+.import-head, .import-foot { justify-content: space-between; flex-wrap: wrap; }
+.import-head h2 { font-size: clamp(29px, 3.2vw, 42px); letter-spacing: -.05em; font-weight: 630; line-height: 1.15; }
+.import-head p { margin-top: 11px; }
 .hidden { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
-fieldset { min-width: 0; display: grid; grid-template-columns: 48% 52%; align-items: center; padding: 0; border: 0; }
-.chart { padding-right: 10%; }
-.columns { display: grid; grid-template-columns: repeat(3, 1fr); height: 232px;
-  background: repeating-linear-gradient(to top, #dfe2e5 0 1px, transparent 1px 52px) 0 -48px / 100% 100% no-repeat; }
-.columns label { display: flex; flex-direction: column; align-items: center; justify-content: flex-end; cursor: pointer; }
-.columns label > span:last-child { height: 48px; padding: 10px 4px 0; text-align: center; color: var(--text); font-size: 14px; line-height: 1.25; }
-.columns .bar { position: relative; background: #8e98a3; width: 54%; border-radius: 6px 6px 0 0; min-height: 2px; }
-#cold + .bar { height: 54%; }
-#edit + .bar { height: 39%; }
-#warm + .bar { height: 0.24%; }
-.columns strong { position: absolute; bottom: calc(100% + 6px); left: 50%; translate: -50%; font-size: clamp(14px, 1.55vw, 22px);
-  letter-spacing: -.04em; font-weight: 600; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.columns label:hover .bar { background: var(--ink); }
-.columns :checked + .bar { background: repeating-linear-gradient(120deg, #0000 0 5px, #ffffff35 5px 7px), var(--orange); }
-.columns :checked ~ span:last-child { font-weight: 650; color: var(--ink); }
-.trials { margin: 20px auto 0; max-width: 350px; }
-.trials input { display: block; width: calc(100% - 44px); margin: 0 auto; accent-color: #e5460e; cursor: grab; }
-.trials input:active { cursor: grabbing; }
-.trials div { display: flex; justify-content: space-between; }
-.trials button { width: 60px; padding: 6px 0; color: var(--text); font-size: 13px; }
-.trials button:hover { text-decoration: underline; }
-.trials button[aria-pressed=true] { color: var(--ink); font-weight: 650; }
-.pipeline { display: flex; align-items: center; padding: 78px 7%; border-radius: 16px; border: var(--border);
-  background: radial-gradient(circle, #dfe2e5 1px, transparent 1px) center / 16px 16px white; }
-.suites { flex: 1; display: grid; gap: 70px; }
-.suite { display: flex; align-items: center; }
-.suite code, .suite span { display: flex; align-items: center; justify-content: center; gap: 8px; height: 48px;
-  padding-inline: 14px; border: var(--border); border-radius: 9px; background: white; box-shadow: 0 2px 3px #17191c0a; }
-.suite code { font: 14px var(--mono); }
-.suite code svg { color: var(--text); }
-.suite span { width: 108px; font-size: 14px; font-weight: 550; }
-.suite .ran { background: #e2f7ef; color: #08684d; border-color: #acdcca; }
-.suite .cached { color: #49566b; background: #eef2fa; border-color: #cad3e2; }
-.suite i { flex: 1; position: relative; height: 2px; background: #bcc4cc; }
-.suite i::after { content: ""; position: absolute; right: 0; top: -2px; width: 6px; height: 6px; border-radius: 50%; background: #66717b; }
-.join { width: 16%; height: 120px; color: #a6afb9; }
-.join path { vector-effect: non-scaling-stroke; }
-.done { display: grid; place-items: center; border-radius: 50%; background: #10765a; color: white; width: 44px; height: 44px; }
-.done svg { width: 70%; height: 70%; stroke-width: 2.4; }
-fieldset:has(#cold:checked) .suite span:not(.cold),
-fieldset:has(#edit:checked) .suite span:not(.edit),
-fieldset:has(#warm:checked) .suite span:not(.warm) { display: none; }
-fieldset:has(#edit:checked) .suite:first-child code { border-color: var(--orange); }
+.languages:not([hidden]) { display: flex; min-width: 0; border: var(--border); border-radius: 10px; padding: 4px; background: white; }
+.languages label { cursor: pointer; color: var(--text); font-size: 14px; font-weight: 550; padding: 8px 18px; border-radius: 7px; }
+.languages label:hover { background: var(--surface); }
+.languages label:has(:checked) { background: var(--ink); color: white; }
+.conversion { position: relative; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 36px; margin: 32px 0 22px; }
+.file { border: var(--border); background: white; border-radius: 14px; min-width: 0; }
+.file > div { padding: 16px 24px; border-bottom: var(--border); font-size: 15px; font-weight: 600; }
+.file svg { width: 21px; height: 21px; }
+.file > div code { margin-left: auto; font: 13px var(--mono); color: var(--text); }
+.file pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 0; padding: 22px 24px; }
+.file pre, .file pre code { font: 15px/1.8 var(--mono); }
+.file b { color: #5641ab; font-weight: 500; }
+.file mark { display: inline-block; line-height: 1.35; border-radius: 3px; background: #ffeadf; color: #9c3309; box-shadow: 0 0 0 2px #ffeadf; }
+.convert-arrow { position: absolute; top: 50%; left: 50%; translate: -50% -50%; border-radius: 50%; background: var(--orange);
+  width: 44px; height: 44px; display: grid; place-items: center; box-shadow: 0 0 0 5px var(--surface); }
+.convert-arrow svg { width: 24px; height: 24px; stroke-width: 2; }
+.import-foot { font-size: 14px; }
+.import-foot code { font: 14px/1.6 var(--mono); overflow-wrap: anywhere; }
+.import-foot code::before { content: "$"; color: #c83d09; margin-right: 10px; }
 @media (prefers-reduced-motion: no-preference) {
-  .bar { transition: height .32s cubic-bezier(.2,.8,.25,1), background-color .18s; }
-  .suite span { animation: arrive .28s ease-out; }
-  .pipeline[data-run] i::after { animation: travel .44s ease-in-out; }
-  .pipeline[data-run] .done { animation: arrive .36s .44s both; }
-  @keyframes travel { from { right: 100%; background: var(--orange); } }
-  @keyframes arrive { from { opacity: .4; transform: scale(.85); } 70% { transform: scale(1.05); } }
+  .conversion[data-run] mark { animation: highlight .5s ease-out; }
+  .conversion[data-run] .file:last-child mark { animation-delay: .18s; }
+  .conversion[data-run] .convert-arrow svg { animation: transfer .36s ease-in-out; }
+  @keyframes highlight { 40% { background: #ffbc96; box-shadow: 0 0 0 4px #ffbc96; } }
+  @keyframes transfer { 40% { transform: translateX(4px); } }
 }
 
 .terminal { color: white; background: var(--ink); border-radius: 14px; padding: 26px 30px 30px; }
@@ -111,11 +87,10 @@ footer { border-top: var(--border); min-height: 108px; font-size: 15px; gap: 30p
 footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
 
 @media (max-width: 1050px) {
-  .pipeline { padding: 48px 4%; }
-  .suite code, .suite span { font-size: 12px; padding-inline: 6px; gap: 4px; }
-  .suite span { width: 78px; }
-  .done { width: 32px; height: 32px; }
-  .join { width: 12%; }
+  .file > div, .file pre { padding-inline: 16px; }
+  .file > div { gap: 8px; font-size: 14px; }
+  .file > div code { font-size: 11px; }
+  .file pre, .file pre code { font-size: 13px; }
   nav { gap: 24px; }
   nav .brand { margin-right: 12px; }
   .hero { min-height: 490px; }
@@ -133,8 +108,10 @@ footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
   .eyebrow { font-size: clamp(10px, 2.8vw, 13px); gap: 8px; }
   .features { flex-wrap: wrap; gap: 22px; justify-content: space-between; }
   .features a { font-size: 15px; }
-  fieldset { grid-template-columns: 100%; gap: 28px; }
-  .chart { padding: 0; }
+  #github-actions { padding-block: 42px; }
+  .import-head { gap: 22px; }
+  .conversion { grid-template-columns: 100%; gap: 0; margin-top: 20px; }
+  .convert-arrow { position: relative; top: auto; left: 50%; translate: -50% 0; rotate: 90deg; margin-block: -5px; }
   footer { padding-block: 28px; gap: 16px; }
 }
 @media (max-width: 520px) {
@@ -144,10 +121,9 @@ footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
   .actions { margin-top: 24px; gap: 18px; font-size: 14px; flex-wrap: wrap; }
   nav .button, .actions .button { gap: 7px; padding-inline: 13px; height: 44px; }
   .terminal { padding: 14px; }
-  #benchmark { padding-block: 38px; }
-  .columns label > span:last-child { font-size: 12px; }
-  .columns strong { font-size: 14px; }
-  .plot-title a { font-size: 13px; }
+  .file > div { flex-wrap: wrap; }
+  .file pre, .file pre code, .import-foot code { font-size: clamp(12px, 3.2vw, 14px); }
+  .import-foot { gap: 18px; }
   .terminal code { font-size: clamp(11px, 3.2vw, 14px); }
   .terminal code::before { margin-right: 8px; }
   footer { display: grid; grid-template-columns: auto auto; font-size: 14px; }
@@ -256,9 +232,9 @@ body:has(.build dialog[open]) { overflow: hidden; }
   .launcher[data-run="fresh"] .chip { animation: compress .74s; }
   .launcher[data-run="cached"] .chip { animation: hit .58s; }
   .launcher[data-run="error"] .lid { animation: wobble .45s; }
-  .actions a svg, .button svg, .features svg, .reset svg, .plot-title a svg { transition: transform .25s cubic-bezier(.3,1.5,.5,1); }
+  .actions a svg, .button svg, .features svg, .reset svg, .import-foot a svg { transition: transform .25s cubic-bezier(.3,1.5,.5,1); }
   a.button:hover svg { transform: translateX(3px); }
-  .actions a:not(.button):hover svg, .plot-title a:hover svg { transform: translate(2px, -2px); }
+  .actions a:not(.button):hover svg, .import-foot a:hover svg { transform: translate(2px, -2px); }
   .features a:hover svg { transform: translateY(-3px) rotate(-8deg); }
   .reset:hover svg { transform: rotate(-60deg); }
   .brand:hover path { animation: flash .42s ease-in-out; }
