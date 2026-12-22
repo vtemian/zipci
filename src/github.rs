@@ -730,6 +730,14 @@ fn git() -> Command {
     cmd
 }
 
+fn commit_subject(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(200)
+        .collect()
+}
+
 fn git_ssh() -> Command {
     let mut cmd = git();
     cmd.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=2");
@@ -1085,11 +1093,7 @@ impl Config {
             ])
             .output()?;
         if subject.status.success() {
-            let title = String::from_utf8_lossy(&subject.stdout)
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(200)
-                .collect();
+            let title = commit_subject(&subject.stdout);
             self.update(|q| {
                 q.get(run.id)?.title = Some(title);
                 Ok(())

@@ -169,7 +169,32 @@ write=['studio']
 """)
     oauth_only(binary, root, config.read_text())
     oauth_only(binary, root, config.read_text(), viewer=True)
-    with subprocess.Popen([binary, "server", "start", "--config", config],
+    mirror = root / "source"
+    mirror.mkdir()
+
+    def git(*args):
+        return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=t@example.org",
+                                        "-c", "core.hooksPath=/dev/null", *args], cwd=mirror,
+                                       env=dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1"),
+                                       text=True).strip()
+
+    def record(sha):
+        subprocess.run([binary, "server", "github", "record", "--config", root / "other",
+                        "--sha", sha, "--", "true"], check=True, capture_output=True, timeout=10)
+
+    git("init", "-q", "-b", "main")
+    subject = "Fix <markup> in café invoices"
+    git("commit", "--allow-empty", "-qm", subject, "-m", "This body is private.")
+    first = git("rev-parse", "HEAD")
+    record(first)
+    git("commit", "--allow-empty", "-qm", "Second revision")
+    second = git("rev-parse", "HEAD")
+    git("replace", first, second)
+    start = [binary, "server", "start", "--config", config]
+    for bad in ["other=relative", f"studio={mirror}", f"unknown={mirror}"]:
+        result = subprocess.run([*start, "--record-source", bad], capture_output=True, timeout=5)
+        assert result.returncode and b"--record-source" in result.stderr
+    with subprocess.Popen([*start, "--record-source", f"other={mirror / '.git'}"],
                           env=dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"]),
                           stderr=subprocess.PIPE, text=True) as proc:
         try:
@@ -232,11 +257,21 @@ write=['studio']
             available = get("/api/repos", 200, None, {"Cookie": session})["repos"]
             assert [r["alias"] for r in available] == ["other"]
             assert not available[0]["write"]
+            def recordings(suffix=""):
+                return get("/api/repos/other/runs" + suffix, 200, None, {"Cookie": session})
+
+            assert recordings("/1")["title"] == subject
+            record("f" * 40)
+            record(second)
+            assert [r["title"] for r in recordings()["runs"]] == ["Second revision", None, subject]
+            assert recordings("?sha=" + first)["runs"][0]["title"] == subject
+            assert recordings("/2")["title"] is None
+            assert recordings("/3")["title"] == "Second revision"
             get("/api/repos/other/runs", 403, None,
                 {"Cookie": session, "X-ZipCI-Request": "1"}, {})
             get("/api/repos/other/runs/1/rerun", 403, None,
                 {"Cookie": session, "X-ZipCI-Request": "1"}, {})
-            # A dispatch configuration cannot reuse even an empty recording ledger.
+            # A dispatch configuration cannot reuse a recording ledger.
             private(root / "mixed", other)
             result = subprocess.run([binary, "server", "github", "list",
                                      "--config", root / "mixed"], capture_output=True)

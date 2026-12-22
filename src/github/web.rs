@@ -6,6 +6,7 @@ mod oauth;
 mod results;
 mod session;
 mod setup;
+mod subjects;
 use super::{Config, archive, logs, private_meta};
 use crate::hook;
 use anyhow::{Result, ensure};
@@ -84,6 +85,7 @@ impl Settings {
 
 struct Server {
     viewer_only: bool,
+    record_sources: BTreeMap<String, subjects::Source>,
     onboarding_profile: PathBuf,
     onboarding: Option<PathBuf>,
     oauth: Option<Arc<oauth::OAuth>>,
@@ -122,7 +124,11 @@ impl Server {
         }
         Ok(repo)
     }
-    fn load(mut cfg: Settings, viewer_only: bool) -> Result<Self> {
+    fn load(
+        mut cfg: Settings,
+        viewer_only: bool,
+        record_sources: BTreeMap<String, subjects::Source>,
+    ) -> Result<Self> {
         if viewer_only {
             cfg.check_viewer()?;
         }
@@ -159,6 +165,12 @@ impl Server {
                 "duplicate repository state"
             );
             repos.insert(alias, Arc::new(repo));
+        }
+        for alias in record_sources.keys() {
+            ensure!(
+                repos.get(alias).is_some_and(|repo| repo.record_only),
+                "--record-source requires a configured record_only repository"
+            );
         }
         let mut tokens = BTreeMap::new();
         for grant in cfg.tokens {
@@ -218,6 +230,7 @@ impl Server {
             .map(Arc::new);
         Ok(Self {
             viewer_only,
+            record_sources,
             onboarding_profile: cfg
                 .onboarding_profile
                 .unwrap_or_else(|| crate::onboard::DEFAULT_PROFILE.into()),
@@ -313,7 +326,14 @@ async fn history(
     if q.sha.as_deref().is_some_and(|s| !super::valid_sha(s)) {
         return Err(Code::BAD_REQUEST);
     }
-    query(move || Ok(json!({"runs":archive::page(&repo.state,q.before,q.sha.as_deref())?}))).await
+    query(move || {
+        let mut runs = archive::page(&repo.state, q.before, q.sha.as_deref())?;
+        if let Some(source) = app.record_sources.get(&alias) {
+            source.fill(&mut runs);
+        }
+        Ok(json!({"runs": runs}))
+    })
+    .await
 }
 
 async fn detail(
@@ -322,7 +342,14 @@ async fn detail(
     Path((alias, id)): Path<(String, u64)>,
 ) -> Http<Json<Value>> {
     let repo = app.repo(&g, &alias)?;
-    query(move || archive::detail(&repo.state, id)).await
+    query(move || {
+        let mut run = archive::detail(&repo.state, id)?;
+        if let Some(source) = app.record_sources.get(&alias) {
+            source.fill(std::slice::from_mut(&mut run));
+        }
+        Ok(run)
+    })
+    .await
 }
 
 #[derive(Deserialize)]
@@ -590,15 +617,25 @@ fn routes(app: App) -> Router {
 }
 
 pub(crate) fn start(mut args: impl Iterator<Item = String>) -> Result<()> {
-    let usage = "zipci server start [--config FILE] [--viewer-only]";
+    let usage = "zipci server start [--config FILE] [--viewer-only] [--record-source ALIAS=DIR]";
     let mut path = None;
     let mut viewer_only = false;
+    let mut record_sources = BTreeMap::new();
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--config" if path.is_none() => {
                 path = Some(args.next().ok_or_else(|| anyhow::anyhow!(usage))?)
             }
             "--viewer-only" if !viewer_only => viewer_only = true,
+            "--record-source" => {
+                let arg = args.next().ok_or_else(|| anyhow::anyhow!(usage))?;
+                let (alias, dir) = arg.split_once('=').ok_or_else(|| anyhow::anyhow!(usage))?;
+                let source = subjects::Source::new(dir.into())?;
+                ensure!(
+                    record_sources.insert(alias.to_owned(), source).is_none(),
+                    "duplicate --record-source"
+                );
+            }
             _ => anyhow::bail!(usage),
         }
     }
@@ -611,7 +648,7 @@ pub(crate) fn start(mut args: impl Iterator<Item = String>) -> Result<()> {
     };
     let cfg = Settings::read(path.as_ref())?;
     let addr = hook::loopback(&cfg.listen)?;
-    let app = Arc::new(Server::load(cfg, viewer_only)?);
+    let app = Arc::new(Server::load(cfg, viewer_only, record_sources)?);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?
