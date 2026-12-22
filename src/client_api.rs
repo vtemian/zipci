@@ -23,6 +23,10 @@ zipci results ID [--json]
 zipci artifact ID --path JOB/FILE --output NEW_FILE [--json]
 zipci rerun ID [--failed | --target JOB] [--config FILE] [--json]
 zipci cancel ID [--config FILE] [--json]
+zipci deploy list [--before ID]
+zipci deploy request RUN_ID --environment NAME
+zipci deploy <approve|reject|rollback|confirm-applied|confirm-unchanged> DEPLOYMENT_ID
+Deployment commands return JSON. Review the current state and authorization before any write.
 All accept --repo ALIAS and --config FILE (default ~/.config/zipci/client.toml).";
 
 #[derive(Deserialize)]
@@ -337,6 +341,23 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     if action == "service" {
         return service::run(args);
     }
+    let mut environment = None;
+    let deploy = if action == "deploy" {
+        match args.next().as_deref() {
+            Some("--help" | "-h") => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            Some(
+                name @ ("list" | "request" | "approve" | "reject" | "rollback" | "confirm-applied"
+                | "confirm-unchanged"),
+            ) => Some(name.to_string()),
+            _ => bail!("{HELP}"),
+        }
+    } else {
+        None
+    };
+    let list = action == "runs" || deploy.as_deref() == Some("list");
     let mut failed = false;
     let mut repo = None;
     let (mut path, mut output) = (None, None);
@@ -367,7 +388,12 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
                 ensure!(crate::name_ok(&name), "invalid job name");
                 job = Some(name);
             }
-            "--before" if action == "runs" && before.is_none() => {
+            "--environment" if deploy.as_deref() == Some("request") && environment.is_none() => {
+                let name = args.next().context("--environment requires NAME")?;
+                ensure!(crate::name_ok(&name), "invalid environment name");
+                environment = Some(name);
+            }
+            "--before" if list && before.is_none() => {
                 before = Some(run_id(&args.next().context("--before requires ID")?)?)
             }
             "--job" if action == "logs" && job.is_none() => {
@@ -378,9 +404,7 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--follow" if action == "logs" && !follow => follow = true,
             "--failed" if action == "rerun" && !failed => failed = true,
-            _ if action != "runs" && id.is_none() && !arg.starts_with('-') => {
-                id = Some(run_id(&arg)?)
-            }
+            _ if !list && id.is_none() && !arg.starts_with('-') => id = Some(run_id(&arg)?),
             "--json" if !structured => structured = true,
             "--help" | "-h" => help = true,
             _ => bail!("{HELP}"),
@@ -398,6 +422,29 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     let mut client = Client::load(config)?;
     if let Some(alias) = repo {
         client.repo = alias;
+    }
+    if let Some(operation) = deploy {
+        ensure!(!client.repo.is_empty(), "missing repository alias");
+        let base = format!("repos/{}/deployments", client.repo);
+        let result = match operation.as_str() {
+            "list" => {
+                let suffix = before.map(|id| format!("?before={id}")).unwrap_or_default();
+                client.api(&format!("{base}{suffix}"), None)?
+            }
+            "request" => {
+                let environment = environment.context("--environment required")?;
+                let run_id = id.context("expected a run ID")?;
+                client.api(
+                    &base,
+                    Some(&json!({"environment":environment, "run_id":run_id})),
+                )?
+            }
+            _ => {
+                let id = id.context("expected a deployment ID")?;
+                client.api(&format!("{base}/{id}/{operation}"), Some(&json!({})))?
+            }
+        };
+        return print_json(&result);
     }
     if action == "artifact" {
         return client.artifact(

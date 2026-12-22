@@ -1493,6 +1493,7 @@ impl Run<'_> {
 }
 const HELP: &str = "ZipCI
 
+  zipci deploy --help                  Inspect deployments and manage approvals
   zipci service --help                 Connect GitHub, review and approve repositories
   zipci runs                           List recent runs on a ZipCI service
   zipci show ID                        Inspect a run and its jobs as JSON
@@ -1512,6 +1513,7 @@ Other commands include worker, listen, guest, fingerprint and --version.";
 
 const CLIENT_HELP: &str = "ZipCI client
 
+  zipci client deploy --help
   zipci client service <status|connect|discover|preview|approve|repos> [--config FILE] [--json]
   zipci client runs [--repo ALIAS] [--before ID] [--config FILE] [--json]
   zipci client artifact ID --path JOB/FILE --output NEW_FILE [--repo ALIAS] [--config FILE] [--json]
@@ -1616,7 +1618,8 @@ fn cli() -> Result<()> {
             (true, "connections") => return onboard::run(&action, args, true),
             (
                 true,
-                "service" | "runs" | "show" | "results" | "artifact" | "logs" | "rerun" | "cancel",
+                "service" | "deploy" | "runs" | "show" | "results" | "artifact" | "logs" | "rerun"
+                | "cancel",
             ) => {}
             (true, "init" | "run" | "plan" | "graph" | "diff" | "check" | "import") => {}
             _ => anyhow::bail!("{help}"),
@@ -1624,7 +1627,15 @@ fn cli() -> Result<()> {
     }
     if matches!(
         action.as_str(),
-        "service" | "runs" | "show" | "results" | "artifact" | "logs" | "rerun" | "cancel"
+        "service"
+            | "deploy"
+            | "runs"
+            | "show"
+            | "results"
+            | "artifact"
+            | "logs"
+            | "rerun"
+            | "cancel"
     ) {
         return client_api::run(&action, args);
     }
