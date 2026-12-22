@@ -1554,6 +1554,8 @@ const CLIENT_HELP: &str = "ZipCI client
 
 Pipeline commands accept --pipeline FILE, --target JOB, --repo DIR and --rev COMMIT.
 For local execution use --profile FILE in place of --connection NAME.
+For a local run with a committed workflow, --provision tools, dependencies or
+unix:/path/to/socket selects an environment instead of --profile.
 For a worker pool use --profile FILE and --workers FILE.
 Run and plan also accept --state DIR, --shared-cache DIR, --bundles DIR,
 --profiles DIR, --batch-profile NAME, --observer FILE and --batch-helper LINUX_ZIPCI.";
@@ -1767,6 +1769,7 @@ fn pipeline_cli(
                     | "--pipeline"
                     | "--repo"
                     | "--rev"
+                    | "--provision"
                     | "--profile"
                     | "--profiles"
                     | "--connection"
@@ -1789,6 +1792,21 @@ fn pipeline_cli(
             .filter(|v| !v.starts_with("--"))
             .with_context(|| format!("{k} needs a value"))?;
         ensure!(cfg.insert(k.clone(), v).is_none(), "duplicate flag {k}");
+    }
+    if cfg.contains_key("--provision") {
+        ensure!(
+            action == "run"
+                && [
+                    "--connection",
+                    "--workers",
+                    "--profile",
+                    "--profiles",
+                    "--pipeline"
+                ]
+                .iter()
+                .all(|k| !cfg.contains_key(*k)),
+            "--provision requires a local run with a committed workflow and no explicit profiles"
+        );
     }
     *stage = "repository";
     let repo = Repository::open(
@@ -1914,10 +1932,31 @@ fn pipeline_cli(
         }
         return Ok(());
     }
+    let expected = if let Some(mode) = cfg.get("--provision") {
+        *stage = "environment";
+        repo.selections(&pipeline)?;
+        if let Some(jobs) = cfg.get("--jobs") {
+            ensure!(
+                (1..=64).contains(&jobs.parse::<usize>()?),
+                "--jobs must be 1–64"
+            );
+        }
+        let selection = environment::select(mode, &repo, &pipeline)?;
+        cfg.insert("--profile".into(), selection.profile);
+        if let Some(dir) = selection.profiles {
+            cfg.insert("--profiles".into(), dir);
+        }
+        selection.identity
+    } else {
+        None
+    };
     *stage = "worker";
     let profile = Profile::load(Path::new(
         cfg.get("--profile").context("--profile required")?,
     ))?;
+    if let Some(id) = expected {
+        ensure!(profile.id == id, "provisioned profile identity mismatch");
+    }
     let pool = cfg
         .get("--workers")
         .map(|p| workers::Pool::load(Path::new(p)))

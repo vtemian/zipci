@@ -20,6 +20,7 @@ jobs:
       - run: python3 tests/test_compare_inputs.py
       - run: python3 tests/test_dependency_snapshot.py
       - run: python3 tests/test_provision.py
+      - run: python3 tests/test_environment_pool.py
       - run: python3 tests/test_package_release.py
       - run: python3 tests/test_console.py
       - run: cargo run --locked -- check
