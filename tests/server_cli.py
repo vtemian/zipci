@@ -258,6 +258,10 @@ write=['studio']
             get("/api/repos/studio/runs/99/rerun", 403, key, headers, {})
             get("/api/repos/studio/runs/99/rerun", 403, writer, body={})
             get("/api/repos/studio/runs/99/cancel", 409, writer, headers, {})
+            for action, body in [("cancel", {"target":"unit"}), ("rerun", {"target":"../etc"}),
+                                 ("rerun", {"target":"unit", "failed":True})]:
+                get("/api/repos/studio/runs/99/" + action, 400, writer, headers, body)
+            get("/api/repos/studio/runs/99/rerun", 409, writer, headers, {"target":"unit"})
             state = root / "studio.state"
             streaming(port, key, state)
             artifact = state / "attempts/1/artifacts/unit"
@@ -277,6 +281,19 @@ write=['studio']
             assert response.getheader("Content-Disposition") == "attachment"
             assert response.read() == data
             conn.close()
+            # Download arbitrary bytes privately, without replacing an existing file.
+            private(root / "client-token", key)
+            private(root / "client-config", f'server="http://127.0.0.1:{port}"\ntoken_file="client-token"')
+            output = root / "download"
+            blob = b"\xff\n200\0"
+            (artifact / "blob").write_bytes(blob)
+            cmd = [binary, "artifact", "1", "--path", "unit/blob", "--output", output,
+                   "--config", root / "client-config", "--repo", "studio", "--json"]
+            assert json.loads(subprocess.check_output(cmd))["bytes"] == len(blob)
+            assert output.read_bytes() == blob and output.stat().st_mode & 0o777 == 0o600
+            output.write_bytes(b"existing")
+            assert subprocess.run(cmd, capture_output=True).returncode and output.read_bytes() == b"existing"
+            output.unlink()
             assert get(endpoint)["data_expired"] is False
             # Even surviving files must become unavailable after expiration.
             with sqlite3.connect(state / "history.sqlite3") as db:
@@ -287,6 +304,7 @@ write=['studio']
             assert "Log expired" in get(endpoint + "/logs?job=unit")["text"]
             get(endpoint + "/artifacts?path=unit/junit.xml", 404)
             get(endpoint + "/results", 404)
+            assert subprocess.run(cmd, capture_output=True).returncode and not output.exists()
         finally:
             proc.terminate()
             assert key not in proc.communicate(timeout=5)[1]

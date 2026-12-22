@@ -60,7 +60,13 @@ if "fetch" in args:
         assert all(secret not in a and auth not in a for a in args)
     else:
         assert args[-2] == "git@github.com:demo/app.git"
-    assert args[-1] in ("+refs/heads/main:refs/zipci/incoming", "+refs/pull/7/head:refs/zipci/incoming")
+    head = (root / "repo/.git/refs/heads/main").read_text().strip()
+    exact = "+" + head + ":refs/zipci/incoming"
+    assert args[-1] in ("+refs/heads/main:refs/zipci/incoming", exact)
+    if (root / "missing-pr-ref").exists():
+        assert args[-1] == exact
+        (root / "missing-pr-ref").unlink()
+        sys.exit(128)
     args[-2] = str(root / "repo")
     with (root / "fetches").open("a") as f:
         print("fetch", file=f)
@@ -122,7 +128,7 @@ def test(binary, root, kvm_profile=None):
     git("add", "zipci.toml")
     git("commit", "-qm", "test")
     sha = git("rev-parse", "HEAD")
-    git("update-ref", "refs/pull/7/head", sha)
+    # Simulate the interval before GitHub exposes refs/pull/7/head.
     profile.write_text(f"id='{'a' * 64}'\nfirecracker='absent'\nsnapshot='s'\nmemory='m'\nrootfs='r'\n")
     profile.chmod(0o600)
 
@@ -413,10 +419,12 @@ write=["demo"]
             send(dict(push, after="b" * 40), 202)
             assert phase(2, "stale", sent=False)["failure_stage"] == "fetch"
             assert cli("show", "--id", 2)["report"] is None
+            (root / "missing-pr-ref").touch()
             send(event, 202, review)
             # A PR cannot consume a push cache hit even for the same SHA.
             expected = "success" if kvm_profile else "failure"
             phase(3, expected)
+            assert not (root / "missing-pr-ref").exists()
             assert statuses[2:] == [("zipci/pull-request", "pending"), ("zipci/pull-request", expected)]
             assert len(seen) == 6  # Before fetch, after fetch and after posting pending.
             if kvm_profile:

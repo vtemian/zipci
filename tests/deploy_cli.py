@@ -104,7 +104,22 @@ command='{command}'
                     assert str(root).encode() not in data
                     return json.loads(data)
 
+            def cli(who, *args, error=None):
+                path = root / "client"
+                private(path, f'server="http://127.0.0.1:{port}"\ntoken_file="{who}"')
+                result = subprocess.run([binary, "deploy", *args, "--config", path, "--repo", "app", "--json"],
+                                        capture_output=True, timeout=10, text=True)
+                if error:
+                    assert result.returncode and error in result.stderr, result.stderr
+                    return
+                assert not result.returncode, result.stderr
+                return json.loads(result.stdout)
+
             create = dict(environment="production", run_id=1)
+            assert cli("reader", "list") == api("reader")
+            cli("writer", "request", "1", "--environment", "production", error="403")
+            cli("owner", "request", "1", error="--environment required")
+            cli("owner", "approve", "1", "--environment", "test", error="zipci deploy")
             assert not api("reader")["environments"][0]["can_deploy"]
             for who in ("reader", "writer", "reviewer"):
                 api(who, body=create, status=403)
@@ -113,14 +128,14 @@ command='{command}'
             api(body=dict(create, run_id=2), status=409)
             api(body=dict(create, run_id=3), status=409)
             api(body=dict(create, run_id=5), status=409)
-            pending = api(body=create)
+            pending = cli("owner", "request", "1", "--environment", "production")
             assert pending["status"] == "pending" and not pending["can_approve"]
             assert pending["ref"] == "refs/heads/main" and pending["sha"] == "1"*40
             api(body=create, status=409)
             assert not api()["environments"][0]["can_deploy"]
             assert api("reviewer")["deployments"][0]["can_approve"]
             api("owner", "/1/reject", {}, 403)
-            assert api("reviewer", "/1/reject", {})["status"] == "rejected"
+            assert cli("reviewer", "reject", "1")["status"] == "rejected"
             api("reviewer", "/1/reject", {}, 409)
             assert not (root / "ran").exists()
 
@@ -138,7 +153,7 @@ command='{command}'
             assert api(body=create)["id"] == 2
             for who in ("owner", "writer", "reader"):
                 api(who, "/2/approve", {}, 403)
-            assert api("reviewer", "/2/approve", {})["status"] == "running"
+            assert cli("reviewer", "approve", "2")["status"] == "running"
             api("reviewer", "/2/approve", {}, 409)
             api(body=create, status=409)
             (root / "hold").unlink()
@@ -173,7 +188,7 @@ command='{command}'
             api("owner", "/5/rollback", {"run_id": 3}, 422)
             with sqlite3.connect(state / "history.sqlite3") as db:
                 db.execute("DELETE FROM runs WHERE id=1")
-            rollback = api(suffix="/5/rollback", body={})
+            rollback = cli("owner", "rollback", "5")
             assert rollback["rollback_of"] == 5 and rollback["run_id"] == 1
             assert rollback["status"] == "pending" and rollback["sha"] == "1"*40
             api(suffix="/5/rollback", body={}, status=409)
@@ -185,7 +200,7 @@ command='{command}'
             ]
             api(suffix="/5/rollback", body={}, status=409)
             assert api()["environments"][0]["current"] == 6
-            assert api(suffix="?before=5")["deployments"][0]["id"] == 4
+            assert cli("owner", "list", "--before", "5")["deployments"][0]["id"] == 4
 
             # Crash with one pending request and another environment in flight.
             assert api(body=dict(create, environment="uat", run_id=4))["status"] == "pending"

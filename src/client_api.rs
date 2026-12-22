@@ -12,18 +12,28 @@ use std::{
     process::{Command, Stdio},
 };
 
+mod service;
+
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const STATUS_BYTES: usize = 4; // curl appends a newline and three digits.
 const HELP: &str = "zipci runs [--before ID] [--config FILE] [--json]
 zipci logs ID [--job NAME] [--follow] [--offset N] [--config FILE] [--json]
-zipci rerun ID [--failed] [--config FILE] [--json]
+zipci show ID [--json]
+zipci results ID [--json]
+zipci artifact ID --path JOB/FILE --output NEW_FILE [--json]
+zipci rerun ID [--failed | --target JOB] [--config FILE] [--json]
 zipci cancel ID [--config FILE] [--json]
-Default configuration is ~/.config/zipci/client.toml.";
+zipci deploy list [--before ID]
+zipci deploy request RUN_ID --environment NAME
+zipci deploy <approve|reject|rollback|confirm-applied|confirm-unchanged> DEPLOYMENT_ID
+Deployment commands return JSON. Review the current state and authorization before any write.
+All accept --repo ALIAS and --config FILE (default ~/.config/zipci/client.toml).";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Client {
     server: String,
+    #[serde(default)]
     repo: String,
     token_file: PathBuf,
 }
@@ -93,7 +103,10 @@ impl Client {
             origin(&client.server),
             "server must be an HTTPS origin or literal loopback HTTP origin"
         );
-        ensure!(crate::name_ok(&client.repo), "invalid repository alias");
+        ensure!(
+            client.repo.is_empty() || crate::name_ok(&client.repo),
+            "invalid repository alias"
+        );
         client.token_file = path
             .parent()
             .context("missing config directory")?
@@ -102,6 +115,59 @@ impl Client {
     }
 
     fn request(&self, path: &str, body: Option<&Value>) -> Result<Value> {
+        ensure!(
+            !self.repo.is_empty(),
+            "missing repository alias in client config"
+        );
+        self.api(&format!("repos/{}/runs{path}", self.repo), body)
+    }
+
+    fn api(&self, path: &str, body: Option<&Value>) -> Result<Value> {
+        // A report may expand thousands of JUnit cases with repeated suite names.
+        let limit = if path.ends_with("/results") {
+            32 * 1024 * 1024
+        } else {
+            MAX_BODY
+        };
+        let bytes = self.transfer(path, body, limit, "application/json")?;
+        Ok(serde_json::from_slice(&bytes)?)
+    }
+
+    fn artifact(&self, id: u64, name: &str, output: &Path) -> Result<()> {
+        ensure!(!self.repo.is_empty(), "missing repository alias");
+        ensure!(
+            crate::wire::path_ok(name)
+                && name
+                    .split_once('/')
+                    .is_some_and(|(job, _)| crate::name_ok(job)),
+            "expected JOB/FILE"
+        );
+        let query = form_urlencoded::Serializer::new(String::new())
+            .append_pair("path", name)
+            .finish();
+        let path = format!("repos/{}/runs/{id}/artifacts?{query}", self.repo);
+        let bytes = self.transfer(
+            &path,
+            None,
+            crate::results::MAX_DOWNLOAD as usize,
+            "application/octet-stream",
+        )?;
+        let mut file =
+            tempfile::NamedTempFile::new_in(output.parent().context("missing output directory")?)?;
+        file.write_all(&bytes)?;
+        file.as_file().sync_all()?;
+        file.persist_noclobber(output)
+            .context("cannot publish artifact to new output file")?;
+        print_json(&json!({"id":id,"path":name,"bytes":bytes.len()}))
+    }
+
+    fn transfer(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        limit: usize,
+        accept: &str,
+    ) -> Result<Vec<u8>> {
         let text = read(&self.token_file, true).context("reading client token")?;
         let token = text.trim_end_matches(['\r', '\n']);
         ensure!(
@@ -122,56 +188,83 @@ impl Client {
             "--proto",
             "=https,http",
             "--max-time",
-            "15",
+            // Preview and approval may inspect six workflows over sequential API calls.
+            if path.starts_with("setup") {
+                "150"
+            } else {
+                "15"
+            },
             "--max-filesize",
-            &MAX_BODY.to_string(),
+            &limit.to_string(),
             "--header",
-            "@-",
-            "--header",
-            "Accept: application/json",
+            &format!("Accept: {accept}"),
             "--write-out",
             "\n%{http_code}",
         ]);
-        if let Some(data) = body {
+        let input = if let Some(data) = body {
             curl.args([
                 "--header",
                 "Content-Type: application/json",
                 "--header",
                 "X-ZipCI-Request: 1",
-                "--data-binary",
-                &data.to_string(),
+                "--config",
+                "-",
             ]);
-        }
+            // JSON-quote the compact, single-line JSON body for curl's config parser.
+            // Neither the service bearer nor GitHub credentials belong in argv.
+            format!(
+                "header = \"Authorization: Bearer {token}\"\ndata-binary = {}\n",
+                json!(data.to_string())
+            )
+        } else {
+            curl.args(["--header", "@-"]);
+            format!("Authorization: Bearer {token}\n")
+        };
         let mut child = curl
-            .arg(format!(
-                "{}/api/repos/{}/runs{path}",
-                self.server, self.repo
-            ))
+            .arg(format!("{}/api/{path}", self.server))
             .stderr(Stdio::null())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .context("starting curl")?;
-        let sent = writeln!(child.stdin.take().unwrap(), "Authorization: Bearer {token}");
+        let sent = child.stdin.take().unwrap().write_all(input.as_bytes());
         let mut data = Vec::new();
         let received = child
             .stdout
             .take()
             .unwrap()
-            .take((MAX_BODY + STATUS_BYTES + 1) as u64)
+            .take((limit + STATUS_BYTES + 1) as u64)
             .read_to_end(&mut data);
         let status = child.wait()?;
         sent?;
         ensure!(
-            received? <= MAX_BODY + STATUS_BYTES && status.success(),
-            "ZipCI request failed or response too large"
+            received? <= limit + STATUS_BYTES && status.success(),
+            "ZipCI request failed or response too large, check current state before repeating a write"
         );
-        let (body, code) = std::str::from_utf8(&data)?
-            .rsplit_once('\n')
+        let end = data
+            .len()
+            .checked_sub(STATUS_BYTES)
             .context("missing HTTP status")?;
-        let code = code.parse::<u16>()?;
-        ensure!((200..300).contains(&code), "ZipCI returned HTTP {code}");
-        Ok(serde_json::from_str(body)?)
+        ensure!(data[end] == b'\n', "missing HTTP status");
+        let code = std::str::from_utf8(&data[end + 1..])?.parse::<u16>()?;
+        if !(200..300).contains(&code) {
+            let hint = match (code, path) {
+                (401, _) => "check the service token",
+                (403, _) => "check service permissions",
+                (409, "setup/approve") => {
+                    "check registered repositories, key uniqueness and a fresh preview"
+                }
+                (409, "setup") => "check service status before connecting again",
+                (422, "setup/preview") => {
+                    "check the native pipeline or migrate unsupported workflows"
+                }
+                (502, _) => "check the GitHub credential, repository access and connectivity",
+                _ => "inspect service state before retrying",
+            };
+            bail!("ZipCI returned HTTP {code}, {hint}");
+        }
+        data.truncate(end);
+        Ok(data)
     }
 }
 
@@ -270,31 +363,90 @@ fn run_id(text: &str) -> Result<u64> {
     Ok(n)
 }
 
-pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+pub fn run(action: &str, args: impl Iterator<Item = String>) -> Result<()> {
+    let args: Vec<_> = args.collect();
+    let structured = args.iter().any(|a| a == "--json");
+    let usage = match action {
+        "service" => service::HELP,
+        _ => HELP,
+    };
+    if structured && args.iter().any(|a| matches!(a.as_str(), "-h" | "--help")) {
+        return print_json(&json!({"ok":true,"usage":usage}));
+    }
+    let result = execute(action, args.into_iter());
+    if let Err(error) = &result {
+        if structured {
+            print_json(&json!({"ok":false, "error":format!("{error:#}")}))?;
+        }
+    }
+    result
+}
+
+fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
+    if action == "service" {
+        return service::run(args);
+    }
+    let mut environment = None;
+    let deploy = if action == "deploy" {
+        match args.next().as_deref() {
+            Some("--help" | "-h") => {
+                println!("{HELP}");
+                return Ok(());
+            }
+            Some(
+                name @ ("list" | "request" | "approve" | "reject" | "rollback" | "confirm-applied"
+                | "confirm-unchanged"),
+            ) => Some(name.to_string()),
+            _ => bail!("{HELP}"),
+        }
+    } else {
+        None
+    };
+    let list = action == "runs" || deploy.as_deref() == Some("list");
     let mut failed = false;
+    let mut repo = None;
+    let (mut path, mut output) = (None, None);
     let (mut id, mut job, mut follow, mut offset) = (None, None, false, None);
     let (mut config, mut before, mut structured, mut help) = (None, None, false, false);
     while let Some(arg) = args.next() {
+        let mut next = || args.next().filter(|v| !v.starts_with('-') && !v.is_empty());
         match arg.as_str() {
             "--config" if config.is_none() => {
-                config = Some(PathBuf::from(
-                    args.next().context("--config requires FILE")?,
-                ))
+                config = Some(PathBuf::from(next().context("--config requires FILE")?))
             }
-            "--before" if action == "runs" && before.is_none() => {
-                before = Some(run_id(&args.next().context("--before requires ID")?)?)
+            "--repo" if repo.is_none() => {
+                let name = next().context("--repo requires ALIAS")?;
+                ensure!(crate::name_ok(&name), "invalid repository alias");
+                repo = Some(name);
+            }
+            "--path" if action == "artifact" && path.is_none() => {
+                path = Some(next().context("--path requires JOB/FILE")?)
+            }
+            "--output" if action == "artifact" && output.is_none() => {
+                output = Some(PathBuf::from(next().context("--output requires NEW_FILE")?))
+            }
+            "--target" if action == "rerun" && job.is_none() => {
+                let name = next().context("--target requires JOB")?;
+                ensure!(crate::name_ok(&name), "invalid job name");
+                job = Some(name);
+            }
+            "--environment" if deploy.as_deref() == Some("request") && environment.is_none() => {
+                let name = next().context("--environment requires NAME")?;
+                ensure!(crate::name_ok(&name), "invalid environment name");
+                environment = Some(name);
+            }
+            "--before" if list && before.is_none() => {
+                before = Some(run_id(&next().context("--before requires ID")?)?)
             }
             "--job" if action == "logs" && job.is_none() => {
-                job = Some(args.next().context("--job requires NAME")?)
+                job = Some(next().context("--job requires NAME")?)
             }
             "--offset" if action == "logs" && offset.is_none() => {
-                offset = Some(args.next().context("--offset requires N")?.parse::<u64>()?)
+                offset = Some(next().context("--offset requires N")?.parse::<u64>()?)
             }
             "--follow" if action == "logs" && !follow => follow = true,
             "--failed" if action == "rerun" && !failed => failed = true,
-            _ if action != "runs" && id.is_none() && !arg.starts_with('-') => {
-                id = Some(run_id(&arg)?)
-            }
+            _ if !list && id.is_none() && !arg.starts_with('-') => id = Some(run_id(&arg)?),
             "--json" if !structured => structured = true,
             "--help" | "-h" => help = true,
             _ => bail!("{HELP}"),
@@ -308,10 +460,50 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
         }
         return Ok(());
     }
+    ensure!(!(failed && job.is_some()), "choose --failed or --target");
+    let mut client = Client::load(config)?;
+    if let Some(alias) = repo {
+        client.repo = alias;
+    }
+    if let Some(operation) = deploy {
+        ensure!(!client.repo.is_empty(), "missing repository alias");
+        let base = format!("repos/{}/deployments", client.repo);
+        let result = match operation.as_str() {
+            "list" => {
+                let suffix = before.map(|id| format!("?before={id}")).unwrap_or_default();
+                client.api(&format!("{base}{suffix}"), None)?
+            }
+            "request" => {
+                let environment = environment.context("--environment required")?;
+                let run_id = id.context("expected a run ID")?;
+                client.api(
+                    &base,
+                    Some(&json!({"environment":environment, "run_id":run_id})),
+                )?
+            }
+            _ => {
+                let id = id.context("expected a deployment ID")?;
+                client.api(&format!("{base}/{id}/{operation}"), Some(&json!({})))?
+            }
+        };
+        return print_json(&result);
+    }
+    if action == "artifact" {
+        return client.artifact(
+            id.context("expected a run ID")?,
+            &path.context("--path required")?,
+            &output.context("--output required")?,
+        );
+    }
+    if matches!(action, "show" | "results") {
+        let id = id.context("expected a run ID")?;
+        let suffix = if action == "results" { "/results" } else { "" };
+        return print_json(&client.request(&format!("/{id}{suffix}"), None)?);
+    }
     if action == "logs" {
         let id = id.context("logs requires a run ID")?;
         return logs(
-            &Client::load(config)?,
+            &client,
             id,
             job.as_deref().unwrap_or("@runner"),
             follow,
@@ -321,15 +513,17 @@ pub fn run(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     }
     if matches!(action, "rerun" | "cancel") {
         let id = id.context("expected a run ID")?;
-        let run = Client::load(config)?
-            .request(&format!("/{id}/{action}"), Some(&json!({"failed":failed})))?;
+        let mut body = json!({"failed":failed});
+        if let Some(name) = job {
+            body["target"] = json!(name);
+        }
+        let run = client.request(&format!("/{id}/{action}"), Some(&body))?;
         return if structured {
             print_json(&run)
         } else {
             display(&run)
         };
     }
-    let client = Client::load(config)?;
     let page = client.request(
         &before.map(|id| format!("?before={id}")).unwrap_or_default(),
         None,

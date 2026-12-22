@@ -43,6 +43,8 @@ Return zero after confirming the rollout. A nonzero exit, spawn error or timeout
 
 ## Request, approve and roll back
 
+From a [configured client](client-api.md) use `zipci deploy list --repo app --json`. Pass the same alias on each command or set it in the client file. An authorized requester uses `zipci deploy request 418 --environment production --repo app --json`. Record the returned deployment ID, for example 17. A separate reviewer verifies the run and full SHA with their own credentials before running `zipci deploy approve 17 --repo app --json` or `zipci deploy reject 17 --repo app --json`. Poll the list until terminal. To request the preceding successful revision of the current deployment use `zipci deploy rollback 17 --repo app --json`. Use `--before ID` with list to paginate.
+
 All endpoints are relative to `/api/repos/{alias}/deployments`. Use an authenticated session or bearer token. POST requests require `Content-Type: application/json` and `X-ZipCI-Request: 1`.
 
 | Request | JSON body | Result |
@@ -65,8 +67,8 @@ A restart closes an unapproved request as `interrupted`. No command ran, so the 
 
 While any release is uncertain, the environment returns `current` as `null` and blocks new releases and rollbacks. The `uncertain` field includes the deployment to check, even on older history pages. Other environments remain available.
 
-1. Open **Deployments** in the console and find **Needs verification**. Check the live revision and the release system’s audit trail against the deployment ID, run ID and full SHA. If the result is partial or ambiguous, keep the environment blocked until you can establish a known state.
-2. A person other than the requester with repository `write` and `approve` must confirm the outcome, even for an automatic test deployment. Choose **Confirm applied** for a verified rollout or **Confirm unchanged** if the previous state remained in place. Neither action runs the command.
+1. Run `zipci deploy list --repo app --json` and locate the uncertain deployment. Check the live revision and the release system’s audit trail against the deployment ID, run ID and full SHA. If the result is partial or ambiguous, keep the environment blocked until you can establish a known state.
+2. A person other than the requester with repository `write` and `approve` must confirm the outcome, even for an automatic test deployment. Use `zipci deploy confirm-applied ID --repo app --json` for a verified rollout or `zipci deploy confirm-unchanged ID --repo app --json` if the previous state remained in place. Neither action runs the command.
 3. Refresh the collection. ZipCI records the approver’s principal, outcome and reconciliation time. The deployment shows `reconciled` in Unix seconds and status `success` or `unchanged`. A second confirmation returns HTTP 409.
 
 On upgrade, older interrupted releases with a start time also require reconciliation. Verify those in chronological order using the release history. ZipCI rebuilds the rollback target from confirmed successes, including any recovered deployment that took effect before a later recorded success.

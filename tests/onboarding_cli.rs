@@ -442,6 +442,7 @@ fn server_setup_dry_run_needs_no_privileges_or_host_tools() -> Result<()> {
         preview["dashboard_config"],
         "/srv/zipci/dashboard/server.toml"
     );
+    assert_eq!(preview["client_config"], "/srv/zipci/dashboard/client.toml");
     assert_eq!(
         preview["owner_token_file"],
         "/srv/zipci/dashboard/owner.token"

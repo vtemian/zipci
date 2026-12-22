@@ -520,6 +520,7 @@ impl Config {
         Ok(report)
     }
 
+    #[cfg(test)]
     fn control(&self, id: u64, rerun: bool, failed_only: bool) -> Result<Run> {
         self.control_target(id, rerun, failed_only, None)
     }
@@ -932,7 +933,15 @@ impl Config {
             );
         }
         let reference = match &r.target.review {
-            Some(pr) => format!("refs/pull/{}/head", pr.number),
+            // The synthetic refs/pull/N/head may lag a signed delivery. trusted()
+            // checks this exact same-repository head both before and after fetch.
+            Some(_) => {
+                ensure!(
+                    r.target.sha.len() == 40 && r.target.sha.bytes().all(|b| b.is_ascii_hexdigit()),
+                    "invalid PR head"
+                );
+                r.target.sha.clone()
+            }
             None => format!("refs/heads/{}", self.branch),
         };
         let (mut fetch, url) = self.git_remote()?;
@@ -949,24 +958,49 @@ impl Config {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        match self.supervise(r.id, &mut fetch, Duration::from_secs(300))? {
-            Phase::Success => {}
-            Phase::Cancelled => return Ok(Phase::Cancelled),
-            _ => bail!("fetch failed, check GitHub SSH access"),
-        }
-        let output = git()
-            .arg("-C")
-            .arg(repo)
-            .args(["rev-parse", "--verify", "refs/zipci/incoming^{commit}"])
-            .output()?;
-        ensure!(output.status.success(), "missing fetched commit");
-        Ok(
-            if String::from_utf8(output.stdout)?.trim() == r.target.sha {
-                Phase::Success
+        // The object can take time to reach the Git server serving this worker.
+        // Keep the original deadline and require the exact verified head on every attempt.
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut delays = [1, 3].into_iter();
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            ensure!(!remaining.is_zero(), "fetch timed out");
+            let phase = self.supervise(r.id, &mut fetch, remaining)?;
+            if phase == Phase::Cancelled {
+                return Ok(phase);
+            }
+            if phase == Phase::Success {
+                let output = git()
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["rev-parse", "--verify", "refs/zipci/incoming^{commit}"])
+                    .output()?;
+                ensure!(output.status.success(), "missing fetched commit");
+                if String::from_utf8(output.stdout)?.trim() == r.target.sha {
+                    return Ok(Phase::Success);
+                }
+            }
+            if let Some(seconds) = delays.next().filter(|_| r.target.review.is_some()) {
+                for _ in 0..seconds * 5 {
+                    if self.cancelled(r.id)? {
+                        return Ok(Phase::Cancelled);
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    ensure!(!remaining.is_zero(), "fetch timed out");
+                    thread::sleep(Duration::from_millis(200).min(remaining));
+                }
+                continue;
+            }
+            if phase == Phase::Success {
+                return Ok(Phase::Stale);
+            }
+            let transport = if self.https_fetch {
+                "HTTPS token and Contents read permission"
             } else {
-                Phase::Stale
-            },
-        )
+                "SSH access"
+            };
+            bail!("fetch failed, check GitHub {transport} and the requested ref");
+        }
     }
 
     fn profile_path(&self) -> &Path {

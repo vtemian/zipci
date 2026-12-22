@@ -1,6 +1,6 @@
 # Install ZipCI
 
-Install the same ZipCI version on the client and worker. The client reads your Git repository and caches results locally. On a cache miss, SSH starts a worker that restores a Firecracker microVM. Direct runs need no background service or additional listening port. GitHub triggers use a separate [loopback listener](github-integration.md).
+Install the same ZipCI version on the client and worker. The client reads your Git repository and caches results locally. On a cache miss, SSH starts a worker that restores a Firecracker microVM. Direct runs need no background service or additional listening port. For GitHub triggers use the [shared service](server.md) or a [standalone listener](github-integration.md).
 
 ## Install
 
@@ -14,7 +14,7 @@ sudo apt-get update
 sudo apt-get install -y zipci
 ```
 
-If the PPA is still publishing, download the [amd64 worker package](https://github.com/vtemian/zipci/releases/download/v0.1.2/zipci_0.1.2_amd64.deb) and check it against [SHA256SUMS](https://github.com/vtemian/zipci/releases/download/v0.1.2/SHA256SUMS). From the download directory, install it with `sudo apt-get install ./zipci_0.1.2_amd64.deb`. Continue with [server setup](#server).
+If the PPA is still publishing, download the [amd64 worker package](https://github.com/vtemian/zipci/releases/download/v0.2.0/zipci_0.2.0_amd64.deb) and check it against [SHA256SUMS](https://github.com/vtemian/zipci/releases/download/v0.2.0/SHA256SUMS). From the download directory, install it with `sudo apt-get install ./zipci_0.2.0_amd64.deb`. Continue with [server setup](#server).
 
 ### Homebrew
 
@@ -28,7 +28,7 @@ brew install vtemian/tap/zipci
 
 ## Development build
 
-The binary packages above provide 0.1.2. Automatic environment selection, migration reports, optimization, GitHub event management and matched benchmarks require the 0.2.0 sources. Use the same revision on both machines. From a checkout with Rust 1.85+ run `cargo build --release --locked` and use `target/release/zipci` for these commands. On the worker automatic sudo requires a reviewed, root-owned binary at `/usr/bin/zipci`. A custom installation can reuse a prebuilt [environment](runtime.md) with `--program /absolute/path/to/zipci`. Fresh worker setup uses the installed executable as the guest. Use a static Linux build or the protected GNU package at `/usr/bin/zipci`. The latter uses the Ubuntu loader, libc, libm and libgcc runtime. Manual `setup-server --guest` inputs must be static and pinned by SHA-256.
+Use the same revision on both machines. From a checkout with Rust 1.85+ run `cargo build --release --locked` and use `target/release/zipci` for these commands. On the worker automatic sudo requires a reviewed, root-owned binary at `/usr/bin/zipci`. A custom installation can reuse a prebuilt [environment](runtime.md) with `--program /absolute/path/to/zipci`. Fresh worker setup uses the installed executable as the guest. Use a static Linux build or the protected GNU package at `/usr/bin/zipci`. The latter uses the Ubuntu loader, libc, libm and libgcc runtime. Manual `setup-server --guest` inputs must be static and pinned by SHA-256.
 
 For a fresh, authorized worker installation, build on that Ubuntu host. After reviewing the revision and checking for an existing installation, place the binary with `sudo install -o root -g root -m 0755 target/release/zipci /usr/bin/zipci`. Avoid overwriting a package-managed binary. For the client, put the build directory first on PATH or use the absolute binary path, including for `client skill`. Confirm `zipci --version` and `zipci client --help --json` on the selected build.
 
@@ -41,6 +41,8 @@ zipci server setup
 ```
 
 Setup installs missing tools, grants the worker KVM access, creates a sealed shell snapshot and verifies it as the worker user. A root session uses the dedicated `zipci` account. Setup leaves SSH keys and policy unchanged. See [what setup installs](first-worker.md) and the [trust model](snapshots.md#trust-model).
+
+For shared CI, [start the service](first-worker.md#start-the-service) and [connect repositories from the terminal](client-api.md#connect-github-from-a-terminal). For direct SSH jobs, follow the client steps below.
 
 ## Client
 

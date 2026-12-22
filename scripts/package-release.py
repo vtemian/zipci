@@ -26,6 +26,7 @@ FILES = (
     "docs/benchmarks.md", "docs/caching.md", "docs/client-api.md", "docs/cloudflare.md", "docs/console.md",
     "docs/deployments.md", "docs/first-worker.md", "docs/github.md", "docs/github-checks.md", "docs/github-integration.md",
     "docs/install.md", "docs/pipelines.md", "docs/releases.md", "docs/results.md", "docs/server.md", "docs/snapshots.md", "docs/workers.md",
+    "docs/blob-cache.md", "docs/matched.md", "docs/optimization.md", "docs/runtime.md", "docs/shard-capacity.md",
     "skills/zipci/SKILL.md",
     "examples/shared-fixtures/zipci.toml",
     "scripts/init", "scripts/snapshot.py", "scripts/dependency_snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",

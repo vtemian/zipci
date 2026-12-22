@@ -16,7 +16,7 @@ use std::{
 };
 
 const MAX_PREVIOUS: usize = 10;
-const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_DOWNLOAD: u64 = 32 * 1024 * 1024;
 const MAX_ENTRIES: usize = 4096;
 const MAX_PATH: usize = 1024;
 const MAX_DEPTH: usize = 32;

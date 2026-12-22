@@ -6,6 +6,7 @@ use crate::github::{Config, lock, private_meta, web::session};
 use anyhow::{Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
@@ -55,6 +56,11 @@ pub(in crate::github::web) struct Request {
     repo: String,
     branch: String,
     digest: String,
+    #[serde(default)]
+    trusted_pr_authors: Vec<u64>,
+    #[serde(default)]
+    approvers: Vec<u64>,
+    webhook_key: Option<String>,
 }
 
 fn save(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -75,6 +81,7 @@ fn install(
     secret: &str,
     pipeline: &str,
     profile: &Path,
+    policy: &Request,
 ) -> Result<Config> {
     let m = profile.symlink_metadata()?;
     ensure!(
@@ -89,6 +96,7 @@ fn install(
         .tempdir_in(&parent)?;
     let spec = json!({
         "repo":target.repo,"branch":target.branch,"listen":"127.0.0.1:0","https_fetch":true,"profile":profile,
+        "trusted_pr_authors":policy.trusted_pr_authors,"approvers":policy.approvers,
         "state":dest.join("state"),"secret_file":dest.join("webhook.key"),
         "token_file":root.join(TOKEN),"pipeline":dest.join("pipeline.toml")
     });
@@ -109,30 +117,49 @@ pub(in crate::github::web) async fn approve(
     Json(req): Json<Request>,
 ) -> Http<Json<Value>> {
     let root = directory(&app, &user)?;
-    let Request {
-        alias,
-        repo,
-        branch,
-        digest,
-    } = req;
-    if !crate::name_ok(&alias) {
+    if !crate::name_ok(&req.alias)
+        || req
+            .trusted_pr_authors
+            .iter()
+            .chain(&req.approvers)
+            .any(|&id| id == 0 || id > i64::MAX as u64)
+    {
         return Err(Code::BAD_REQUEST);
     }
     blocking(move || {
         let auth = token(&root.join(TOKEN)).map_err(|_| Code::CONFLICT)?;
-        let target = Target { repo, branch };
+        let alias = req.alias.clone();
+        let target = Target {
+            repo: req.repo.clone(),
+            branch: req.branch.clone(),
+        };
         let preview = target.preview(&auth)?;
-        if preview.digest != digest {
+        if preview.digest != req.digest {
             return Err(Code::CONFLICT);
         }
-        let secret = session::nonce()?;
+        let secret = match &req.webhook_key {
+            Some(key)
+                if key.len() == 64
+                    && key.bytes().all(|b| b.is_ascii_hexdigit())
+                    && *key != auth
+                    && !app.tokens.contains_key(Sha256::digest(key).as_slice()) =>
+            {
+                key.clone()
+            }
+            Some(_) => return Err(Code::BAD_REQUEST),
+            None => session::nonce()?,
+        };
         let base = app.public_url.as_deref().unwrap_or("");
         let _guard = lock(&root.join("onboard.lock"), true).map_err(|_| Code::CONFLICT)?;
         let mut registry = app
             .registry
             .lock()
             .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
-        if registry.repos.contains_key(&alias)
+        if registry
+            .secrets
+            .values()
+            .any(|key| key == secret.as_bytes())
+            || registry.repos.contains_key(&alias)
             || root
                 .join("repositories")
                 .join(&alias)
@@ -152,6 +179,7 @@ pub(in crate::github::web) async fn approve(
             &secret,
             &preview.pipeline,
             &app.onboarding_profile,
+            &req,
         )
         .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
         let key = config
@@ -165,7 +193,11 @@ pub(in crate::github::web) async fn approve(
             .map_err(|_| Code::SERVICE_UNAVAILABLE)?;
         registry.secrets.insert(alias.clone(), key);
         registry.repos.insert(alias.clone(), repo);
-        Ok(json!({"alias":alias,"secret":secret,"webhook":format!("{base}/github/{alias}")}))
+        let mut reply = json!({"alias":alias,"webhook":format!("{base}/github/{alias}")});
+        if req.webhook_key.is_none() {
+            reply["secret"] = json!(secret);
+        }
+        Ok(reply)
     })
     .await
 }

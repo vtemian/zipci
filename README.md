@@ -4,11 +4,10 @@ Self-hosted CI for trusted projects on bare metal. Run independent jobs in paral
 
 ## Operate CI through an agent
 
-The [ZipCI skill](skills/zipci/SKILL.md) covers setup, pipeline edits, GitHub webhooks and run management. Use a matching [development build](docs/install.md#development-build) on client and worker for these controls. Build from this checkout with Rust 1.85+ and install the skill for your agent.
+The [ZipCI skill](skills/zipci/SKILL.md) takes an agent from a fresh worker to a verified GitHub run without opening the dashboard. [Install ZipCI 0.2.0](docs/install.md) on the client and worker, then install the bundled skill.
 
 ```sh
-cargo build --release --locked
-target/release/zipci client skill --install codex
+zipci client skill --install codex
 ```
 
 Choose `claude` or `agents` for other skill directories. Restart the agent or give it the skill directly. Try these requests.
@@ -29,13 +28,22 @@ zipci server setup
 
 ## Run the CI service
 
-With this development build, start the [server](docs/server.md) as the worker account.
+Start the [server](docs/server.md) as the worker account.
 
 ```sh
 zipci server start
 ```
 
-Open the [console](docs/console.md) on the worker’s loopback port 8080, sign in with the private owner token and add a trusted repository. Review the pipeline and connect the GitHub webhook. A status link opens the exact run, where you can follow job logs, inspect tests, download artifacts and retry failures.
+In another worker shell, check the service and [connect GitHub from the terminal](docs/client-api.md#connect-github-from-a-terminal).
+
+```sh
+client=/srv/zipci/dashboard/client.toml
+zipci service status --config "$client" --json
+zipci service repos --config "$client" --json
+zipci service --help
+```
+
+Preview the pipeline and approve its exact digest before registering a signed webhook. Use `zipci show`, `zipci logs`, `zipci results` and `zipci artifact` to investigate runs. The [console](docs/console.md) is optional.
 
 Already using Cloudflare? [Connect a shared tunnel or create one](docs/cloudflare.md#connect-an-existing-tunnel) with `zipci server cloudflare setup`. Add `--dry-run` to preview viewer routes, DNS and optional Access before applying changes.
 
@@ -52,6 +60,6 @@ zipci client onboard --host ci --verify
 
 ZipCI checks your pipeline, converts a GitHub Actions workflow or creates a starter. It runs two sample jobs twice to verify cache reuse. Review the proposed command before running project code.
 
-**On main** · The 0.2.0 development build adds [automatic environments](docs/runtime.md), [test sharding](docs/optimization.md), [GitHub triggers](docs/github-integration.md) and a [three-runner benchmark](docs/matched.md). The published packages are 0.1.2.
+ZipCI 0.2.0 includes [automatic environments](docs/runtime.md), [test sharding](docs/optimization.md), [GitHub triggers](docs/github-integration.md) and a [three-runner benchmark](docs/matched.md).
 
 [Installation](docs/install.md) · [Pipelines](docs/pipelines.md) · [Caching](docs/caching.md) · [Workers](docs/workers.md) · [GitHub Actions](docs/github.md) · [Benchmarks](docs/benchmarks.md) · [MIT](LICENSE)

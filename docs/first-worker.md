@@ -21,7 +21,7 @@ artifacts from failed jobs. Repeating setup verifies the installed snapshot
 and leaves its guest version unchanged. For newer guest features, provision
 a fresh worker or select a reviewed replacement profile.
 
-## Start the dashboard
+## Start the service
 
 Setup leaves the service stopped. To run it in the foreground, use the worker
 account in a session with KVM group access.
@@ -33,8 +33,11 @@ zipci server start --config /srv/zipci/dashboard/server.toml
 The generated configuration listens on `127.0.0.1:8080`. Use a private tunnel
 for remote access. The initial administrator token is in
 `/srv/zipci/dashboard/owner.token`. Keep that file private. The setup report
-includes the paths to the files and omits the token itself. See the
-[console guide](console.md) to add a repository.
+includes the paths to the files and omits the token itself. Use the generated
+`client_config` to [add a repository from a terminal](client-api.md#connect-github-from-a-terminal).
+When server or client settings differ from the defaults, setup preserves the files and reports a null
+`client_config`. [Configure the client manually](client-api.md) for the actual listener before sending credentials.
+A [browser console](console.md) is optional.
 
 ## First run
 

@@ -247,6 +247,11 @@ def exists(path):
         sys.exit(f"expected a private, worker-owned regular file at {path}")
     return True
 
+def matches(path, text):
+    expected = text.encode()
+    with path.open("rb") as stream:
+        return stream.read(len(expected) + 1) == expected
+
 def publish(path, text):
     # Publish a complete file exclusively. A concurrent creator wins.
     with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8") as temp:
@@ -259,13 +264,22 @@ os.umask(0o077)
 folder = Path(sys.argv[1])
 settings = folder / "server.toml"
 owner = folder / "owner.token"
-have_settings, have_owner = exists(settings), exists(owner)
+client = folder / "client.toml"
+have_settings, have_owner, have_client = exists(settings), exists(owner), exists(client)
 if not have_owner:
     publish(owner, secrets.token_hex(32) + "\n")
+default = ('listen = "127.0.0.1:8080"\n'
+           f'onboarding = {json.dumps(str(folder))}\n\n[repos]\n\n'
+           f'[[tokens]]\nfile = {json.dumps(str(owner))}\nadmin = true\n')
 if not have_settings:
-    publish(settings, 'listen = "127.0.0.1:8080"\n'
-            f'onboarding = {json.dumps(str(folder))}\n\n[repos]\n\n'
-            f'[[tokens]]\nfile = {json.dumps(str(owner))}\nadmin = true\n')
+    publish(settings, default)
+# Never guess where to send owner credentials for a customized listener.
+expected = 'server = "http://127.0.0.1:8080"\ntoken_file = "owner.token"\n'
+if matches(settings, default):
+    if not have_client:
+        publish(client, expected)
+    if matches(client, expected):
+        print("default")
 """
 
 
@@ -279,9 +293,11 @@ def dashboard(user):
     require(stat.S_ISDIR(info.st_mode) and info.st_uid == user.pw_uid and
             stat.S_IMODE(info.st_mode) == 0o700, f"expected a private worker directory at {folder}")
     result = run_as(user, "/usr/bin/python3", "-I", "-c", DASHBOARD, folder,
-                    timeout=30, stdout=subprocess.DEVNULL)
+                    timeout=30, stdout=subprocess.PIPE)
     require(result.returncode == 0, f"could not initialize dashboard files in {folder}")
-    return {"dashboard_config": str(folder / "server.toml"), "owner_token_file": str(folder / "owner.token")}
+    client = folder / "client.toml"
+    return {"dashboard_config": str(folder / "server.toml"), "owner_token_file": str(folder / "owner.token"),
+            "client_config": str(client) if result.stdout == b"default\n" else None}
 
 
 def setup():
