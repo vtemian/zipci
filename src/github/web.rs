@@ -528,6 +528,20 @@ async fn run_page(
     Ok(index().await.into_response())
 }
 
+fn viewer_origin(app: &Server, headers: &axum::http::HeaderMap) -> bool {
+    let mut origins = headers.get_all("origin").iter();
+    let Some(origin) = origins.next().and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    // public_url is already validated as an HTTPS origin without a path.
+    // Browsers lowercase the host and omit the default port.
+    origins.next().is_none()
+        && app.public_url.as_deref().is_some_and(|url| {
+            origin.eq_ignore_ascii_case(url)
+                || origin.eq_ignore_ascii_case(url.strip_suffix(":443").unwrap_or(url))
+        })
+}
+
 // Enforce the public viewer boundary at the origin, even without an edge proxy.
 // Access headers never confer a ZipCI session or repository grant.
 async fn viewer(State(app): State<App>, req: Request, next: Next) -> Response {
@@ -550,10 +564,7 @@ async fn viewer(State(app): State<App>, req: Request, next: Next) -> Response {
         Code::NOT_FOUND.into_response()
     } else if headers.contains_key("authorization") {
         Code::UNAUTHORIZED.into_response()
-    } else if https
-        && req.method() == "POST"
-        && headers.get("origin").and_then(|v| v.to_str().ok()) != app.public_url.as_deref()
-    {
+    } else if https && req.method() == "POST" && !viewer_origin(&app, headers) {
         Code::FORBIDDEN.into_response()
     } else {
         next.run(req).await

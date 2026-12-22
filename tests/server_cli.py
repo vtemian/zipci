@@ -40,7 +40,7 @@ def oauth_only(binary, root, settings, viewer=False):
             private(config, invalid)
             result = subprocess.run(cmd, capture_output=True, timeout=5)
             assert result.returncode and b"--viewer-only" in result.stderr
-        standalone = readonly
+        standalone = readonly.replace("https://ci.example.org'", "https://CI.example.org:443'")
     private(config, standalone)
     with subprocess.Popen(cmd,
                           env=dict(os.environ, PATH=str(root)+os.pathsep+os.environ["PATH"]),
@@ -77,7 +77,8 @@ def oauth_only(binary, root, settings, viewer=False):
                     assert proxied.getheader("Strict-Transport-Security") == "max-age=31536000"
                     assert "no-transform" in proxied.getheader("Cache-Control")
                 assert not visit("/auth/providers").getheader("Strict-Transport-Security")
-                for extra in [{}, {"Origin": "https://another.example.org"}]:
+                for extra in [{}, {"Origin": "https://another.example.org"},
+                              {"Origin": "https://ci.example.org:8443"}]:
                     visit("/auth/logout", 403, method="POST",
                           headers={**tls, **extra, "X-ZipCI-Request": "1"})
                 visit("/api/repos", 401, headers={"Cf-Access-Authenticated-User-Email":"test@example.org"})
@@ -97,7 +98,8 @@ def oauth_only(binary, root, settings, viewer=False):
             location = challenge.getheader("Location")
             assert location.startswith("https://github.com/login/oauth/authorize?")
             params = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
-            assert params["redirect_uri"] == ["https://ci.example.org/auth/github/callback"]
+            base = "https://CI.example.org:443" if viewer else "https://ci.example.org"
+            assert params["redirect_uri"] == [base + "/auth/github/callback"]
             assert "next" not in params and all("/runs/" not in v for values in params.values() for v in values)
             assert params["code_challenge_method"] == ["S256"]
             private(root / "challenge", params["code_challenge"][0])
