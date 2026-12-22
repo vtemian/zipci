@@ -11,8 +11,13 @@ export function html(markdown) {
 export function css(source) {
   const match = /^\s*:root\s*\{\s*--accent\s*:\s*(#[\da-f]{6})\s*;?\s*\}\s*$/i.exec(source);
   if (!match) throw Error("theme.css requires one --accent color in #RRGGBB format.");
-  return `body{background:#101215;color:#f4f6fa;font:18px/1.5 system-ui;margin:12vh auto;padding:24px;max-width:640px}
-main{border-top:5px solid ${match[1]}}h1{font-size:3em;letter-spacing:-.05em}h2{color:${match[1]}}`;
+  return `body{background:#101215;color:#f4f6fa;font:18px/1.5 system-ui;margin:12vh auto;padding:24px;max-width:640px;overflow-wrap:anywhere}
+main{border-top:5px solid ${match[1]}}h1{font-size:3em;letter-spacing:-.05em}h2{color:${match[1]}}
+@media(max-height:260px){
+  body{margin:0 auto;padding:18px 22px;font-size:14px}
+  main{border-width:3px}h1{font-size:2.2em;margin:8px 0 0}
+  h2{font-size:1.15em;margin:16px 0 2px}p{margin:0}
+}`;
 }
 
 export function test(markup, style) {

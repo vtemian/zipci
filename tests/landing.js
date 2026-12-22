@@ -9,33 +9,54 @@ async function build(button, expected) {
   if (actual !== expected) throw Error(actual + " instead of " + expected);
 }
 
-try {
-  let artifact;
-  const create = URL.createObjectURL;
-  URL.createObjectURL = blob => {
-    artifact = blob;
-    return create(blob);
-  };
-  await build(".run", "Passed Passed Passed Passed");
-  if ($("[download]").hidden || !(await artifact.text()).includes("<title>Orbit</title>")) {
-    throw Error("Missing build artifact");
+const frame = $("#preview iframe");
+function checkPreview(title) {
+  if (!frame.offsetWidth || frame.contentDocument.querySelector("h1")?.textContent !== title) {
+    throw Error("Expected preview of " + title);
   }
+}
+function checkCleared() {
+  if (!$(".view").hidden || frame.offsetWidth || frame.contentDocument.querySelector("main")) {
+    throw Error("Stale preview");
+  }
+}
+
+try {
+  await build(".run", "Passed Passed Passed Passed");
+  checkPreview("Orbit");
+  $(".view").click();
+  if (!$(".graph").offsetWidth || frame.offsetWidth) throw Error("Pipeline unavailable");
+  $(".view").click();
+  checkPreview("Orbit");
   await build(".run", "Cached Cached Cached Cached");
+  checkPreview("Orbit");
   await build(".toggle", "Passed Cached Failed Blocked");
-  if (!$("[download]").hidden || $("[download]").hasAttribute("href")) throw Error("Stale download");
+  checkCleared();
   $("[data-job=test]").click();
   if (!$("#result").textContent.includes("# heading")) throw Error("Missing test log");
   await build(".toggle", "Cached Cached Cached Cached");
+  checkPreview("Orbit");
   $(".edit-source").click();
   if (!$("#source").offsetWidth || $(".graph").offsetWidth) throw Error("Source view unavailable");
   $('#source [aria-controls="theme"]').click();
   $("#theme").value = ":root{--accent:#aaccee}";
   $("#theme").dispatchEvent(new Event("input", {bubbles: true}));
-  if (!$("[download]").hidden) throw Error("Editing must invalidate the download");
+  checkCleared();
   await build(".run", "Cached Passed Passed Passed");
-  if (!(await artifact.text()).includes("#aaccee")) throw Error("Missing CSS edit");
+  checkPreview("Orbit");
+  const heading = frame.contentDocument.querySelector("h2");
+  if (frame.contentWindow.getComputedStyle(heading).color !== "rgb(170, 204, 238)") throw Error("Missing CSS edit");
+  $(".edit-source").click();
+  $('#source [aria-controls="markdown"]').click();
+  $("#markdown").value = "# <img src=x> & Orbit\n## Online";
+  $("#markdown").dispatchEvent(new Event("input", {bubbles: true}));
+  checkCleared();
+  await build(".run", "Passed Cached Passed Passed");
+  checkPreview("<img src=x> & Orbit");
+  if (frame.contentDocument.querySelector("img")) throw Error("Source became markup");
   $(".reset").click();
-  if ($("[data-state]") || !$("[download]").hidden) throw Error("Reset did not clear the build");
+  checkCleared();
+  if ($("[data-state]")) throw Error("Reset did not clear the build");
   $(".trials button:last-child").click();
   if ($("strong.edit").textContent !== "1664.53 ms") throw Error("Trial selection failed");
   for (const [phase, expected] of [["cold", "Ran Ran"], ["edit", "Ran Cached"], ["warm", "Cached Cached"]]) {

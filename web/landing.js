@@ -7,7 +7,9 @@ const run = demo.querySelector(".run");
 const toggle = demo.querySelector(".toggle");
 const reset = demo.querySelector(".reset");
 const result = demo.querySelector("#result");
-const download = demo.querySelector("[download]");
+const view = demo.querySelector(".view");
+const preview = demo.querySelector("#preview");
+const frame = preview.querySelector("iframe");
 const jobs = [...demo.querySelectorAll("[data-job]")];
 const runner = createPipeline();
 const command = result.textContent;
@@ -22,9 +24,9 @@ let number = 0;
 let summary = command;
 
 function clearBuild() {
-  if (download.hasAttribute("href")) URL.revokeObjectURL(download.href);
-  download.removeAttribute("href");
-  download.hidden = true;
+  view.hidden = true;
+  frame.contentDocument.body.replaceChildren();
+  frame.contentDocument.adoptedStyleSheets = [];
   delete launcher.dataset.run;
   for (const job of jobs) {
     delete job.dataset.state;
@@ -53,13 +55,30 @@ function selectFile(selected) {
 }
 tabs.forEach(tab => tab.onclick = () => selectFile(tab));
 
-function showSource(open) {
-  graph.hidden = open;
-  source.hidden = !open;
-  edit.setAttribute("aria-expanded", String(open));
-  edit.querySelector("span").textContent = open ? "Pipeline" : "Edit source";
+function showPanel(panel) {
+  for (const item of [graph, source, preview]) item.hidden = item !== panel;
+  edit.setAttribute("aria-expanded", String(panel === source));
+  edit.querySelector("span").textContent = panel === source ? "Pipeline" : "Edit source";
+  view.setAttribute("aria-expanded", String(panel === preview));
+  view.textContent = panel === preview ? "Pipeline" : "Preview";
+  const selected = graph.querySelector('[aria-pressed="true"]');
+  result.textContent = graph.hidden ? summary : selected?.dataset.log || summary;
 }
-edit.onclick = () => showSource(source.hidden);
+edit.onclick = () => showPanel(source.hidden ? source : graph);
+view.onclick = () => showPanel(preview.hidden ? preview : graph);
+
+function renderPage(artifact) {
+  // Use only the demo compiler's escaped page and generated CSS. The sandbox
+  // blocks scripts and the inherited policy blocks inline style elements.
+  const page = new DOMParser().parseFromString(artifact, "text/html");
+  const sheet = new frame.contentWindow.CSSStyleSheet();
+  sheet.replaceSync(page.querySelector("style").textContent);
+  frame.contentDocument.adoptedStyleSheets = [sheet];
+  frame.contentDocument.body.replaceChildren(page.querySelector("main"));
+  view.hidden = false;
+  // Leave the pipeline visible if someone is inspecting a job.
+  if (!graph.querySelector('[aria-pressed="true"], :focus')) showPanel(preview);
+}
 
 function clearFault() {
   original = undefined;
@@ -72,7 +91,7 @@ source.oninput = event => {
 
 async function execute() {
   if (run.disabled) return;
-  showSource(false);
+  showPanel(graph);
   clearBuild();
   run.disabled = toggle.disabled = edit.disabled = reset.disabled = true;
   build.setAttribute("aria-busy", "true");
@@ -91,16 +110,14 @@ async function execute() {
     if (!selected || selected === job) result.textContent = selected ? log : summary;
     // Leave time to see the dependencies light up, without presenting animation time as build time.
     if (!matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      const ms = state === "Running" ? (name === "html" ? 640 : 460) : state === "Cached" ? 120 : 0;
+      const ms = state === "Running" ? (name === "html" ? 640 : 460)
+        : name === "bundle" && value ? 420 : state === "Cached" ? 120 : 0;
       if (ms) await new Promise(resolve => setTimeout(resolve, ms));
     }
   });
-  if (artifact) {
-    download.href = URL.createObjectURL(new Blob([artifact], {type: "text/html"}));
-    download.hidden = false;
-  }
   summary = "#" + ++number + " · " + (failure || `Build passed · ${hits}/4 cached`);
   if (!graph.querySelector('[aria-pressed="true"]')) result.textContent = summary;
+  if (artifact) renderPage(artifact);
   replay(launcher, failure ? "error" : hits === jobs.length ? "cached" : "fresh");
   build.setAttribute("aria-busy", "false");
   run.disabled = toggle.disabled = edit.disabled = reset.disabled = false;
@@ -126,7 +143,7 @@ reset.onclick = () => {
   theme.value = theme.defaultValue;
   selectFile(tabs[0]);
   clearFault();
-  showSource(false);
+  showPanel(graph);
   clearBuild();
 };
 
