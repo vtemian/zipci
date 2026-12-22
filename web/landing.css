@@ -64,9 +64,16 @@ strong { font-family: inherit; font-size: 36px; font-weight: 620; letter-spacing
 fieldset p:first-child { min-height: 64px; }
 fieldset span { display: flex; align-items: center; gap: 7px; font-weight: 500; }
 .ran { color: #10765a; }
-fieldset:has(#cold:checked) :is(span, strong):not(.cold),
-fieldset:has(#edit:checked) :is(span, strong):not(.edit),
-fieldset:has(#warm:checked) :is(span, strong):not(.warm) { display: none; }
+fieldset:has(#cold:checked) :is(.edit, .warm):not(.cold),
+fieldset:has(#edit:checked) :is(.cold, .warm):not(.edit),
+fieldset:has(#warm:checked) :is(.cold, .edit):not(.warm) { display: none; }
+.trials { border-top: var(--border); padding-top: 12px; }
+.trials input { display: block; width: calc(100% - 44px); margin: 0 auto; accent-color: #e5460e; cursor: grab; }
+.trials input:active { cursor: grabbing; }
+.trials div { display: flex; justify-content: space-between; }
+.trials button { width: 60px; padding: 6px 0; color: var(--text); font-size: 13px; }
+.trials button:hover { text-decoration: underline; }
+.trials button[aria-pressed=true] { color: var(--ink); font-weight: 650; }
 small { display: block; margin-top: 13px; font-size: 13px; }
 
 .terminal { color: white; background: var(--ink); border-radius: 14px; padding: 26px 30px 30px; }

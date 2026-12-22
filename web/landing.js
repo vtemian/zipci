@@ -132,3 +132,26 @@ run.onclick = event => {
   if (!event.detail || !cancelled) execute();
 };
 demo.hidden = false;
+
+// Local CLI wall times in milliseconds, in trial order from docs/matched.md.
+const trials = document.querySelector(".trials");
+const slider = trials.querySelector("input");
+const ticks = trials.querySelectorAll("button");
+const measure = document.querySelector("#measure");
+const timings = {cold: [2089.74, 1968.08, 2548.72], edit: [1499.96, 1489.80, 1539], warm: [5.91, 9.91, 9.17]};
+const phases = Object.entries(timings).map(([name, values]) => {
+  const output = document.querySelector("fieldset strong." + name);
+  return {output, labels: [output.textContent, ...values.map(value => value.toFixed(2) + " ms")]};
+});
+
+function inspect(index) {
+  slider.value = index;
+  ticks.forEach((button, i) => button.setAttribute("aria-pressed", String(i === index)));
+  slider.setAttribute("aria-valuetext", ticks[index].textContent);
+  measure.textContent = index ? ticks[index].textContent : "Median run time";
+  for (const {output, labels} of phases) output.textContent = labels[index];
+}
+slider.oninput = () => inspect(slider.valueAsNumber);
+ticks.forEach((button, i) => button.onclick = () => inspect(i));
+inspect(slider.valueAsNumber);
+trials.hidden = false;

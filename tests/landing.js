@@ -17,6 +17,12 @@ try {
   check("Cached Passed Passed");
   $(".reset").click();
   check("Passed Passed Passed");
+  $(".trials button:last-child").click();
+  if ($("strong.edit").textContent !== "1539.00 ms") throw Error("Trial selection failed");
+  $("#warm").click();
+  if (!$("strong.warm").offsetWidth || $("strong.edit").offsetWidth) throw Error("Wrong phase");
+  $(".trials button").click();
+  if ($("strong.warm").textContent !== "9.2 ms") throw Error("Could not return to median");
   await fetch("/verdict", {method: "POST", body: "passed"});
 } catch (error) {
   await fetch("/verdict", {method: "POST", body: String(error)});

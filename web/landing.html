@@ -103,7 +103,7 @@
             <label><input class="hidden" name="phase" type="radio" id="warm">Run again</label>
           </div>
           <div aria-live="polite" aria-atomic="true">
-            <p>Median run time
+            <p><span id="measure">Median run time</span>
               <strong class="cold">2.09 s</strong>
               <strong class="edit">1.50 s</strong>
               <strong class="warm">9.2 ms</strong>
@@ -116,6 +116,15 @@
               <span class="cold ran"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg> Ran</span>
               <span class="edit warm"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Cached</span>
             </p>
+          </div>
+          <div class="trials" hidden>
+            <input id="trial" type="range" min="0" max="3" value="0" aria-label="Inspect benchmark trial">
+            <div>
+              <button>Median</button>
+              <button>Trial 1</button>
+              <button>Trial 2</button>
+              <button>Trial 3</button>
+            </div>
           </div>
           <small>Three local CLI trials on a prepared Ubuntu worker. Setup and fetch excluded.</small>
         </fieldset>
