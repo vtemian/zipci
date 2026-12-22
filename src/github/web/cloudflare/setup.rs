@@ -344,6 +344,12 @@ fn snapshot(api: &Api, path: &str) -> Result<Value> {
     // Private network routes are managed separately by Cloudflare. Do not
     // echo read-only fields back to the configuration endpoint.
     config.remove("warp-routing");
+    // A reset leaves only warp-routing. Check before normalizing origin settings
+    // so an originRequest without an ingress list still fails validation.
+    if config.is_empty() {
+        state["config"] = empty_config();
+        return Ok(state);
+    }
     ensure!(
         config
             .keys()
@@ -354,10 +360,7 @@ fn snapshot(api: &Api, path: &str) -> Result<Value> {
     if config.get("originRequest").is_some_and(|v| v == &json!({})) {
         config.remove("originRequest");
     }
-    // After a reset, Cloudflare returns only the read-only warp-routing field.
-    if config.is_empty() {
-        state["config"] = empty_config();
-    } else if let Some(rules) = config.get_mut("ingress").and_then(Value::as_array_mut) {
+    if let Some(rules) = config.get_mut("ingress").and_then(Value::as_array_mut) {
         for rule in rules {
             if rule["originRequest"] == json!({}) {
                 rule.as_object_mut().unwrap().remove("originRequest");

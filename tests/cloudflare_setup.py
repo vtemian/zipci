@@ -172,7 +172,8 @@ with tempfile.TemporaryDirectory() as tmp:
     (root/"records").write_text("[]")
     # A missing or malformed field must not trigger writes.
     for state in [dict(version=0), dict(version=0, config=[]), dict(config=None),
-                  dict(version=1, config=dict(ingress=[]))]:
+                  dict(version=1, config=dict(ingress=[])),
+                  dict(version=1, config=dict(originRequest={}))]:
         (root/"config").write_text(json.dumps(state))
         assert not apply(fail=True)[0]
     # A private-only tunnel starts with null. After a reset GET adds only warp-routing.
