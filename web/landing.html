@@ -69,45 +69,61 @@
       <a href="https://github.com/vtemian/zipci/blob/main/docs/install.md#server"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg> Firecracker microVMs</a>
     </div>
     <section id="benchmark">
-      <div class="frame split">
-        <div>
-          <p class="eyebrow">Benchmark</p>
-          <h2>What happens when one file changes?</h2>
-          <p>We changed <code>codec.py</code> in a pipeline with two Python test suites. ZipCI reran the codec tests and reused the result for the records tests.</p>
-          <a href="https://github.com/vtemian/zipci/blob/main/docs/matched.md">Read the benchmark <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+      <div class="frame">
+        <div class="plot-title">
+          <h2>Benchmark</h2>
+          <a href="https://github.com/vtemian/zipci/blob/main/docs/matched.md" title="Local CLI on a prepared Ubuntu worker. Setup and fetch excluded.">Methodology <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
         </div>
         <fieldset>
-          <legend class="hidden">Compare benchmark runs</legend>
-          <div class="switch">
-            <label><input class="hidden" name="phase" type="radio" id="cold">First run</label>
-            <label><input class="hidden" name="phase" type="radio" id="edit" checked>One file changed</label>
-            <label><input class="hidden" name="phase" type="radio" id="warm">Run again</label>
-          </div>
-          <div aria-live="polite" aria-atomic="true">
-            <p><span id="measure">Median run time</span>
-              <strong class="cold">2.09 s</strong>
-              <strong class="edit">1.50 s</strong>
-              <strong class="warm">9.2 ms</strong>
-            </p>
-            <p><code>codec.py</code>
-              <span class="cold edit ran"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg> Ran</span>
-              <span class="warm"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Cached</span>
-            </p>
-            <p><code>records.py</code>
-              <span class="cold ran"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg> Ran</span>
-              <span class="edit warm"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Cached</span>
-            </p>
-          </div>
-          <div class="trials" hidden>
-            <input id="trial" type="range" min="0" max="3" value="0" aria-label="Inspect benchmark trial">
-            <div>
-              <button>Median</button>
-              <button>Trial 1</button>
-              <button>Trial 2</button>
-              <button>Trial 3</button>
+          <legend class="hidden">Compare run times for two Python test suites</legend>
+          <div class="chart">
+            <div class="columns">
+              <label>
+                <input class="hidden" name="phase" type="radio" id="cold">
+                <span class="bar"><strong class="cold">2.09 s</strong></span>
+                <span>First run</span>
+              </label>
+              <label>
+                <input class="hidden" name="phase" type="radio" id="edit" checked>
+                <span class="bar"><strong class="edit">1.50 s</strong></span>
+                <span>One file changed</span>
+              </label>
+              <label>
+                <input class="hidden" name="phase" type="radio" id="warm">
+                <span class="bar"><strong class="warm">9.2 ms</strong></span>
+                <span>Run again</span>
+              </label>
+            </div>
+            <div class="trials" hidden>
+              <input id="trial" type="range" min="0" max="3" value="0" aria-label="Inspect benchmark trial">
+              <div>
+                <button>Median</button>
+                <button>Trial 1</button>
+                <button>Trial 2</button>
+                <button>Trial 3</button>
+              </div>
             </div>
           </div>
-          <small>Three local CLI trials on a prepared Ubuntu worker. Setup and fetch excluded.</small>
+          <div class="pipeline" aria-live="polite" aria-atomic="true">
+            <div class="suites">
+              <div class="suite">
+                <code><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></svg> codec.py</code>
+                <i></i>
+                <span class="ran cold edit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg> Ran</span>
+                <span class="cached warm"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Cached</span>
+              </div>
+              <div class="suite">
+                <code><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 3h9l5 5v13H5zM14 3v6h5M9 13h6m-6 4h4"/></svg> records.py</code>
+                <i></i>
+                <span class="ran cold"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg> Ran</span>
+                <span class="cached warm edit"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Cached</span>
+              </div>
+            </div>
+            <svg class="join" aria-hidden="true" viewBox="0 0 100 120" preserveAspectRatio="none">
+              <path d="M0 1H24Q45 1 45 22V39Q45 60 66 60H100M0 119H24Q45 119 45 98V81Q45 60 66 60"/>
+            </svg>
+            <span class="done" aria-label="Passed" role="img"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6.5 12 3.8 3.8L18 8"/></svg></span>
+          </div>
         </fieldset>
       </div>
     </section>

@@ -28,7 +28,9 @@ try {
   $(".trials button:last-child").click();
   if ($("strong.edit").textContent !== "1664.53 ms") throw Error("Trial selection failed");
   $("#warm").click();
-  if (!$("strong.warm").offsetWidth || $("strong.edit").offsetWidth) throw Error("Wrong phase");
+  if ([...document.querySelectorAll(".suite .cached")].some(node => !node.offsetWidth)) {
+    throw Error("Both suites should be cached on a repeat run");
+  }
   $(".trials button").click();
   if ($("strong.warm").textContent !== "9.2 ms") throw Error("Could not return to median");
   await fetch("/verdict", {method: "POST", body: "passed"});
