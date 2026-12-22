@@ -3,7 +3,7 @@ import {catalog, compare} from "/checks.mjs";
 const demo = document.querySelector(".playground");
 const launcher = demo.querySelector(".launcher");
 const run = demo.querySelector(".run");
-const tabs = demo.querySelectorAll("[aria-controls]");
+const tabs = demo.querySelectorAll(".tabs [aria-controls]");
 const [en, es] = demo.querySelectorAll("textarea");
 const toggle = demo.querySelector(".toggle");
 const result = demo.querySelector("#result");
@@ -102,35 +102,7 @@ demo.onkeydown = event => {
   }
 };
 
-// Dragging and tapping use the same button. Cancel a drag released off the worker.
-let start;
-let cancelled = false;
-run.onpointerdown = event => {
-  if (event.button !== 0 || !event.isPrimary) return;
-  cancelled = false;
-  start = event;
-  run.setPointerCapture(event.pointerId);
-};
-run.onpointermove = event => {
-  if (event.pointerId !== start?.pointerId) return;
-  const x = event.clientX - start.clientX, y = event.clientY - start.clientY;
-  if (Math.hypot(x, y) < 6) return;
-  launcher.classList.add("dragging");
-  run.style.transform = `translate(${x}px, ${y}px)`;
-};
-run.onpointerup = run.onpointercancel = event => {
-  if (event.pointerId !== start?.pointerId) return;
-  const box = launcher.querySelector("img").getBoundingClientRect();
-  const over = event.clientX >= box.left && event.clientX <= box.right &&
-    event.clientY >= box.top && event.clientY <= box.bottom;
-  cancelled = launcher.classList.contains("dragging") && !over;
-  launcher.classList.remove("dragging");
-  start = null;
-  run.style.transform = "";
-};
-run.onclick = event => {
-  if (!event.detail || !cancelled) execute();
-};
+run.onclick = execute;
 demo.hidden = false;
 
 // Local CLI wall times in milliseconds, in trial order from docs/matched.md.

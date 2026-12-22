@@ -33,14 +33,10 @@
         <div class="launcher">
           <div>
             <p class="eyebrow">Browser demo</p>
-            <button class="run" aria-keyshortcuts="Meta+Enter Control+Enter" title="Run checks (⌘ or Ctrl + Enter)" aria-describedby="hint"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg> Run checks</button>
-            <p id="hint">Click or drag to the worker</p>
+            <h2>Test a translation</h2>
+            <p>Edit either file. Check that the keys and placeholders match across languages.</p>
           </div>
-          <svg class="arc" aria-hidden="true" viewBox="0 0 100 40">
-            <path d="M2 32 Q47 -11 96 24" stroke-dasharray="3 6"/>
-            <path d="M83 26l13-2-2-13"/>
-          </svg>
-          <img width="600" height="500" src="/stack.svg" alt="Worker">
+          <img width="600" height="500" src="/stack.svg" alt="">
         </div>
         <div class="editor">
           <div class="tabs">
@@ -64,7 +60,10 @@
             <span>Spanish <b>Ready</b></span>
             <span>Keys &amp; variables <b>Ready</b></span>
           </div>
-          <p role="status" id="result">Run twice to see the cache, then change a translation.</p>
+          <div class="run-bar">
+            <button class="run" aria-keyshortcuts="Meta+Enter Control+Enter" title="Run checks (⌘ or Ctrl + Enter)" aria-controls="result"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg> Run checks</button>
+            <p role="status" id="result">Run twice to see what gets cached.</p>
+          </div>
         </div>
         <div class="below">
           <span>Runs locally in this tab</span>

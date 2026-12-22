@@ -124,18 +124,18 @@ footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
 
 /* Translation playground */
 button { cursor: pointer; border: 0; background: none; color: inherit; font: inherit; padding: 0; }
-button:disabled { cursor: wait; }
-.launcher { display: flex; align-items: center; justify-content: center; gap: 4%; }
+.launcher { display: flex; align-items: center; justify-content: space-between; gap: 4%; }
 .launcher .eyebrow { font-size: 12px; }
-.run { display: flex; align-items: center; gap: 10px; margin-block: 10px 6px; touch-action: none; user-select: none;
-  position: relative; z-index: 1; background: white; font-weight: 600; padding: 10px 20px; border-radius: 9px;
-  border: var(--border); box-shadow: 0 3px 0 #e7e9ec, 0 5px 12px #17191c0d; }
-.run:hover { border-color: var(--orange); }
-.run:active { cursor: grabbing; box-shadow: 0 0 0 2px var(--orange); }
-.run svg { fill: var(--orange); stroke: var(--orange); }
-#hint, .below { font-size: 13px; color: var(--text); }
-.arc { width: 17%; height: auto; color: #838992; }
-.launcher img { width: 38%; user-select: none; }
+.launcher h2 { font-size: 26px; letter-spacing: -.04em; font-weight: 630; margin: 6px 0; }
+.launcher h2 + p { max-width: 310px; font-size: 15px; }
+.launcher img { width: 38%; }
+.run-bar { display: flex; align-items: center; gap: 16px; border-top: 1px solid #34383e; padding: 14px 24px; }
+.run { display: flex; align-items: center; gap: 8px; flex: none; font-size: 14px; font-weight: 600;
+  color: var(--ink); background: var(--orange); padding: 9px 14px; border-radius: 7px; }
+.run:hover { background: #ff763f; }
+.run:active { transform: translateY(1px); }
+.run svg { fill: currentColor; }
+.below { font-size: 13px; color: var(--text); }
 .editor { background: var(--ink); color: #f7f8f9; border-radius: 14px; box-shadow: 0 12px 30px -14px #17191c52; }
 .tabs, .jobs, .below { display: flex; align-items: center; }
 .tabs { padding-inline: 12px; color: #bdc3cc; }
@@ -155,32 +155,29 @@ textarea { resize: vertical; width: 100%; min-height: 135px; background: #101215
 .jobs .Passed { color: #76e4b7; }
 .jobs .Cached { color: #91c9ff; }
 .jobs .Failed, #result.error { color: #ff9a8b; }
-#result { border-top: 1px solid #34383e; padding: 12px 24px; color: #c3cad3; font-size: 14px; overflow-wrap: anywhere; }
+#result { color: #c3cad3; font-size: 14px; overflow-wrap: anywhere; }
 .below { justify-content: space-between; margin-top: 14px; }
 .below a { color: var(--ink); }
 @media (max-width: 1050px) {
   .jobs b { display: block; margin: 0; }
-  .launcher { padding-bottom: 10px; }
-  .launcher .run { font-size: 14px; padding: 8px 14px; }
-  #hint { font-size: 12px; }
+  .launcher { padding-bottom: 14px; }
+  .launcher h2 { font-size: 22px; }
+  .launcher h2 + p { font-size: 14px; }
 }
 @media (max-width: 520px) {
-  .launcher { justify-content: space-between; }
-  .launcher img { width: 44%; }
-  .arc { display: none; }
-  textarea, .jobs, #result { padding-inline: 12px; }
+  .launcher h2 { font-size: 19px; line-height: 1.2; }
+  .launcher .eyebrow { font-size: 10px; }
+  .launcher h2 + p, #result { font-size: 13px; }
+  .run-bar { gap: 10px; }
+  .run { padding: 11px 9px; font-size: 13px; gap: 4px; }
+  textarea, .jobs, .run-bar { padding-inline: 12px; }
   .tabs { padding-inline: 4px; }
   .tabs button { padding-inline: 6px; font-size: 12px; }
   textarea { font-size: 13px; }
   .jobs b { font-size: 12px; }
-  #hint, .below, .jobs { font-size: 12px; }
+  .below, .jobs { font-size: 12px; }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .launcher img { transition: transform .36s cubic-bezier(.25,1.8,.4,1); }
-  .launcher:has(.run:hover) img { transform: translateY(-5px); }
-  .launcher.dragging img { transform: scale(1.09); }
   .launcher.running img { animation: build .55s; }
-  .launcher.running .arc, .launcher.dragging .arc { color: var(--orange); animation: flow .45s linear infinite; }
-  @keyframes flow { to { stroke-dashoffset: -27; } }
   @keyframes build { 40% { transform: scale(.89); filter: drop-shadow(0 0 16px #ff581e99); } }
 }
