@@ -40,7 +40,12 @@ assert all("mock_github" not in a for a in sys.argv)
 assert sys.stdin.read().strip() == "Authorization: Bearer mock_github"
 path = sys.argv[-1].removeprefix('https://api.github.com/')
 item = dict(full_name='demo/app',default_branch='main',private=True)
-if path == 'user':
+if (root / 'installation').exists() and path.startswith('user'):
+    sys.exit(22)
+if path.startswith('installation/repositories?per_page=30&page='):
+    assert (root / 'installation').exists()
+    print(json.dumps(dict(repositories=[item] if path.endswith('=1') else [])))
+elif path == 'user':
     print(json.dumps(dict(id=23)))
 elif path == 'user/repos?per_page=30&sort=full_name&page=1':
     print(json.dumps([item,dict(item, archived=True)]))
@@ -165,6 +170,13 @@ os.execv({shutil.which("curl")!r}, sys.argv)
         assert api("repos")["repos"] == [dict(target, alias="demo", write=True)]
         assert api("repos/demo/runs") == {"runs": []}
         assert api("repos", key=guest) == {"repos": []}
+
+    with server():
+        (root / "github.token").unlink()
+        (root / "installation").touch()
+        assert cli("connect", "--github-token-file", credential)["connected"]
+        assert cli("discover") == {"repos": [target], "more": False}
+        assert cli("discover", "--page", "2") == {"repos": [], "more": False}
 
 
 with tempfile.TemporaryDirectory() as tmp:

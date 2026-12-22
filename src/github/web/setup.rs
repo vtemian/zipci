@@ -22,6 +22,18 @@ fn get(auth: &str, path: &str) -> Http<Value> {
     .map_err(|_| Code::BAD_GATEWAY)
 }
 
+// Installation credentials (including Actions tokens) have no user account.
+fn installation(auth: &str, page: u32) -> Http<Value> {
+    let mut result = get(
+        auth,
+        &format!("installation/repositories?per_page=30&page={page}"),
+    )?;
+    if !result["repositories"].is_array() {
+        return Err(Code::BAD_GATEWAY);
+    }
+    Ok(result["repositories"].take())
+}
+
 async fn blocking(f: impl FnOnce() -> Http<Value> + Send + 'static) -> Http<Json<Value>> {
     tokio::task::spawn_blocking(f)
         .await
@@ -63,8 +75,12 @@ pub(super) async fn connect(
         tmp.write_all(data.token.as_bytes())
             .map_err(|_| Code::INTERNAL_SERVER_ERROR)?;
         let auth = token(tmp.path()).map_err(|_| Code::UNPROCESSABLE_ENTITY)?;
-        if get(&auth, "user")?["id"].as_u64().is_none() {
-            return Err(Code::UNPROCESSABLE_ENTITY);
+        match get(&auth, "user") {
+            Ok(user) if user["id"].is_u64() => (),
+            Ok(_) => return Err(Code::UNPROCESSABLE_ENTITY),
+            Err(_) => {
+                installation(&auth, 1)?;
+            }
         }
         tmp.as_file()
             .sync_all()
@@ -94,7 +110,8 @@ pub(super) async fn list(
         let page = get(
             &auth,
             &format!("user/repos?per_page=30&sort=full_name&page={}", q.page),
-        )?;
+        )
+        .or_else(|_| installation(&auth, q.page))?;
         let rows = page.as_array().ok_or(Code::BAD_GATEWAY)?;
         let repos: Vec<_> = rows
             .iter()
