@@ -10,7 +10,6 @@ const result = demo.querySelector("#result");
 const jobs = demo.querySelectorAll(".jobs b");
 const cache = new Map();
 let number = 0;
-let timer;
 let original;
 
 function select(tab) {
@@ -28,6 +27,7 @@ function state(job, text) {
 
 function edited() {
   for (const job of jobs) state(job, "Ready");
+  delete launcher.dataset.run;
   result.className = "";
   result.textContent = "";
   toggle.textContent = original === undefined ? "Break a test" : "Undo break";
@@ -82,8 +82,6 @@ function execute() {
     }
   }
 
-  clearTimeout(timer);
-  launcher.classList.add("running");
   const english = check(0, [en.value], () => catalog(en.value));
   const spanish = check(1, [es.value], () => catalog(es.value));
   if (english && spanish) check(2, [en.value, es.value], () => compare(english, spanish));
@@ -91,7 +89,8 @@ function execute() {
   const hits = [...jobs].filter(job => job.className === "Cached").length;
   result.className = errors.length ? "error" : "";
   result.textContent = `#${++number} · ` + (errors.join(" ") || `${3 - hits} passed · ${hits} cached`);
-  timer = setTimeout(() => launcher.classList.remove("running"), 550);
+  const outcome = errors.length ? "error" : hits === jobs.length ? "cached" : "fresh";
+  replay(launcher, outcome);
 }
 
 demo.onkeydown = event => {
@@ -101,6 +100,19 @@ demo.onkeydown = event => {
   }
 };
 
+function replay(element, outcome) {
+  delete element.dataset.run;
+  // Flush the old animation so consecutive runs with the same result replay it.
+  void element.offsetWidth;
+  element.dataset.run = outcome;
+}
+
+const machine = demo.querySelector(".machine");
+machine.onpointermove = event => {
+  const box = machine.getBoundingClientRect();
+  const shift = (event.clientX - box.left) / box.width - 0.5;
+  machine.style.setProperty("--shift", shift * 42 + "px");
+};
 run.onclick = execute;
 demo.hidden = false;
 
@@ -110,8 +122,7 @@ const slider = trials.querySelector("input");
 const ticks = trials.querySelectorAll("button");
 const pipeline = document.querySelector(".pipeline");
 document.querySelector(".columns").onchange = () => {
-  pipeline.classList.remove("tracing");
-  requestAnimationFrame(() => requestAnimationFrame(() => pipeline.classList.add("tracing")));
+  replay(pipeline, "trace");
 };
 const timings = {cold: [2089.74, 1968.08, 2548.72], edit: [1499.96, 1489.80, 1664.53], warm: [5.91, 9.91, 9.17]};
 const phases = Object.entries(timings).map(([name, values]) => {

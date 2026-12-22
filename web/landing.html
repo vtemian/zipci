@@ -30,7 +30,14 @@
       </div>
       <div class="playground" hidden>
         <div class="launcher">
-          <img width="600" height="500" src="/stack.svg" alt="">
+          <svg class="machine" aria-hidden="true" viewBox="0 0 600 500">
+            <use href="/stack.svg#wires"/>
+            <path class="signals" d="M19 198H55L100 216H160L218 245M566 211H512L440 247"/>
+            <use href="/stack.svg#base"/>
+            <use href="/stack.svg#guides"/>
+            <use class="chip" href="/stack.svg#chip"/>
+            <use class="lid" href="/stack.svg#lid"/>
+          </svg>
         </div>
         <div class="editor">
           <div class="tabs">

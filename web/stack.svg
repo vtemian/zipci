@@ -24,6 +24,7 @@
   <path id="trace" d="M-218 0 -20 99 Q0 109 20 99 L218 0"/>
   <path id="vent" d="M0 0v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19m6-19v19"/>
 </defs>
+<g id="wires">
 <g stroke="#c3c8ce" stroke-width="1" stroke-linejoin="round">
   <path d="M17 128 300 269 569 135M13 344 300 201 583 342M51 388 300 264 543 386M300 10V485" stroke-dasharray="4 6"/>
   <path d="M57 100h13m-6-6v12M515 97h13m-6-6v12M38 385h13m-6-6v12M540 385h13m-6-6v12"/>
@@ -33,7 +34,8 @@
   <path d="M160 246 100 216H55L19 198M440 247 512 211H566"/>
   <g fill="#fff"><circle cx="19" cy="198" r="4"/><circle cx="566" cy="211" r="4"/></g>
 </g>
-<g transform="translate(300 317)">
+</g>
+<g id="base" transform="translate(300 317)">
   <ellipse cy="73" rx="245" ry="99" fill="url(#shade)"/>
   <use href="#plate" y="52" fill="#121418" transform="scale(.95 1)"/>
   <use href="#wall" fill="url(#case)" transform="scale(1 1.18)"/>
@@ -48,14 +50,15 @@
     <use href="#vent"/><use href="#vent" x="70"/>
   </g>
 </g>
-<path d="M127 141V322M473 141V322M300 219V407M224 197V365M376 197V365" stroke="#747b82" stroke-dasharray="4 6"/>
-<g transform="translate(300 229)">
+<path id="guides" d="M127 141V322M473 141V322M300 219V407M224 197V365M376 197V365" stroke="#747b82" stroke-dasharray="4 6"/>
+<g id="chip" transform="translate(300 229)">
   <use href="#wall" fill="url(#edge)" stroke="#ed4f13"/>
   <use href="#plate" fill="url(#heat)" stroke="#ff914e"/>
   <use href="#plate" transform="scale(.88)" stroke="#ffbf91" stroke-width="2"/>
   <use href="#plate" transform="scale(.76)" fill="#f15414" stroke="#ff9e59"/>
   <path d="M-169 30 -27 101M169 30 27 101" stroke="#ffb881" stroke-width="5" stroke-dasharray="1 5"/>
 </g>
+<g id="lid">
 <path d="M127 141V229M473 141V229M300 219V315" stroke="#ff581e" stroke-width="1.5" stroke-dasharray="4 5"/>
 <g transform="translate(300 130)">
   <use href="#wall" fill="url(#rim)" stroke="#9299a1"/>
@@ -66,5 +69,6 @@
   <path d="M39 94 89 69" stroke="#ff581e" stroke-width="5" stroke-linecap="round"/>
   <g fill="#9298a0" stroke="#fff"><ellipse cx="-162" rx="5" ry="2.7"/><ellipse cx="162" rx="5" ry="2.7"/><ellipse cy="80" rx="5" ry="2.7"/><ellipse cy="-80" rx="5" ry="2.7"/></g>
   <path fill="#ff581e" transform="matrix(3.5 -1.75 3.5 1.75 -91 3.5)" d="M6 2h22l-4 5H2zm8 7h8l-9 7H5zM4 18h21l-4 5H0z"/>
+</g>
 </g>
 </svg>
