@@ -75,6 +75,12 @@ try {
   if (!$(".timings table").offsetWidth || $(".timings tbody").rows.length !== 3) {
     throw Error("Run comparison unavailable");
   }
+  // Median wall times in docs/matched.md, in first, changed and cached order.
+  const times = selector => [...document.querySelectorAll(selector)].map(cell => cell.textContent).join("|");
+  if (times(".elapsed strong") !== "2.09 s|9.2 ms" ||
+      times(".timings tbody td") !== "2.09 s|18 s|1.50 s|14 s|9.2 ms|14 s") {
+    throw Error("Run comparison differs from the recorded medians");
+  }
   $(".timings summary").click();
   if ($(".timings").open) throw Error("Run comparison stayed open");
   for (const step of ["worker", "connect", "local"]) {
