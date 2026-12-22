@@ -77,6 +77,15 @@ try {
   }
   $(".timings summary").click();
   if ($(".timings").open) throw Error("Run comparison stayed open");
+  for (const step of ["worker", "connect", "local"]) {
+    $("#" + step).click();
+    const visible = [...document.querySelectorAll(".terminal .snippet")].filter(node => getComputedStyle(node).visibility === "visible");
+    if (visible.length !== 1 || !visible[0].closest("." + step)) throw Error("Wrong setup step");
+  }
+  let copied;
+  Object.defineProperty(navigator, "clipboard", {value: {writeText: text => { copied = text; }}});
+  $(".local .copy").click();
+  if (copied !== "brew install vtemian/tap/zipci\nzipci client onboard --dry-run") throw Error("Wrong setup commands");
   await fetch("/verdict", {method: "POST", body: "passed"});
 } catch (error) {
   await fetch("/verdict", {method: "POST", body: String(error)});

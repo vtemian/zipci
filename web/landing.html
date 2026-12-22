@@ -148,7 +148,7 @@ timeout_secs = <b>21600</b></code></pre>
           </div>
         </div>
         <div class="import-foot">
-          <code>zipci client import .github/workflows/ci.yml</code>
+          <div class="snippet"><code>zipci client import .github/workflows/ci.yml</code></div>
           <a href="https://github.com/vtemian/zipci/blob/main/docs/github.md#conversion-rules">Supported workflows <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
         </div>
       </div>
@@ -177,15 +177,40 @@ timeout_secs = <b>21600</b></code></pre>
     </details>
     <section class="frame split" id="get-started">
       <div>
-        <h2>Preview a pipeline</h2>
-        <p>Run jobs on an x86-64 Ubuntu worker with KVM.</p>
+        <h2>Try it in your repo</h2>
+        <p>Preview your pipeline offline. To run builds, connect an x86-64 Ubuntu worker with KVM.</p>
         <a href="https://github.com/vtemian/zipci/blob/main/docs/install.md">Installation guide <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
       </div>
       <div class="terminal">
-        <p><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v16H3zM7 9l3 3-3 3m6 0h4"/></svg> macOS · From your repository</p>
-        <code>brew install vtemian/tap/zipci</code>
-        <code>zipci client onboard --dry-run --json</code>
+        <fieldset>
+          <legend class="hidden">Setup step</legend>
+          <label><input class="hidden" name="step" type="radio" id="local" checked>Preview</label>
+          <label><input class="hidden" name="step" type="radio" id="worker">Worker</label>
+          <label><input class="hidden" name="step" type="radio" id="connect">Connect</label>
+        </fieldset>
+        <div class="local">
+          <p>With Homebrew, from the root of your Git repo</p>
+          <div class="snippet"><code>brew install vtemian/tap/zipci
+zipci client onboard --dry-run</code></div>
+        </div>
+        <div class="worker">
+          <p>On the Ubuntu worker, as your SSH user</p>
+          <div class="snippet"><code>sudo add-apt-repository -y ppa:vladtemian/zipci
+sudo apt-get update
+sudo apt-get install -y zipci
+zipci server setup</code></div>
+        </div>
+        <div class="connect">
+          <p>Back in your repo, replace ci with your SSH alias</p>
+          <div class="snippet"><code>zipci client onboard --host ci --verify</code></div>
+        </div>
       </div>
+      <template id="copy-command">
+        <button class="copy" aria-label="Copy command" title="Copy command">
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M5 16H4q-1 0-1-2V5q0-2 2-2h9q2 0 2 2v1"/></svg>
+          <span role="status"></span>
+        </button>
+      </template>
     </section>
   </main>
   <footer class="frame">

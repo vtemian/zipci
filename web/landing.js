@@ -197,3 +197,23 @@ languages.onchange = () => {
 };
 selectExample();
 languages.hidden = false;
+
+const copyButton = document.querySelector("#copy-command");
+for (const snippet of document.querySelectorAll(".snippet")) {
+  const command = snippet.querySelector("code");
+  const button = copyButton.content.firstElementChild.cloneNode(true);
+  const status = button.querySelector("span");
+  let timer;
+  button.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(command.textContent);
+      status.textContent = "Copied";
+    } catch {
+      window.getSelection().selectAllChildren(command);
+      status.textContent = "Copy manually";
+    }
+    clearTimeout(timer);
+    timer = setTimeout(() => { status.textContent = ""; }, 1600);
+  };
+  snippet.append(button);
+}

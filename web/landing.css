@@ -21,7 +21,7 @@ a:hover { text-decoration: underline; text-underline-offset: 4px; }
 .button { background: var(--ink); color: white; padding: 0 17px; height: 42px; border-radius: 8px; gap: 12px; }
 .button:hover { background: #383b42; text-decoration: none; }
 header { border-bottom: var(--border); }
-nav, footer, .actions, .eyebrow, .terminal p { display: flex; align-items: center; }
+nav, footer, .actions, .eyebrow, .snippet { display: flex; align-items: center; }
 nav { height: 83px; gap: 36px; font-size: 15px; color: var(--text); }
 nav a { font-weight: 480; }
 .brand { color: var(--ink); font-size: 25px; letter-spacing: -.055em; font-weight: 730; }
@@ -109,10 +109,25 @@ h1 { margin: 23px 0 22px; font-size: clamp(48px, 5.7vw, 76px); line-height: 1.03
   .timings th { padding-right: 6px; }
 }
 
-.terminal { color: white; background: var(--ink); border-radius: 14px; padding: 26px 30px 30px; }
-.terminal p { font: 13px/1.5 var(--mono); color: #dfe2e5; gap: 9px; padding-bottom: 16px; border-bottom: 1px solid #373b40; }
-.terminal code { display: flex; font: 16px/1.5 var(--mono); margin-top: 14px; overflow-wrap: anywhere; }
-.terminal code::before { content: "$"; color: #ff956b; margin-right: 14px; user-select: none; }
+.snippet { gap: 10px; min-width: 0; }
+.snippet .copy { position: relative; display: grid; place-items: center; flex: none; width: 36px; height: 36px; border-radius: 7px; }
+.copy svg { width: 18px; height: 18px; }
+.copy:hover { background: #80808022; }
+.copy span:not(:empty) { position: absolute; bottom: 100%; right: 0; background: white; color: var(--ink); font-size: 13px;
+  white-space: nowrap; border: var(--border); padding: 4px 10px; border-radius: 6px; }
+.terminal { color: white; background: var(--ink); border-radius: 14px; padding: 12px 26px 26px; min-width: 0;
+  display: grid; grid-template-columns: minmax(0, 1fr); position: relative; }
+.terminal > div { grid-area: 2 / 1; }
+.terminal fieldset { display: flex; gap: 24px; padding: 0; min-width: 0; border: 0; border-bottom: 1px solid #373b40; }
+.terminal label { font-size: 14px; color: #bdc3cc; padding-block: 12px; cursor: pointer; border-bottom: 2px solid transparent; }
+.terminal label:hover, .terminal label:has(:checked) { color: white; }
+.terminal label:has(:checked) { border-color: var(--orange); }
+.terminal:has(#local:checked) > div:not(.local),
+.terminal:has(#worker:checked) > div:not(.worker),
+.terminal:has(#connect:checked) > div:not(.connect) { visibility: hidden; }
+.terminal p { margin: 18px 0 10px; color: #bdc3cc; font-size: 14px; }
+.terminal .copy { position: absolute; top: 16px; right: 18px; }
+.terminal code { white-space: pre-wrap; font: 15px/2 var(--mono); overflow-wrap: anywhere; }
 footer { border-top: var(--border); min-height: 108px; font-size: 15px; gap: 30px; flex-wrap: wrap; }
 footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
 
@@ -151,11 +166,12 @@ footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
   .actions { margin-top: 24px; gap: 18px; font-size: 14px; flex-wrap: wrap; }
   nav .button, .actions .button { gap: 7px; padding-inline: 13px; height: 44px; }
   .terminal { padding: 14px; }
+  .terminal .copy { top: 18px; right: 8px; }
   .file > div { flex-wrap: wrap; }
   .file pre, .file pre code, .import-foot code { font-size: clamp(12px, 3.2vw, 14px); }
   .import-foot { gap: 18px; }
-  .terminal code { font-size: clamp(11px, 3.2vw, 14px); }
-  .terminal code::before { margin-right: 8px; }
+  .terminal code { font-size: clamp(12px, 3.2vw, 14px); }
+  .terminal fieldset { gap: 16px; }
   footer { display: grid; grid-template-columns: auto auto; font-size: 14px; }
   footer .brand + a { grid-row: 3; }
 }
