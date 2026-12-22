@@ -67,6 +67,29 @@ elif url.path == base.rsplit("/", 1)[0]:
         result = [meta] if name == "shared" else []
         if (root/"created").exists():
             result = [dict(meta, name="new viewer")]
+elif url.path.startswith(f"/client/v4/accounts/{account}/access/"):
+    kind = url.path.rsplit("/", 1)[-1]
+    store = root / kind
+    if kind == "organizations":
+        assert method == "GET"
+        result = dict(auth_domain="example.cloudflareaccess.com")
+    elif kind in ("apps","policies"):
+        if method == "GET":
+            result = [json.loads(store.read_text())] if store.exists() else []
+        else:
+            assert method == "POST" and body["name"] == "ZipCI ci.example.org"
+            if kind == "policies":
+                assert body["decision"] == "allow"
+                assert body["include"] == [{"email":{"email":"me@example.org"}}]
+                result = dict(body, id="a"*8+tunnel[8:], reusable=True)
+            else:
+                assert body["type"] == "self_hosted"
+                assert body["destinations"] == [dict(type="public", uri="ci.example.org")]
+                assert body["policies"] == [dict(id="a"*8+tunnel[8:], precedence=1)]
+                result = dict(body, id="b"*8+tunnel[8:], aud="c"*64)
+            store.write_text(json.dumps(result))
+    else:
+        raise AssertionError(kind)
 elif url.path == base + "/token":
     assert method == "GET"
     result = "hidden-connector-token"
@@ -167,3 +190,14 @@ if sys.argv[1:] != ["--version"]:
     assert (root/"started").exists()
     writes, result = apply()
     assert not writes and not result["create_tunnel"]
+    grant = ["--access-email","me@example.org"]
+    writes, result = apply(*grant,"--dry-run")
+    assert not writes and result["create_access"] and result["update_ingress"]
+    assert apply(*grant)[0] == ["POST","POST","PUT"]
+    cfg = json.loads((root/"config").read_text())["config"]
+    assert cfg["ingress"][0]["originRequest"]["access"] == dict(
+        required=True, teamName="example", audTag=["c"*64])
+    assert not apply(*grant)[0]
+    assert not apply("--access-email", "other@example.org", fail=True)[0]
+    (root/"apps").write_text(json.dumps({"name":"Unrelated","domain":"*.example.org"}))
+    assert not apply(*grant,fail=True)[0]

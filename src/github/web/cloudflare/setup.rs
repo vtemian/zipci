@@ -6,7 +6,8 @@ use std::{collections::BTreeMap, os::unix::process::CommandExt, path::Path};
 
 const HELP: &str = "zipci server cloudflare setup --config VIEWER.toml --account ID --zone ID
   --api-token-file FILE (--tunnel NAME_OR_UUID | --create NAME) [--dry-run]
-  [--public-app HOST=IP:PORT ...] [--access-team SLUG --access-aud AUD] [--json] [--run]
+  [--public-app HOST=IP:PORT ...] [--access-email EMAIL ... | --access-team SLUG --access-aud AUD]
+  [--json] [--run]
 
 --create reuses an exact name if present. --run starts cloudflared in the foreground.
 Omit --run for a connector already running on the viewer host.";
@@ -31,6 +32,7 @@ fn missing_dns(api: &Api, host: &str, id: &str) -> Result<bool> {
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let (mut flags, mut apps, mut dry, mut json) = (BTreeMap::new(), vec![], false, false);
     let mut run_connector = false;
+    let mut emails = std::collections::BTreeSet::new();
     while let Some(k) = args.next() {
         match k.as_str() {
             "-h" | "--help" => {
@@ -39,6 +41,21 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--dry-run" if !dry => dry = true,
             "--run" if !run_connector => run_connector = true,
+            "--access-email" => {
+                let email = args.next().context(HELP)?.to_ascii_lowercase();
+                ensure!(
+                    email
+                        .split_once('@')
+                        .is_some_and(|(user, domain)| !user.is_empty()
+                            && user
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+                            && domain.contains('.')
+                            && domain.split('.').all(super::label)),
+                    "expected an email address"
+                );
+                emails.insert(email);
+            }
             "--json" if !json => json = true,
             "--public-app" => apps.push(args.next().context(HELP)?),
             "--config" | "--account" | "--zone" | "--api-token-file" | "--tunnel" | "--create"
@@ -48,6 +65,11 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             _ => anyhow::bail!(HELP),
         }
     }
+    ensure!(
+        emails.is_empty()
+            || !(flags.contains_key("--access-team") || flags.contains_key("--access-aud")),
+        "choose either email grants or an existing Access audience"
+    );
     let routes = routes(
         Path::new(&flags.remove("--config").context(HELP)?),
         apps,
@@ -98,12 +120,31 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         json!({"config":{"ingress":[{"service":"http_status:404"}]}})
     };
     let config = &before["config"];
-    let next = routes.merge(config)?;
+    let mut next = routes.merge(config)?;
     let mut dns = vec![];
     for host in routes.hosts() {
         if missing_dns(&api, host, id.as_deref().unwrap_or_default())? {
             dns.push(host)
         }
+    }
+    let mut create_access = false;
+    if !emails.is_empty() {
+        let host = routes.hosts().next().unwrap();
+        let rule = next["ingress"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|r| {
+                r["hostname"]
+                    .as_str()
+                    .is_some_and(|h| h.eq_ignore_ascii_case(host))
+            })
+            .context("missing viewer rule")?;
+        ensure!(
+            rule["originRequest"].is_null() || rule["originRequest"].is_object(),
+            "invalid viewer origin settings"
+        );
+        create_access = super::access::configure(&api, host, emails, rule, dry)?;
     }
     if !dry {
         if creating {
@@ -129,11 +170,11 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         println!(
             "{}",
             json!({"ok":true,"dry_run":dry,"tunnel_id":id,"create_tunnel":creating,
-            "update_ingress":next!=*config,"create_dns":dns,"viewer":routes.base})
+            "create_access":create_access, "update_ingress":create_access || next!=*config,"create_dns":dns,"viewer":routes.base})
         );
     } else {
         println!(
-            "{} for {}\nCreate tunnel: {}\nUpdate ingress: {}\nCreate DNS: {}\nViewer: {}",
+            "{} for {}\nCreate tunnel: {}\nCreate Access app: {}\nUpdate ingress: {}\nCreate DNS: {}\nViewer: {}",
             if dry {
                 "Dry run"
             } else {
@@ -141,7 +182,8 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             },
             id.as_deref().unwrap_or(&selector),
             creating,
-            next != *config,
+            create_access,
+            create_access || next != *config,
             dns.join(", "),
             routes.base
         );
