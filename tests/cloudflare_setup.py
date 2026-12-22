@@ -57,8 +57,19 @@ if url.path == zone_path + "/dns_records":
         assert method == "GET" and parse_qs(url.query)["name"] == ["ci.example.org"]
         result = json.loads(store.read_text())
 elif url.path == base.rsplit("/", 1)[0]:
-    assert method == "GET" and parse_qs(url.query)["name"] == ["shared"]
-    result = [meta]
+    if method == "POST":
+        assert body == dict(config_src="cloudflare", name="new viewer")
+        (root / "created").touch()
+        result = dict(id=tunnel, token="hidden-connector-token")
+    else:
+        assert method == "GET"
+        name = parse_qs(url.query)["name"][0]
+        result = [meta] if name == "shared" else []
+        if (root/"created").exists():
+            result = [dict(meta, name="new viewer")]
+elif url.path == base + "/token":
+    assert method == "GET"
+    result = "hidden-connector-token"
 elif url.path == base + "/configurations":
     store = root / "config"
     if not store.exists():
@@ -66,9 +77,12 @@ elif url.path == base + "/configurations":
         store.write_text(json.dumps(dict(version=4, config=config)))
     result = json.loads(store.read_text())
     if method == "PUT":
-        assert body["config"]["ingress"][0] == other
-        assert body["config"]["ingress"][-1] == dict(service="http_status:403")
-        assert body["config"]["originRequest"] == dict(connectTimeout=12)
+        if (root/"created").exists():
+            assert body["config"]["ingress"][-1] == dict(service="http_status:404")
+        else:
+            assert body["config"]["ingress"][0] == other
+            assert body["config"]["ingress"][-1] == dict(service="http_status:403")
+            assert body["config"]["originRequest"] == dict(connectTimeout=12)
         assert "warp-routing" not in body["config"]
         result = dict(version=5,config=body["config"])
         store.write_text(json.dumps(result))
@@ -113,6 +127,7 @@ with tempfile.TemporaryDirectory() as tmp:
         run = subprocess.run(command+list(extra), env=dict(os.environ, PATH=str(root)),
                              capture_output=True, text=True, timeout=30)
         assert all(s not in run.stdout+run.stderr for s in [token, "unrelated.example.org", "private-client"])
+        assert "hidden-connector-token" not in run.stdout+run.stderr
         assert (run.returncode != 0) == fail, run.stderr
         writes = [line.split()[0] for line in (root/"requests").read_text().splitlines()
                   if not line.startswith("GET ")]
@@ -128,3 +143,27 @@ with tempfile.TemporaryDirectory() as tmp:
     assert apply()[0] == ["PUT", "POST"]
     writes, result = apply()
     assert not writes and not result["update_ingress"] and not result["create_dns"]
+    assert "/token" not in (root/"requests").read_text()
+
+    command[command.index("shared")] = "new viewer"
+    assert not apply(fail=True)[0]  # --tunnel must never implicitly create
+    command[command.index("--tunnel")] = "--create"
+    assert not apply(fail=True)[0]  # the previous CNAME belongs to a different tunnel
+    (root/"records").write_text("[]")
+    writes, result = apply("--dry-run")
+    assert not writes and result["create_tunnel"] and result["tunnel_id"] is None
+    connector = root / "cloudflared"
+    connector.write_text(f"""#!{sys.executable} -I
+import os, sys
+from pathlib import Path
+if sys.argv[1:] != ["--version"]:
+    assert sys.argv[1:] == ["tunnel", "run"]
+    assert os.environ["TUNNEL_TOKEN"] == "hidden-connector-token"
+    Path(__file__).with_name("started").touch()
+""")
+    connector.chmod(0o700)
+    writes, result = apply("--run")
+    assert writes == ["POST", "PUT", "POST"] and result["create_tunnel"]
+    assert (root/"started").exists()
+    writes, result = apply()
+    assert not writes and not result["create_tunnel"]

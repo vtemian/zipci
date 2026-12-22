@@ -1,11 +1,15 @@
 use super::{api::Api, routes, tunnel_id};
+use crate::github::command;
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, os::unix::process::CommandExt, path::Path};
 
 const HELP: &str = "zipci server cloudflare setup --config VIEWER.toml --account ID --zone ID
-  --api-token-file FILE --tunnel NAME_OR_UUID [--dry-run] [--public-app HOST=IP:PORT ...]
-  [--access-team SLUG --access-aud AUD] [--json]";
+  --api-token-file FILE (--tunnel NAME_OR_UUID | --create NAME) [--dry-run]
+  [--public-app HOST=IP:PORT ...] [--access-team SLUG --access-aud AUD] [--json] [--run]
+
+--create reuses an exact name if present. --run starts cloudflared in the foreground.
+Omit --run for a connector already running on the viewer host.";
 
 fn missing_dns(api: &Api, host: &str, id: &str) -> Result<bool> {
     let records = api.list(&format!("zones/{}/dns_records?name={host}", api.zone))?;
@@ -26,6 +30,7 @@ fn missing_dns(api: &Api, host: &str, id: &str) -> Result<bool> {
 
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let (mut flags, mut apps, mut dry, mut json) = (BTreeMap::new(), vec![], false, false);
+    let mut run_connector = false;
     while let Some(k) = args.next() {
         match k.as_str() {
             "-h" | "--help" => {
@@ -33,9 +38,10 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 return Ok(());
             }
             "--dry-run" if !dry => dry = true,
+            "--run" if !run_connector => run_connector = true,
             "--json" if !json => json = true,
             "--public-app" => apps.push(args.next().context(HELP)?),
-            "--config" | "--account" | "--zone" | "--api-token-file" | "--tunnel"
+            "--config" | "--account" | "--zone" | "--api-token-file" | "--tunnel" | "--create"
             | "--access-team" | "--access-aud" => {
                 ensure!(flags.insert(k, args.next().context(HELP)?).is_none(), HELP);
             }
@@ -48,7 +54,22 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         flags.remove("--access-team"),
         flags.remove("--access-aud"),
     )?;
-    let selector = flags.remove("--tunnel").context(HELP)?;
+    let (selector, create) = match (flags.remove("--tunnel"), flags.remove("--create")) {
+        (Some(t), None) => (t, false),
+        (None, Some(name)) if !tunnel_id(&name) => (name, true),
+        _ => anyhow::bail!(HELP),
+    };
+    if run_connector && !dry {
+        ensure!(
+            command("cloudflared")
+                .arg("--version")
+                .output()
+                .context("--run requires cloudflared")?
+                .status
+                .success(),
+            "cloudflared check failed"
+        );
+    }
     let api = Api::new(
         flags.remove("--account").context(HELP)?,
         flags.remove("--zone").context(HELP)?,
@@ -67,39 +88,81 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         "hostname or account does not match the Cloudflare zone"
     );
 
-    let id = find_tunnel(&api, &selector)?.context("no live tunnel with that name")?;
-    let path = format!("accounts/{}/cfd_tunnel/{id}/configurations", api.account);
-    let before = snapshot(&api, &path)?;
+    let mut id = find_tunnel(&api, &selector)?;
+    let creating = id.is_none();
+    ensure!(create || !creating, "no live tunnel with that name");
+    let collection = format!("accounts/{}/cfd_tunnel", api.account);
+    let before = if let Some(id) = &id {
+        snapshot(&api, &format!("{collection}/{id}/configurations"))?
+    } else {
+        json!({"config":{"ingress":[{"service":"http_status:404"}]}})
+    };
     let config = &before["config"];
     let next = routes.merge(config)?;
     let mut dns = vec![];
     for host in routes.hosts() {
-        if missing_dns(&api, host, &id)? {
+        if missing_dns(&api, host, id.as_deref().unwrap_or_default())? {
             dns.push(host)
         }
     }
     if !dry {
+        if creating {
+            let created = api.write(
+                "POST",
+                &collection,
+                &json!({"config_src":"cloudflare","name":selector}),
+            )?;
+            id = Some(
+                created["id"]
+                    .as_str()
+                    .filter(|s| tunnel_id(s))
+                    .context("invalid ID returned for the new tunnel")?
+                    .to_owned(),
+            );
+        }
+        let current = id.as_deref().context("missing tunnel ID")?;
+        let path = format!("{collection}/{current}/configurations");
         publish(&api, &path, &before, &next)?;
-        publish_dns(&api, &dns, &id)?;
+        publish_dns(&api, &dns, current)?;
     }
     if json {
         println!(
             "{}",
-            json!({"ok":true,"dry_run":dry,"tunnel_id":id,
+            json!({"ok":true,"dry_run":dry,"tunnel_id":id,"create_tunnel":creating,
             "update_ingress":next!=*config,"create_dns":dns,"viewer":routes.base})
         );
     } else {
         println!(
-            "{} for {id}\nUpdate ingress: {}\nCreate DNS: {}\nViewer: {}",
+            "{} for {}\nCreate tunnel: {}\nUpdate ingress: {}\nCreate DNS: {}\nViewer: {}",
             if dry {
                 "Dry run"
             } else {
                 "Verified configuration"
             },
+            id.as_deref().unwrap_or(&selector),
+            creating,
             next != *config,
             dns.join(", "),
             routes.base
         );
+    }
+    if run_connector && !dry {
+        let id = id.context("missing connector tunnel")?;
+        let token = api.get(&format!("{collection}/{id}/token"))?;
+        let token = token
+            .as_str()
+            .filter(|t| !t.is_empty())
+            .context("missing connector token")?;
+        // exec replaces setup and drops the API token. The narrowly scoped
+        // connector credential never appears in argv, stdout or a file.
+        return Err(command("cloudflared")
+            .args(["tunnel", "run"])
+            .env("TUNNEL_TOKEN", token)
+            .exec())
+        .context("starting cloudflared");
+    }
+    if creating && !dry && !json {
+        println!("Start a connector on this host, or repeat setup with --run.");
     }
     Ok(())
 }
@@ -173,11 +236,13 @@ fn snapshot(api: &Api, path: &str) -> Result<Value> {
 fn publish(api: &Api, path: &str, before: &Value, next: &Value) -> Result<()> {
     // The configuration API replaces all rules and offers no atomic
     // compare-and-swap. Minimize the race and never roll back over a peer.
-    let latest = snapshot(api, path)?;
-    ensure!(
-        latest["version"] == before["version"] && latest["config"] == before["config"],
-        "tunnel changed during setup, rerun with --dry-run"
-    );
+    if before.get("version").is_some() {
+        let latest = snapshot(api, path)?;
+        ensure!(
+            latest["version"] == before["version"] && latest["config"] == before["config"],
+            "tunnel changed during setup, rerun with --dry-run"
+        );
+    }
     if before["config"] != *next {
         api.write("PUT", path, &json!({"config":next}))?;
         ensure!(
