@@ -4,7 +4,7 @@ Self-hosted CI for trusted projects on bare metal. Run independent jobs in paral
 
 ## Operate CI through an agent
 
-An agent can start a build, check individual jobs, read logs and stop a run from a terminal. Use matching [development builds](docs/install.md#development-build) on the client and worker for these controls. After [configuring the CLI](docs/client-api.md), select the approved repository alias and keep the returned run ID.
+An agent can start a build, check individual jobs, read logs and stop a run from a terminal. Install [ZipCI 0.2.1](docs/install.md) on the client and worker for these controls. After [configuring the CLI](docs/client-api.md), select the approved repository alias and keep the returned run ID.
 
 ```sh
 zipci --help --json
@@ -69,6 +69,6 @@ zipci client onboard --host ci --verify
 
 ZipCI checks your pipeline, converts a GitHub Actions workflow or creates a starter. It runs two sample jobs twice to verify cache reuse. Review the proposed command before running project code.
 
-ZipCI 0.2.0 includes [automatic environments](docs/runtime.md), [test sharding](docs/optimization.md), [GitHub triggers](docs/github-integration.md) and a [three-runner benchmark](docs/matched.md).
+ZipCI 0.2.1 includes [automatic environments](docs/runtime.md), [test sharding](docs/optimization.md), [GitHub triggers](docs/github-integration.md) and a [three-runner benchmark](docs/matched.md).
 
 [Installation](docs/install.md) · [Pipelines](docs/pipelines.md) · [Caching](docs/caching.md) · [Workers](docs/workers.md) · [GitHub Actions](docs/github.md) · [Benchmarks](docs/benchmarks.md) · [MIT](LICENSE)

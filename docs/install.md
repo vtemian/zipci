@@ -14,7 +14,7 @@ sudo apt-get update
 sudo apt-get install -y zipci
 ```
 
-If the PPA is still publishing, download the [amd64 worker package](https://github.com/vtemian/zipci/releases/download/v0.2.0/zipci_0.2.0_amd64.deb) and check it against [SHA256SUMS](https://github.com/vtemian/zipci/releases/download/v0.2.0/SHA256SUMS). From the download directory, install it with `sudo apt-get install ./zipci_0.2.0_amd64.deb`. Continue with [server setup](#server).
+If the PPA is still publishing, download the [amd64 worker package](https://github.com/vtemian/zipci/releases/download/v0.2.1/zipci_0.2.1_amd64.deb) and check it against [SHA256SUMS](https://github.com/vtemian/zipci/releases/download/v0.2.1/SHA256SUMS). From the download directory, install it with `sudo apt-get install ./zipci_0.2.1_amd64.deb`. Continue with [server setup](#server).
 
 ### Homebrew
 
@@ -25,6 +25,12 @@ brew install vtemian/tap/zipci
 ```
 
 [GitHub Releases](https://github.com/vtemian/zipci/releases) also offers standalone archives, static Linux packages and checksums.
+
+## Upgrade to 0.2.1
+
+Upgrade both the client and worker. Use `brew update && brew upgrade vtemian/tap/zipci` with Homebrew or `sudo apt-get update && sudo apt-get install --only-upgrade zipci` with the PPA. Check that `zipci --version` prints `zipci 0.2.1` on both machines. Restart the shared service with the upgraded binary when its queue is idle.
+
+Check `zipci --help --json` for `run_control` and follow the [agent workflow](client-api.md#run-from-a-script). If you already installed the agent skill, review `zipci client skill` against your copy. The installer preserves local edits.
 
 ## Development build
 
@@ -54,7 +60,7 @@ zipci client onboard --host ci --verify
 
 This checks your pipeline, enrolls the worker and tests the connection. When there is one GitHub Actions workflow, ZipCI imports it. If there are several, choose a path with `--workflow .github/workflows/test.yml`. With no workflow it creates the starter. Existing pipelines are validated in place. See [conversion and supported steps](github.md#convert-in-place).
 
-Verification uses a separate temporary checkout. It sends a fixed pair of jobs, checks the artifact passed between them, then repeats the run against the same temporary cache. Expect two executions followed by two local hits and zero executions. On 0.2.0 the client sends detected tool names and version constraints to provision an [environment](runtime.md) when needed. New snapshots require noninteractive sudo or a separate administrator build. Only `--dependencies` sends supported lockfiles, which must contain public dependencies and no credentials. Use `--no-provision` to keep the minimal guest.
+Verification uses a separate temporary checkout. It sends a fixed pair of jobs, checks the artifact passed between them, then repeats the run against the same temporary cache. Expect two executions followed by two local hits and zero executions. The client sends detected tool names and version constraints to provision an [environment](runtime.md) when needed. New snapshots require noninteractive sudo or a separate administrator build. Only `--dependencies` sends supported lockfiles, which must contain public dependencies and no credentials. Use `--no-provision` to keep the minimal guest.
 
 The guest tool check compares common commands in the pipeline to tools available on the guest PATH. It cannot see inside every script, verify every dependency or guarantee a project will pass. If tools are missing, use a [snapshot](snapshots.md) prepared for your project. Repeating server setup preserves an existing snapshot.
 
