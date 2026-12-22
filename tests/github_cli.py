@@ -61,6 +61,10 @@ if "fetch" in args:
     else:
         assert args[-2] == "git@github.com:demo/app.git"
     assert args[-1] in ("+refs/heads/main:refs/zipci/incoming", "+refs/pull/7/head:refs/zipci/incoming")
+    if (root / "missing-pr-ref").exists():
+        assert args[-1].startswith("+refs/pull/")
+        (root / "missing-pr-ref").unlink()
+        sys.exit(128)
     args[-2] = str(root / "repo")
     with (root / "fetches").open("a") as f:
         print("fetch", file=f)
@@ -413,10 +417,12 @@ write=["demo"]
             send(dict(push, after="b" * 40), 202)
             assert phase(2, "stale", sent=False)["failure_stage"] == "fetch"
             assert cli("show", "--id", 2)["report"] is None
+            (root / "missing-pr-ref").touch()
             send(event, 202, review)
             # A PR cannot consume a push cache hit even for the same SHA.
             expected = "success" if kvm_profile else "failure"
             phase(3, expected)
+            assert not (root / "missing-pr-ref").exists()
             assert statuses[2:] == [("zipci/pull-request", "pending"), ("zipci/pull-request", expected)]
             assert len(seen) == 6  # Before fetch, after fetch and after posting pending.
             if kvm_profile:

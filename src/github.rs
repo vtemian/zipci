@@ -950,24 +950,49 @@ impl Config {
             ])
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        match self.supervise(r.id, &mut fetch, Duration::from_secs(300))? {
-            Phase::Success => {}
-            Phase::Cancelled => return Ok(Phase::Cancelled),
-            _ => bail!("fetch failed, check GitHub SSH access"),
-        }
-        let output = git()
-            .arg("-C")
-            .arg(repo)
-            .args(["rev-parse", "--verify", "refs/zipci/incoming^{commit}"])
-            .output()?;
-        ensure!(output.status.success(), "missing fetched commit");
-        Ok(
-            if String::from_utf8(output.stdout)?.trim() == r.target.sha {
-                Phase::Success
+        // A PR delivery may arrive before the corresponding Git ref is visible.
+        // Keep the original deadline and require the exact verified head on every attempt.
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let mut delays = [1, 3].into_iter();
+        loop {
+            let phase = self.supervise(
+                r.id,
+                &mut fetch,
+                deadline.saturating_duration_since(Instant::now()),
+            )?;
+            if phase == Phase::Cancelled {
+                return Ok(phase);
+            }
+            if phase == Phase::Success {
+                let output = git()
+                    .arg("-C")
+                    .arg(repo)
+                    .args(["rev-parse", "--verify", "refs/zipci/incoming^{commit}"])
+                    .output()?;
+                ensure!(output.status.success(), "missing fetched commit");
+                if String::from_utf8(output.stdout)?.trim() == r.target.sha {
+                    return Ok(Phase::Success);
+                }
+            }
+            if let Some(seconds) = delays.next().filter(|_| r.target.review.is_some()) {
+                for _ in 0..seconds * 5 {
+                    if self.cancelled(r.id)? {
+                        return Ok(Phase::Cancelled);
+                    }
+                    thread::sleep(Duration::from_millis(200));
+                }
+                continue;
+            }
+            if phase == Phase::Success {
+                return Ok(Phase::Stale);
+            }
+            let transport = if self.https_fetch {
+                "HTTPS token and Contents read permission"
             } else {
-                Phase::Stale
-            },
-        )
+                "SSH access"
+            };
+            bail!("fetch failed, check GitHub {transport} and the requested ref");
+        }
     }
 
     fn profile_path(&self) -> &Path {
