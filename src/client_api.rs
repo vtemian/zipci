@@ -184,8 +184,12 @@ impl Client {
     }
 
     fn api(&self, path: &str, body: Option<&Value>) -> Result<Value> {
-        // A report may expand thousands of JUnit cases with repeated suite names.
-        let limit = if path.ends_with("/results") {
+        // Reports expand JUnit cases. Run details can contain up to 262,144
+        // job dependencies, including the same name across hundreds of shards.
+        let detail = path
+            .rsplit_once("/runs/")
+            .is_some_and(|(_, id)| id.parse::<u64>().is_ok());
+        let limit = if detail || path.ends_with("/results") {
             32 * 1024 * 1024
         } else {
             MAX_BODY

@@ -530,6 +530,27 @@ fn reads_large_result_sets() -> anyhow::Result<()> {
 }
 
 #[test]
+fn inspects_and_waits_for_large_job_graphs() -> anyhow::Result<()> {
+    let names = (0..512)
+        .map(|i| format!("compile_{i:04}"))
+        .collect::<Vec<_>>();
+    let jobs = (0..512)
+        .map(|i| {
+            serde_json::json!({
+                "name":format!("test_{i:04}"), "needs":names, "status":"passed"
+            })
+        })
+        .collect::<Vec<_>>();
+    let detail = serde_json::json!({"id":8, "phase":"success", "jobs":jobs}).to_string();
+    assert!(detail.len() > 2 * 1024 * 1024);
+    for action in ["status", "wait"] {
+        let result = get(&[action, "8", "--json"], vec![("/8", &detail)])?;
+        assert_eq!(result.trim(), detail);
+    }
+    Ok(())
+}
+
+#[test]
 fn discovers_run_controls_offline_from_root_client_and_command_help() -> anyhow::Result<()> {
     for prefix in [vec![], vec!["client"], vec!["wait"]] {
         let out = Command::new(env!("CARGO_BIN_EXE_zipci"))
