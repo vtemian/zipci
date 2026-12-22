@@ -658,10 +658,6 @@ fn routes(app: App) -> Router {
             "/pipeline.mjs",
             asset(js, include_str!("../../examples/build-demo/pipeline.mjs")),
         )
-        .route(
-            "/checks.mjs",
-            asset(js, include_str!("../../examples/translations/checks.mjs")),
-        )
         .route("/auth/github", get(oauth::start))
         .route("/auth/github/callback", get(oauth::callback))
         .route("/auth/providers", get(session::providers))

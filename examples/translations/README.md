@@ -1,7 +1,6 @@
 # Check translations
 
-The ZipCI landing page runs these checks locally in your browser. The pipeline
-runs the same functions on a worker with Node.js 18 or later. Each language
+This example runs on a worker with Node.js 18 or later. Each language
 gets an independent validation job. If both pass, a third job compares the keys
 and named placeholders, including repeated placeholders.
 

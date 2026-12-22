@@ -33,11 +33,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 b"</body>", b'<script type="module" src="/demo-test.js"></script></body>'
             )
             mime = "text/html"
-        elif path in ("/landing.js", "/landing.css", "/stack.svg", "/checks.mjs", "/demo-test.js",
+        elif path in ("/landing.js", "/landing.css", "/stack.svg", "/demo-test.js",
                       "/build.mjs", "/pipeline.mjs"):
             if path == "/demo-test.js":
                 self.server.fixture_requested.set()
-            file = {"/checks.mjs": "examples/translations/checks.mjs", "/demo-test.js": "tests/landing.js",
+            file = {"/demo-test.js": "tests/landing.js",
                     "/build.mjs": "examples/build-demo/build.mjs", "/pipeline.mjs": "examples/build-demo/pipeline.mjs"}
             body = (ROOT / file.get(path, "web" + path)).read_bytes()
             mime = {"/landing.css": "text/css", "/stack.svg": "image/svg+xml"}.get(path, "text/javascript")

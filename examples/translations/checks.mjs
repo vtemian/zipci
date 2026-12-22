@@ -1,4 +1,4 @@
-// Shared by the Node jobs and the browser playground. Treat both inputs as data.
+// Validate the translation files as data.
 export function catalog(source) {
   let messages;
   try {
