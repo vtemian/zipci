@@ -479,14 +479,7 @@ pub(crate) fn select(mode: &str, repo: &Repository, pipeline: &Pipeline) -> Resu
             pipeline.jobs.values().all(|job| job.profile.is_none()),
             "named profiles require a socket provider"
         );
-        let req = detect(
-            repo,
-            pipeline,
-            &BTreeSet::new(),
-            mode == "dependencies",
-            true,
-        )?;
-        req.check()?;
+        let req = local_request(repo, pipeline, mode == "dependencies")?;
         let worker = req.worker(build(&req)?)?;
         return Ok(Selection {
             profile: worker.profile,
@@ -532,4 +525,24 @@ pub(crate) fn select(mode: &str, repo: &Repository, pipeline: &Pipeline) -> Resu
         profiles: response.profiles,
         identity: None,
     })
+}
+
+fn local_request(repo: &Repository, pipeline: &Pipeline, dependencies: bool) -> Result<Request> {
+    let required = crate::requirements::tools(pipeline);
+    let req = detect(repo, pipeline, &required, dependencies, true)?;
+    req.check()?;
+    Ok(req)
+}
+
+#[test]
+fn provision_detects_tools_in_commands_without_manifests() -> Result<()> {
+    let repo = Repository {
+        path: ".".into(),
+        commit: String::new(),
+        tree: Vec::new(),
+    };
+    let pipeline = Pipeline::from_file("zipci.yml", "tasks:\n  test:\n    run: node --version\n")?;
+    let request = local_request(&repo, &pipeline, false)?;
+    assert_eq!(request.tools, BTreeSet::from(["node".to_owned()]));
+    Ok(())
 }

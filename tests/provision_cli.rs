@@ -30,8 +30,10 @@ fn provision_only_committed_local_runs() -> anyhow::Result<()> {
     git(&["commit", "-qm", "test"]);
     let sha = git(&["rev-parse", "HEAD"]);
     fs::write(path, "invalid")?;
+    let binary =
+        std::env::var_os("ZIPCI_TEST_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_zipci").into());
     let invoke = |args: &[&str]| {
-        let out = Command::new(env!("CARGO_BIN_EXE_zipci"))
+        let out = Command::new(&binary)
             .current_dir(dir.path())
             .args(args)
             .arg("--json")
