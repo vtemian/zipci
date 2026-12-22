@@ -20,6 +20,7 @@ def private(path, data):
 def test(binary, root):
     owner = secrets.token_hex(32)
     guest = secrets.token_hex(32)
+    hook = secrets.token_hex(32)
     private(root / "owner", owner)
     private(root / "guest", guest)
     config = private(root / "server", f"""listen="127.0.0.1:0"
@@ -39,7 +40,9 @@ root = Path({str(root)!r})
 assert all("mock_github" not in a for a in sys.argv)
 assert sys.stdin.read().strip() == "Authorization: Bearer mock_github"
 path = sys.argv[-1].removeprefix('https://api.github.com/')
-item = dict(full_name='demo/app',default_branch='main',private=True)
+name = 'demo/second' if path.startswith('repos/demo/second') else 'demo/app'
+path = path.replace('repos/demo/second','repos/demo/app')
+item = dict(full_name=name,default_branch='main',private=True)
 if (root / 'installation').exists() and path.startswith('user'):
     sys.exit(22)
 if path.startswith('installation/repositories?per_page=30&page='):
@@ -68,7 +71,7 @@ else:
     wrapper.mkdir()
     private(wrapper / "curl", f"""#!{sys.executable} -I
 import os,sys
-assert all(secret not in arg for secret in ['mock_github',{owner!r}] for arg in sys.argv)
+assert all(secret not in arg for secret in ['mock_github',{owner!r},{hook!r}] for arg in sys.argv)
 os.execv({shutil.which("curl")!r}, sys.argv)
 """).chmod(0o700)
 
@@ -76,7 +79,7 @@ os.execv({shutil.which("curl")!r}, sys.argv)
         proc = subprocess.run([binary, "client", "service", *args, "--config", client, "--json"],
                               env=dict(os.environ, PATH=str(wrapper)+os.pathsep+os.environ["PATH"]),
                               capture_output=True, text=True, timeout=15)
-        assert all(secret not in proc.stdout + proc.stderr for secret in ("mock_github", owner))
+        assert all(secret not in proc.stdout + proc.stderr for secret in ("mock_github", owner, hook))
         if error:
             assert proc.returncode and error in proc.stderr, proc.stderr
             return
@@ -170,6 +173,21 @@ os.execv({shutil.which("curl")!r}, sys.argv)
         assert api("repos")["repos"] == [dict(target, alias="demo", write=True)]
         assert api("repos/demo/runs") == {"runs": []}
         assert api("repos", key=guest) == {"repos": []}
+        flags = ["--repository", "demo/second", "--branch", "main"]
+        digest = cli("preview", *flags)["digest"]
+        approve = ["approve", *flags, "--alias", "second", "--digest", digest]
+        cli(*approve, "--approver", "0", error="400")
+        cli(*approve, "--trusted-pr-author", str(2**63), error="400")
+        cli(*approve, "--webhook-key-file", root / "owner", error="400")
+        cli(*approve, "--webhook-key-file", folder / "webhook.key", error="409")
+        second = root / "repositories/second"
+        assert not second.exists()
+        key = private(root / "hook", hook + "\n")
+        assert cli(*approve, "--webhook-key-file", key, "--trusted-pr-author", "42",
+                   "--approver", "123") == {"alias":"second", "webhook":"/github/second"}
+        assert (second / "webhook.key").read_text() == hook
+        spec = (second / "repo.toml").read_text()
+        assert "trusted_pr_authors = [42]" in spec and "approvers = [123]" in spec
 
     with server():
         (root / "github.token").unlink()

@@ -10,6 +10,7 @@ zipci service connect --github-token-file FILE
 zipci service discover [--page N]
 zipci service preview --repository OWNER/REPO --branch BRANCH
 zipci service approve --repository OWNER/REPO --branch BRANCH --alias NAME --digest SHA256
+    [--approver ID]... [--trusted-pr-author ID]... [--webhook-key-file FILE]
 All accept [--config FILE] [--json] and return JSON. Default ~/.config/zipci/client.toml
 contains server (HTTPS or loopback HTTP) and token_file (private service credential).
 Review the preview before approving. The webhook key stays on the server.";
@@ -23,6 +24,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let target = matches!(action.as_str(), "preview" | "approve");
     let approve = action == "approve";
     let (mut config, mut token, mut page) = (None, None, None);
+    let (mut authors, mut approvers, mut key) = (Vec::new(), Vec::new(), None);
     let (mut repo, mut branch, mut alias, mut digest) = (None, None, None, None);
     while let Some(flag) = args.next() {
         let mut next = || {
@@ -41,6 +43,9 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--repository" if target && repo.is_none() => repo = Some(next()?),
             "--branch" if target && branch.is_none() => branch = Some(next()?),
+            "--trusted-pr-author" if approve => authors.push(next()?.parse::<u64>()?),
+            "--approver" if approve => approvers.push(next()?.parse::<u64>()?),
+            "--webhook-key-file" if approve && key.is_none() => key = Some(PathBuf::from(next()?)),
             "--alias" if approve && alias.is_none() => alias = Some(next()?),
             "--digest" if approve && digest.is_none() => digest = Some(next()?),
             _ => bail!("{HELP}"),
@@ -87,6 +92,21 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
                 );
                 body["alias"] = json!(name);
                 body["digest"] = json!(hash);
+                if !authors.is_empty() {
+                    body["trusted_pr_authors"] = json!(authors);
+                }
+                if !approvers.is_empty() {
+                    body["approvers"] = json!(approvers);
+                }
+                if let Some(path) = key {
+                    let text = read(&path, true).context("reading webhook key")?;
+                    let key = text.trim_end_matches(['\r', '\n']);
+                    ensure!(
+                        key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()),
+                        "expected 64 hex digits for webhook key"
+                    );
+                    body["webhook_key"] = json!(key);
+                }
                 let reply = client.api("setup/approve", Some(&body))?;
                 ensure!(
                     reply["alias"] == name && reply["webhook"].is_string(),
