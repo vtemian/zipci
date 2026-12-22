@@ -67,7 +67,7 @@ def oauth_only(binary, root, settings, viewer=False):
             if viewer:
                 visit("/api/repos", 401, headers={"Cf-Access-Authenticated-User-Email":"test@example.org"})
                 visit("/api/setup", 404)
-                for path in ["/api/repos/other/runs/42/rerun", "/auth/token", "/github/other"]:
+                for path in ["/api/repos/other/runs", "/api/repos/other/runs/42/rerun", "/auth/token", "/github/other"]:
                     visit(path, 404, method="POST", headers={"X-ZipCI-Request":"1"})
             visit("/api/repos/other/runs/42", 401)
             visit(link, method="HEAD")
@@ -231,6 +231,8 @@ write=['studio']
             available = get("/api/repos", 200, None, {"Cookie": session})["repos"]
             assert [r["alias"] for r in available] == ["other"]
             assert not available[0]["write"]
+            get("/api/repos/other/runs", 403, None,
+                {"Cookie": session, "X-ZipCI-Request": "1"}, {})
             get("/api/repos/other/runs/1/rerun", 403, None,
                 {"Cookie": session, "X-ZipCI-Request": "1"}, {})
             # A dispatch configuration cannot reuse even an empty recording ledger.
@@ -255,6 +257,10 @@ write=['studio']
             get("/api/repos/other/runs", 404)
             get("/api/repos/other/runs/1/logs?job=unit", 404)
             get("/api/repos/other/runs/1/events?job=unit", 404)
+            get("/api/repos/studio/runs", 403, key, headers, {})
+            get("/api/repos/studio/runs", 403, writer, body={})
+            get("/api/repos/studio/runs", 502, writer, headers, {})
+            assert get("/api/repos/studio/runs") == {"runs": []}
             get("/api/repos/studio/runs/99/rerun", 403, key, headers, {})
             get("/api/repos/studio/runs/99/rerun", 403, writer, body={})
             get("/api/repos/studio/runs/99/cancel", 409, writer, headers, {})

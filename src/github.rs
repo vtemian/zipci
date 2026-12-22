@@ -55,6 +55,14 @@ const HISTORY: usize = 256;
 const MAX_LOG: usize = 2 * 1024 * 1024;
 static STOP: AtomicBool = AtomicBool::new(false);
 
+pub(crate) fn valid_sha(sha: &str) -> bool {
+    sha.len() == 40
+        && sha
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        && sha.bytes().any(|b| b != b'0')
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Config {
@@ -289,15 +297,7 @@ impl Config {
             }
             _ => return Ok(None),
         };
-        ensure!(
-            target.sha.len() == 40
-                && target
-                    .sha
-                    .bytes()
-                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-                && target.sha.bytes().any(|b| b != b'0'),
-            "invalid commit"
-        );
+        ensure!(valid_sha(&target.sha), "invalid commit");
         Ok(Some(target))
     }
 }

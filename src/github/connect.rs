@@ -125,10 +125,7 @@ impl Config {
             .read_to_string(&mut text)?;
         let (sha, name) = text.trim_end().split_once('\t').unwrap_or_default();
         ensure!(
-            phase == Phase::Success
-                && name == reference
-                && sha.len() == 40
-                && sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            phase == Phase::Success && name == reference && valid_sha(sha),
             "check the GitHub repository credentials, configured transport and branch"
         );
         Ok(sha.to_owned())

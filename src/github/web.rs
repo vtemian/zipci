@@ -115,6 +115,13 @@ impl Server {
             .cloned()
             .ok_or(Code::NOT_FOUND)
     }
+    fn writable_repo(&self, user: &Grant, alias: &str) -> Http<Arc<Config>> {
+        let repo = self.repo(user, alias)?;
+        if repo.record_only || (!user.admin && !user.write.contains(alias)) {
+            return Err(Code::FORBIDDEN);
+        }
+        Ok(repo)
+    }
     fn load(mut cfg: Settings, viewer_only: bool) -> Result<Self> {
         if viewer_only {
             cfg.check_viewer()?;
@@ -406,10 +413,7 @@ async fn control(
     Path((alias, id, action)): Path<(String, u64, String)>,
     Json(body): Json<Control>,
 ) -> Http<Json<Value>> {
-    let repo = app.repo(&g, &alias)?;
-    if repo.record_only || (!g.admin && !g.write.contains(&alias)) {
-        return Err(Code::FORBIDDEN);
-    }
+    let repo = app.writable_repo(&g, &alias)?;
     let rerun = match action.as_str() {
         "rerun" => true,
         "cancel" => false,
@@ -528,7 +532,10 @@ fn routes(app: App) -> Router {
             "/api/repos/{alias}/deployments/{id}/{action}",
             post(deploy::action),
         )
-        .route("/api/repos/{alias}/runs", get(history))
+        .route(
+            "/api/repos/{alias}/runs",
+            get(history).post(dispatch::start),
+        )
         .route("/api/repos/{alias}/runs/{id}", get(detail))
         .route("/api/repos/{alias}/runs/{id}/{action}", post(control))
         .route("/api/repos/{alias}/runs/{id}/logs", get(output))

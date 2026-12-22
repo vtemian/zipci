@@ -327,6 +327,17 @@ write=["demo"]
             reply.read()
             assert reply.status == expected, (reply.status, expected)
 
+    def start(body, status=200):
+        headers = {"Content-Type": "application/json", "X-ZipCI-Request": "1",
+                   "Authorization": "Bearer " + dashboard_token}
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            conn.request("POST", "/api/repos/demo/runs", json.dumps(body), headers)
+            reply = conn.getresponse()
+            data = reply.read()
+            assert reply.status == status, (reply.status, data)
+            if status == 200:
+                return json.loads(data)
+
     setup = ["init", "--repo", "demo/app", "--branch", "main", "--state", state,
              "--listen", "127.0.0.1:0", "--secret-file", root / "secret",
              "--token-file", root / "token", "--profile", profile, "--approver", 42]
@@ -458,10 +469,20 @@ write=["demo"]
             assert len(statuses) == 6
 
             (root / "hold").touch()
-            cli("rerun", "--id", 1)
+            start({"branch": "untrusted"}, 422)
+            start({"target": "--help"}, 400)
+            start({"sha": "HEAD"}, 400)
+            start({"sha": "a" * 40}, 409)
+            active = start({"sha": sha})
+            assert active["id"] == 6 and active["phase"] == "queued" and not active["reused"]
+            assert active["target"] == {"sha": sha, "review": None} and not active["rerun_of"]
             wait_for((root / "started").exists)
             cli("rerun", "--id", 6, fail=True)
-            cli("rerun", "--id", 1)
+            again = start({})
+            assert again["id"] == 6 and again["reused"] and again["phase"] == "running"
+            partial = start({"target": "sample"})
+            assert partial["id"] == 7 and partial["context"] == "zipci/push/sample"
+            assert start({"target": "sample", "sha": sha})["id"] == 7
             assert cli("cancel", "--id", 7)["run"]["phase"] == "cancelled"
             assert cli("cancel", "--id", 6)["run"]["phase"] == "cancelling"
             phase(6, "cancelled")
