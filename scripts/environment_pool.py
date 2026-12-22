@@ -7,11 +7,13 @@ import os
 from pathlib import Path
 import pwd
 import re
+import select
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 
 
 def require(condition, reason):
@@ -60,6 +62,19 @@ def recipe_id(recipe):
     return digest(files)
 
 
+def bounded_read(fd, limit, timeout):
+    deadline = time.monotonic() + timeout
+    data = bytearray()
+    while len(data) <= limit:
+        remaining = deadline - time.monotonic()
+        require(remaining > 0 and select.select([fd], [], [], remaining)[0], "read timed out")
+        chunk = os.read(fd, min(65536, limit + 1 - len(data)))
+        if not chunk:
+            return bytes(data)
+        data.extend(chunk)
+    raise ValueError("input too large")
+
+
 def git_reader(config):
     repo = config["repo"]
     options = {}
@@ -69,11 +84,18 @@ def git_reader(config):
         options.update(user=user.pw_uid, group=user.pw_gid, extra_groups=[])
 
     def read(*args):
-        return subprocess.run(
+        with subprocess.Popen(
             ["/usr/bin/git", "--no-replace-objects", "-c", f"safe.directory={repo}",
-             "-C", repo, *args], check=True, capture_output=True, timeout=60, cwd="/",
+             "-C", repo, *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, cwd="/",
             env={"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1"}, **options,
-        ).stdout
+        ) as process:
+            try:
+                data = bounded_read(process.stdout.fileno(), 32 << 20, 60)
+                require(process.wait(timeout=5) == 0, "cannot read Git input")
+                return data
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
     return read
 
@@ -170,6 +192,5 @@ if __name__ == "__main__":
     os.umask(0o077)
     config_path = Path(sys.argv[1])
     trusted(config_path)
-    raw = sys.stdin.buffer.read(8193)
-    require(len(raw) <= 8192, "oversized request")
+    raw = bounded_read(sys.stdin.fileno(), 8192, 10)
     print(json.dumps(resolve(json.loads(config_path.read_bytes()), json.loads(raw))))

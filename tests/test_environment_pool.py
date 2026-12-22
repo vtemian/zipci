@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -75,6 +76,16 @@ cat "$1/source/dependencies.lock" > "$1/guest/test/profile.toml"
         self.config.write_text(json.dumps({**config, "profiles": [".."]}))
         self.get(error="invalid profile list")
         self.assertEqual(list(self.pool.iterdir()), [])
+
+    def test_limits_apply_before_eof(self):
+        read = runpy.run_path(str(SCRIPT))["bounded_read"]
+        reader, writer = os.pipe()
+        with os.fdopen(reader, "rb"), os.fdopen(writer, "wb"):
+            os.write(writer, b"abcd")
+            with self.assertRaisesRegex(ValueError, "input too large"):
+                read(reader, 3, 1)
+            with self.assertRaisesRegex(ValueError, "read timed out"):
+                read(reader, 3, 0.02)
 
     def test_select_by_content(self):
         first = self.get()

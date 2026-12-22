@@ -125,7 +125,8 @@ The runner sends one JSON object with `schema` 1, `commit` and `environment`,
 then closes its write side. The provider checks the tracked HEAD and reads
 matching regular blobs through the unprivileged reader. Input patterns use
 Python fnmatch, where * also matches slashes. The limit is 256 files and
-32 MiB total. Include all transitive locks, constraints and version files.
+32 MiB total. The recursive Git tree listing is also capped at 32 MiB.
+Send requests within ten seconds. Include all transitive locks, constraints and version files.
 The key covers these files, declared versions, profile names and every recipe
 file. Pin external tools and base images by digest in the recipe directory.
 
