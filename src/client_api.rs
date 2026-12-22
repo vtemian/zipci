@@ -123,7 +123,13 @@ impl Client {
     }
 
     fn api(&self, path: &str, body: Option<&Value>) -> Result<Value> {
-        let bytes = self.transfer(path, body, MAX_BODY, "application/json")?;
+        // A report may expand thousands of JUnit cases with repeated suite names.
+        let limit = if path.ends_with("/results") {
+            32 * 1024 * 1024
+        } else {
+            MAX_BODY
+        };
+        let bytes = self.transfer(path, body, limit, "application/json")?;
         Ok(serde_json::from_slice(&bytes)?)
     }
 
@@ -182,7 +188,12 @@ impl Client {
             "--proto",
             "=https,http",
             "--max-time",
-            "15",
+            // Preview and approval may inspect six workflows over sequential API calls.
+            if path.starts_with("setup") {
+                "150"
+            } else {
+                "15"
+            },
             "--max-filesize",
             &limit.to_string(),
             "--header",
@@ -228,7 +239,7 @@ impl Client {
         sent?;
         ensure!(
             received? <= limit + STATUS_BYTES && status.success(),
-            "ZipCI request failed or response too large"
+            "ZipCI request failed or response too large, check current state before repeating a write"
         );
         let end = data
             .len()
@@ -398,43 +409,40 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
     let (mut id, mut job, mut follow, mut offset) = (None, None, false, None);
     let (mut config, mut before, mut structured, mut help) = (None, None, false, false);
     while let Some(arg) = args.next() {
+        let mut next = || args.next().filter(|v| !v.starts_with('-') && !v.is_empty());
         match arg.as_str() {
             "--config" if config.is_none() => {
-                config = Some(PathBuf::from(
-                    args.next().context("--config requires FILE")?,
-                ))
+                config = Some(PathBuf::from(next().context("--config requires FILE")?))
             }
             "--repo" if repo.is_none() => {
-                let name = args.next().context("--repo requires ALIAS")?;
+                let name = next().context("--repo requires ALIAS")?;
                 ensure!(crate::name_ok(&name), "invalid repository alias");
                 repo = Some(name);
             }
             "--path" if action == "artifact" && path.is_none() => {
-                path = Some(args.next().context("--path requires JOB/FILE")?)
+                path = Some(next().context("--path requires JOB/FILE")?)
             }
             "--output" if action == "artifact" && output.is_none() => {
-                output = Some(PathBuf::from(
-                    args.next().context("--output requires NEW_FILE")?,
-                ))
+                output = Some(PathBuf::from(next().context("--output requires NEW_FILE")?))
             }
             "--target" if action == "rerun" && job.is_none() => {
-                let name = args.next().context("--target requires JOB")?;
+                let name = next().context("--target requires JOB")?;
                 ensure!(crate::name_ok(&name), "invalid job name");
                 job = Some(name);
             }
             "--environment" if deploy.as_deref() == Some("request") && environment.is_none() => {
-                let name = args.next().context("--environment requires NAME")?;
+                let name = next().context("--environment requires NAME")?;
                 ensure!(crate::name_ok(&name), "invalid environment name");
                 environment = Some(name);
             }
             "--before" if list && before.is_none() => {
-                before = Some(run_id(&args.next().context("--before requires ID")?)?)
+                before = Some(run_id(&next().context("--before requires ID")?)?)
             }
             "--job" if action == "logs" && job.is_none() => {
-                job = Some(args.next().context("--job requires NAME")?)
+                job = Some(next().context("--job requires NAME")?)
             }
             "--offset" if action == "logs" && offset.is_none() => {
-                offset = Some(args.next().context("--offset requires N")?.parse::<u64>()?)
+                offset = Some(next().context("--offset requires N")?.parse::<u64>()?)
             }
             "--follow" if action == "logs" && !follow => follow = true,
             "--failed" if action == "rerun" && !failed => failed = true,

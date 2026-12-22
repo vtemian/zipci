@@ -29,6 +29,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     while let Some(flag) = args.next() {
         let mut next = || {
             args.next()
+                .filter(|v| !v.starts_with('-') && !v.is_empty())
                 .with_context(|| format!("{flag} requires a value"))
         };
         match flag.as_str() {

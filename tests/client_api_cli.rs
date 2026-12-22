@@ -22,13 +22,13 @@ fn client(server: &str) -> anyhow::Result<(tempfile::TempDir, Command)> {
     Ok((home, cmd))
 }
 
-fn get(args: &[&str], pages: Vec<(&'static str, &'static str)>) -> anyhow::Result<String> {
+fn get(args: &[&str], pages: Vec<(&str, &str)>) -> anyhow::Result<String> {
     requests(args, pages, None)
 }
 
 fn requests(
     args: &[&str],
-    pages: Vec<(&'static str, &'static str)>,
+    pages: Vec<(&str, &str)>,
     post: Option<&'static str>,
 ) -> anyhow::Result<String> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -38,6 +38,10 @@ fn requests(
     } else {
         "demo"
     };
+    let pages: Vec<_> = pages
+        .into_iter()
+        .map(|(path, body)| (path.to_owned(), body.to_owned()))
+        .collect();
     let server = thread::spawn(move || {
         for (path, body) in pages {
             let (mut stream, _) = listener.accept().unwrap();
@@ -310,5 +314,29 @@ fn json_help_and_errors_are_machine_readable_before_setup() -> anyhow::Result<()
     let out = cmd.args(["runs", "--repo", "..", "--json"]).output()?;
     let value: serde_json::Value = serde_json::from_slice(&out.stdout)?;
     assert!(!out.status.success() && value["ok"] == false && value["error"].is_string());
+    Ok(())
+}
+
+#[test]
+fn rejects_options_in_place_of_missing_values_before_sending_a_write() -> anyhow::Result<()> {
+    for flags in [
+        &["service", "approve", "--alias", "--json"][..],
+        &["artifact", "7", "--path", "job/file", "--output", "--json"],
+        &["rerun", "7", "--repo", "--json"],
+        &["deploy", "request", "7", "--environment", "--json"],
+    ] {
+        let (home, mut cmd) = client("https://ci.example.org")?;
+        let out = cmd.env("PATH", home.path()).args(flags).output()?;
+        assert!(!out.status.success());
+        assert!(String::from_utf8(out.stderr)?.contains("requires"));
+    }
+    Ok(())
+}
+
+#[test]
+fn reads_large_result_sets() -> anyhow::Result<()> {
+    let report = format!(r#"{{"cases":["{}"]}}"#, "x".repeat(2 * 1024 * 1024));
+    let received = get(&["results", "1"], vec![("/1/results", &report)])?;
+    assert!(received.len() > 2 * 1024 * 1024);
     Ok(())
 }
