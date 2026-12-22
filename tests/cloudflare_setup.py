@@ -204,8 +204,13 @@ elif sys.argv[1:] != ["--version"]:
         required=True, teamName="example", audTag=["c"*64])
     assert not apply(*grant)[0]
     assert not apply("--access-email", "other@example.org", fail=True)[0]
-    (root/"apps").write_text(json.dumps({"name":"Unrelated","domain":"*.example.org"}))
+    app = json.loads((root/"apps").read_text())
+    app["destinations"][0]["overrides"] = [dict(behavior="public", path_pattern="/api/*")]
+    (root/"apps").write_text(json.dumps(app))
     assert not apply(*grant,fail=True)[0]
+    for domain in ["*.example.org", "ci*.example.org", "*.*.org/auth/*"]:
+        (root/"apps").write_text(json.dumps({"name":"Unrelated","domain":domain}))
+        assert not apply(*grant,fail=True)[0]
 
     command[command.index("--create")] = "--tunnel"
     command[command.index("new viewer")] = tunnel

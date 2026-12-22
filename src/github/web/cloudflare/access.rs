@@ -1,5 +1,5 @@
 //! Access resources are additive. Never edit or detach a shared policy.
-use super::{api::Api, label, overlaps, tunnel_id};
+use super::{api::Api, label, tunnel_id};
 use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -29,6 +29,25 @@ fn targets(app: &Value) -> Vec<&str> {
     names
 }
 
+// Access allows one wildcard per label, including partial labels. Paths
+// count too because the viewer needs the whole host, including OAuth.
+fn covers(uri: &str, host: &str) -> bool {
+    let pattern = uri
+        .split(['/', ':'])
+        .next()
+        .unwrap()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    pattern.split('.').count() == host.split('.').count()
+        && pattern
+            .split('.')
+            .zip(host.split('.'))
+            .all(|(label, value)| match label.split_once('*') {
+                None => label == value,
+                Some((start, end)) => value.strip_prefix(start).is_some_and(|s| s.ends_with(end)),
+            })
+}
+
 fn matches_policy(policy: &Value, grants: &[Value]) -> bool {
     let includes = policy["include"].as_array();
     policy["decision"] == "allow"
@@ -43,7 +62,13 @@ fn matches_policy(policy: &Value, grants: &[Value]) -> bool {
 
 fn verify_app(api: &Api, base: &str, app: &Value, host: &str, policy: &str) -> Result<String> {
     ensure!(
-        app["type"] == "self_hosted" && targets(app).contains(&host),
+        app["type"] == "self_hosted"
+            && targets(app).contains(&host)
+            && app["destinations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .all(|d| d["overrides"].is_null() || d["overrides"] == json!([])),
         "unexpected Access application"
     );
     let linked = api.list(&format!("{base}/apps/{}/policies", id(app)?))?;
@@ -80,11 +105,7 @@ pub(super) fn configure(
     let mut existing = None;
     for app in api.list(&format!("{base}/apps"))? {
         let targets = targets(&app);
-        if app["name"] == name
-            || targets
-                .iter()
-                .any(|d| overlaps(d.split('/').next().unwrap(), host))
-        {
+        if app["name"] == name || targets.iter().any(|d| covers(d, host)) {
             ensure!(
                 existing.is_none()
                     && app["name"] == name
