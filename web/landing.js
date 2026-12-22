@@ -12,7 +12,6 @@ const cache = new Map();
 let number = 0;
 let timer;
 let original;
-const hint = result.textContent;
 
 function select(tab) {
   for (const button of tabs) {
@@ -30,7 +29,7 @@ function state(job, text) {
 function edited() {
   for (const job of jobs) state(job, "Ready");
   result.className = "";
-  result.textContent = number ? "Run checks to test these edits." : hint;
+  result.textContent = "";
   toggle.textContent = original === undefined ? "Break a test" : "Undo break";
 }
 
@@ -91,7 +90,7 @@ function execute() {
   else state(jobs[2], "Skipped");
   const hits = [...jobs].filter(job => job.className === "Cached").length;
   result.className = errors.length ? "error" : "";
-  result.textContent = `#${++number} · ` + (errors.join(" ") || `All checks passed · ${hits} of 3 cached`);
+  result.textContent = `#${++number} · ` + (errors.join(" ") || `${3 - hits} passed · ${hits} cached`);
   timer = setTimeout(() => launcher.classList.remove("running"), 550);
 }
 
