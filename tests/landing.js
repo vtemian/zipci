@@ -24,6 +24,13 @@ function checkCleared() {
 try {
   await build(".run", "Passed Passed Passed Passed");
   checkPreview("Orbit");
+  $(".expand").click();
+  if (!$("dialog").open || $("dialog iframe").contentDocument.querySelector("h1")?.textContent !== "Orbit") {
+    throw Error("Expanded preview unavailable");
+  }
+  $("dialog button").click();
+  if ($("dialog").open) throw Error("Preview stayed expanded");
+  checkPreview("Orbit");
   $(".view").click();
   if (!$(".graph").offsetWidth || frame.offsetWidth) throw Error("Pipeline unavailable");
   $(".view").click();

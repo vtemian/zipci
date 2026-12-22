@@ -4,7 +4,8 @@ Open the root URL of your ZipCI server and choose **Open console**, or
 follow a run link from GitHub. Signed-in visitors go straight to the console.
 Bookmark `/?signin=1` to skip the introduction or `/about` to revisit it.
 The [site build demo](../examples/build-demo/README.md) runs in your tab.
-Successful runs show the built page. Select **Pipeline** to inspect a job or **Preview** to return to the page.
+Successful runs show the built page. Select **index.html** to expand it.
+Select **Pipeline** to inspect a job or **Preview** to return to the page.
 Edits and cached results stay in memory and disappear when you reload.
 
 Sign in with one of the methods offered by that server. For token sign-in,

@@ -10,6 +10,9 @@ const result = demo.querySelector("#result");
 const view = demo.querySelector(".view");
 const preview = demo.querySelector("#preview");
 const frame = preview.querySelector("iframe");
+const expand = demo.querySelector(".expand");
+const expanded = demo.querySelector("dialog");
+const largeFrame = expanded.querySelector("iframe");
 const jobs = [...demo.querySelectorAll("[data-job]")];
 const runner = createPipeline();
 const command = result.textContent;
@@ -25,8 +28,11 @@ let summary = command;
 
 function clearBuild() {
   view.hidden = true;
-  frame.contentDocument.body.replaceChildren();
-  frame.contentDocument.adoptedStyleSheets = [];
+  expand.onclick = null;
+  for (const target of [frame, largeFrame]) {
+    target.contentDocument.body.replaceChildren();
+    target.contentDocument.adoptedStyleSheets = [];
+  }
   delete launcher.dataset.run;
   for (const job of jobs) {
     delete job.dataset.state;
@@ -67,18 +73,27 @@ function showPanel(panel) {
 edit.onclick = () => showPanel(source.hidden ? source : graph);
 view.onclick = () => showPanel(preview.hidden ? preview : graph);
 
-function renderPage(artifact) {
+function renderPage(target, artifact) {
   // Use only the demo compiler's escaped page and generated CSS. The sandbox
   // blocks scripts and the inherited policy blocks inline style elements.
   const page = new DOMParser().parseFromString(artifact, "text/html");
-  const sheet = new frame.contentWindow.CSSStyleSheet();
+  const sheet = new target.contentWindow.CSSStyleSheet();
   sheet.replaceSync(page.querySelector("style").textContent);
-  frame.contentDocument.adoptedStyleSheets = [sheet];
-  frame.contentDocument.body.replaceChildren(page.querySelector("main"));
+  target.contentDocument.adoptedStyleSheets = [sheet];
+  target.contentDocument.body.replaceChildren(page.querySelector("main"));
+}
+
+function showPreview(artifact) {
+  renderPage(frame, artifact);
+  expand.onclick = () => {
+    renderPage(largeFrame, artifact);
+    expanded.showModal();
+  };
   view.hidden = false;
   // Leave the pipeline visible if someone is inspecting a job.
   if (!graph.querySelector('[aria-pressed="true"], :focus')) showPanel(preview);
 }
+expanded.querySelector("button").onclick = () => expanded.close();
 
 function clearFault() {
   original = undefined;
@@ -117,7 +132,7 @@ async function execute() {
   });
   summary = "#" + ++number + " · " + (failure || `Build passed · ${hits}/4 cached`);
   if (!graph.querySelector('[aria-pressed="true"]')) result.textContent = summary;
-  if (artifact) renderPage(artifact);
+  if (artifact) showPreview(artifact);
   replay(launcher, failure ? "error" : hits === jobs.length ? "cached" : "fresh");
   build.setAttribute("aria-busy", "false");
   run.disabled = toggle.disabled = edit.disabled = reset.disabled = false;
@@ -148,7 +163,7 @@ reset.onclick = () => {
 };
 
 demo.onkeydown = event => {
-  if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+  if (!expanded.open && (event.ctrlKey || event.metaKey) && event.key === "Enter") {
     event.preventDefault();
     execute();
   }
