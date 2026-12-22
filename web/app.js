@@ -302,8 +302,10 @@ function runSummary(repo, runs) {
   };
   const chart = el("div", {class: "trend"},
     el("div", {class: "row spread"}, "Run duration", caption), plot);
-  return el("section", {class: "summary", "aria-label": "Recent completed runs with timings"},
-    metric("Pass rate", Math.round(100 * passed / sample.length) + "%", passed + " of " + sample.length + " passed"),
+  const rate = Math.round(100 * passed / sample.length) + "%";
+  const passRate = metric("Pass rate", rate, passed + " of " + sample.length + " passed");
+  passRate.style.setProperty("--pass-rate", rate);
+  return el("section", {class: "summary", "aria-label": "Recent completed runs with timings"}, passRate,
     metric("Median duration", duration(median), "Last " + sample.length + " timed runs"), chart);
 }
 
