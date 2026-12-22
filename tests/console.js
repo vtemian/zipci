@@ -287,13 +287,15 @@
       check(failures.textContent === "1 failed" && $(".jobs h2").textContent === "3 jobs" &&
         $(".jobs").textContent.includes("1 cached"), "count pipeline jobs only");
       failures.click();
+      check(failures.title === "Show all jobs" && failures.getAttribute("aria-pressed") === "true", "active filter hint");
       check(document.querySelectorAll(".job:not([hidden])").length === 1 &&
         !$(".job[aria-pressed=true]").hidden && $(".diagnostics").hidden, "isolate failures");
       await until(() => $(".line.error"));
       check($(".line.error").textContent.includes("guest exited with 1"), "guest exit marker");
       check($(".number").textContent === "1" && $(".log-foot .row").hidden, "short failure uses one page");
       $(".needs button").click();
-      check(failures.getAttribute("aria-pressed") === "false" && $(".pane h2").textContent === "build" &&
+      check(failures.title === "Show only failed jobs" && failures.getAttribute("aria-pressed") === "false", "reset filter hint");
+      check($(".pane h2").textContent === "build" &&
         !$(".diagnostics").hidden, "reveal a dependency outside the failed jobs");
       choose("release");
       check($(".reason").textContent === "Dependency failed", "blocked");

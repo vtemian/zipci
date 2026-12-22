@@ -560,8 +560,12 @@ function jobsPanel(repo, id, host) {
   const count = el("h2");
   const cached = el("span", {class: "muted"});
   const failedCount = el("span");
-  const failures = el("button", {type: "button", class: "failures", "aria-pressed": "false",
-    title: "Show only failed jobs"}, icon("filter"), failedCount);
+  const failures = el("button", {type: "button", class: "failures"}, icon("filter"), failedCount);
+  function setFailedOnly(enabled) {
+    failures.setAttribute("aria-pressed", String(enabled));
+    failures.title = enabled ? "Show all jobs" : "Show only failed jobs";
+  }
+  setFailedOnly(false);
   const search = el("input", {type: "search", placeholder: "Find a job", "aria-label": "Find a job or status"});
   const empty = el("p", {class: "muted", role: "status"});
   const sidebar = el("section", {class: "jobs", "aria-label": "Jobs"},
@@ -597,7 +601,7 @@ function jobsPanel(repo, id, host) {
     if (current && !current.hidden) revealJob(current);
   }
   failures.onclick = () => {
-    failures.setAttribute("aria-pressed", String(failures.getAttribute("aria-pressed") !== "true"));
+    setFailedOnly(failures.getAttribute("aria-pressed") !== "true");
     applyFilters();
   };
   search.oninput = applyFilters;
@@ -606,7 +610,7 @@ function jobsPanel(repo, id, host) {
     const target = controls.get(name);
     if (target.hidden) {
       search.value = "";
-      failures.setAttribute("aria-pressed", "false");
+      setFailedOnly(false);
       filter();
     }
     history.replaceState(null, "", jobPath(repo, id, name));
@@ -664,7 +668,7 @@ function jobsPanel(repo, id, host) {
     cached.textContent = hits ? hits + " cached" : "";
     const failed = run.jobs.filter(j => j.status === "failed").length;
     failures.hidden = !failed;
-    if (!failed) failures.setAttribute("aria-pressed", "false");
+    if (!failed) setFailedOnly(false);
     failedCount.textContent = failed + " failed";
     for (const job of all) {
       if (!controls.has(job.name)) {
