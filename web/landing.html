@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ZipCI · Self-hosted continuous integration</title>
   <meta name="description" content="Build and test trusted projects on your own hardware. ZipCI reuses passing results and runs independent jobs in parallel in Firecracker microVMs.">
+  <script type="module" src="/landing.js"></script>
   <link rel="stylesheet" href="/landing.css">
 </head>
 <body>
@@ -28,7 +29,49 @@
           <a href="https://github.com/vtemian/zipci">View on GitHub <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
         </div>
       </div>
-      <img width="600" height="500" src="/stack.svg" alt="">
+      <div class="playground" hidden>
+        <div class="launcher">
+          <div>
+            <p class="eyebrow">Browser demo</p>
+            <button class="run" aria-keyshortcuts="Meta+Enter Control+Enter" title="Run checks (⌘ or Ctrl + Enter)" aria-describedby="hint"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg> Run checks</button>
+            <p id="hint">Click or drag to the worker</p>
+          </div>
+          <svg class="arc" aria-hidden="true" viewBox="0 0 100 40">
+            <path d="M2 32 Q47 -11 96 24" stroke-dasharray="3 6"/>
+            <path d="M83 26l13-2-2-13"/>
+          </svg>
+          <img width="600" height="500" src="/stack.svg" alt="Worker">
+        </div>
+        <div class="editor">
+          <div class="tabs">
+            <button aria-pressed="true" aria-controls="en">en.json</button>
+            <button aria-pressed="false" aria-controls="es">es.json</button>
+            <button class="toggle">Break a test</button>
+            <button class="reset" title="Reset demo" aria-label="Reset demo"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6"/></svg></button>
+          </div>
+          <textarea id="en" aria-label="Edit en.json" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="4096">{
+  "hello": "Hello, {name}!",
+  "save": "Save changes",
+  "cancel": "Cancel"
+}</textarea>
+          <textarea id="es" aria-label="Edit es.json" rows="5" spellcheck="false" autocapitalize="off" autocomplete="off" maxlength="4096" hidden>{
+  "hello": "¡Hola, {name}!",
+  "save": "Guardar cambios",
+  "cancel": "Cancelar"
+}</textarea>
+          <div class="jobs">
+            <span>English <b>Ready</b></span>
+            <span>Spanish <b>Ready</b></span>
+            <span>Keys &amp; variables <b>Ready</b></span>
+          </div>
+          <p role="status" id="result">Run twice to see the cache, then change a translation.</p>
+        </div>
+        <div class="below">
+          <span>Runs locally in this tab</span>
+          <a href="https://github.com/vtemian/zipci/tree/main/examples/translations">View pipeline <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+        </div>
+      </div>
+      <noscript><img width="600" height="500" src="/stack.svg" alt=""></noscript>
     </section>
     <section class="frame features" id="how-it-works" aria-label="How it works">
       <div>
