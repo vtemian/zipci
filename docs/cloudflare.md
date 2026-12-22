@@ -66,6 +66,8 @@ ZipCI checks the zone, tunnel and DNS, merges the requested routes before the ex
 * For an existing Access app, supply `--access-team SLUG --access-aud AUD` instead. Keep its existing policy. ZipCI never edits a shared policy. An email list that differs from one ZipCI already provisioned stops setup.
 * For an existing **locally managed** tunnel, include `--local-config /etc/cloudflared/config.yml` alongside `--tunnel`. Use an owned YAML file with a tunnel UUID, block-style ingress list, final catch-all and writable parent directory. ZipCI validates with the installed `cloudflared`, saves a private backup, and atomically inserts new rules while preserving the original text. Existing local rules must already match. Restart each connector that uses the file to pick up new rules. Setup leaves running services alone.
 
+If the local catch-all forwards requests to another service, ZipCI stages the new rules and defers missing DNS records. Reload the updated file on every connector, verify the routes, then repeat setup with `--confirm-reloaded`. This flag requires an unchanged local configuration. A catch-all that returns a fixed HTTP status can publish DNS immediately.
+
 ## Start a new tunnel
 
 Use `--create` to create a remotely managed tunnel or reuse an exact name. Include `--run` to start the installed connector in the foreground on the viewer host. This command can run under a supervisor. It obtains a connector token from Cloudflare and passes it to the child process through `TUNNEL_TOKEN`. Use a dedicated service account.

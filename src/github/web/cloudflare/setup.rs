@@ -7,7 +7,7 @@ use std::{collections::BTreeMap, os::unix::process::CommandExt, path::Path};
 const HELP: &str = "zipci server cloudflare setup --config VIEWER.toml --account ID --zone ID
   --api-token-file FILE (--tunnel NAME_OR_UUID | --create NAME) [--dry-run]
   [--public-app HOST=IP:PORT ...] [--access-email EMAIL ... | --access-team SLUG --access-aud AUD]
-  [--local-config CLOUDFLARED.yml] [--json] [--run]
+  [--local-config CLOUDFLARED.yml [--confirm-reloaded]] [--json] [--run]
 
 --create reuses an exact name if present. --run starts cloudflared in the foreground.
 Omit --run for a connector already running on the viewer host.";
@@ -32,6 +32,7 @@ fn missing_dns(api: &Api, host: &str, id: &str) -> Result<bool> {
 pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     let (mut flags, mut apps, mut dry, mut json) = (BTreeMap::new(), vec![], false, false);
     let mut run_connector = false;
+    let mut reloaded = false;
     let mut emails = std::collections::BTreeSet::new();
     while let Some(k) = args.next() {
         match k.as_str() {
@@ -41,6 +42,7 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             }
             "--dry-run" if !dry => dry = true,
             "--run" if !run_connector => run_connector = true,
+            "--confirm-reloaded" if !reloaded => reloaded = true,
             "--access-email" => {
                 let email = args.next().context(HELP)?.to_ascii_lowercase();
                 ensure!(
@@ -131,10 +133,31 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
     };
     let config = &before["config"];
     let mut next = routes.merge(config)?;
+    ensure!(
+        !reloaded || (local.is_some() && next == *config),
+        "--confirm-reloaded requires an unchanged local config"
+    );
     let mut dns = vec![];
     for host in routes.hosts() {
         if missing_dns(&api, host, id.as_deref().unwrap_or_default())? {
             dns.push(host)
+        }
+    }
+    // Older connectors may still send every unrecognized host to another
+    // service. Saving YAML alone does not mean all replicas have reloaded.
+    let mut pending = vec![];
+    if let Some(l) = &local {
+        let fallback = config["ingress"].as_array().unwrap().last().unwrap();
+        if !reloaded
+            && !fallback["service"]
+                .as_str()
+                .unwrap()
+                .starts_with("http_status:")
+        {
+            pending = std::mem::take(&mut dns);
+        }
+        if !emails.is_empty() && !dry {
+            l.save(&next, true)?;
         }
     }
     let mut create_access = false;
@@ -206,13 +229,16 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         println!(
             "{}",
             json!({"ok":true,"dry_run":dry,"tunnel_id":id,"create_tunnel":creating,
-            "backup":backup, "create_access":create_access, "update_ingress":create_access || next!=*config,"create_dns":dns,"viewer":routes.base})
+            "backup":backup, "create_access":create_access, "update_ingress":create_access || next!=*config,
+            "create_dns":dns,"pending_dns":pending,"viewer":routes.base})
         );
     } else {
         println!(
             "{} for {}\nCreate tunnel: {}\nCreate Access app: {}\nUpdate ingress: {}\nCreate DNS: {}\nViewer: {}",
             if dry {
                 "Dry run"
+            } else if !pending.is_empty() {
+                "Staged local configuration"
             } else {
                 "Verified configuration"
             },
@@ -222,6 +248,12 @@ pub(super) fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             create_access || next != *config,
             dns.join(", "),
             routes.base
+        );
+    }
+    if !pending.is_empty() {
+        eprintln!(
+            "DNS deferred for {}. After every local connector reloads the updated config, rerun with --confirm-reloaded.",
+            pending.join(", ")
         );
     }
     if run_connector && !dry {

@@ -236,5 +236,12 @@ ingress:
     assert merged.startswith(original.split("  - service: http_status")[0])
     assert "ci.example.org" in merged and merged.endswith("  - service: http_status:403\n")
     assert not apply()[1]["backup"] and local.read_text() == merged
+    local.write_text(original.replace("http_status:403", "http://127.0.0.1:8082"))
+    (root/"records").write_text("[]")
+    assert not apply("--confirm-reloaded",fail=True)[0]
+    writes, result = apply()
+    assert not writes and result["pending_dns"] == ["ci.example.org"]
+    assert not apply()[0]
+    assert apply("--confirm-reloaded")[0] == ["POST"]
     local.write_text(original.replace(tunnel, "c"*8+tunnel[8:]))
     assert not apply(fail=True)[0]
