@@ -33,7 +33,7 @@ exit "$code"
 
 `start` resolves the configured branch on the server. Omit `--sha` to run its current tip. Supply a full lowercase SHA to require that exact tip. A mismatch returns HTTP 409 without queuing work. The worker verifies the tip again at fetch time and marks a moved revision `stale`. PR runs still require the configured GitHub event and trust policy. Use `--target JOB` for one job and its prerequisites under a separate check.
 
-A matching queued or running branch attempt returns its existing ID with `reused: true`. New starts return `reused: false`. Completed runs can run again. After an interrupted write, check `zipci runs --sha "$sha" --repo demo --json` before repeating it. Match the desired job scope, PR and attempt.
+A matching queued or running branch attempt returns its existing ID with `reused: true`. New starts return `reused: false`. A cancelling attempt cannot be reused. Wait for it to finish before starting again. Completed runs can run again. After an interrupted write, check `zipci runs --sha "$sha" --repo demo --json` before repeating it. Match the desired job scope, PR and attempt.
 
 `status ID` returns the current run and jobs immediately. A successful read exits zero even for failed CI. `wait ID` polls until execution finishes or the deadline passes. Its default is 300 seconds. Set `--timeout` to 1 through 86400 seconds. Each invocation prints one JSON document with `--json`.
 

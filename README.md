@@ -15,7 +15,7 @@ zipci logs 418 --repo demo --job unit --page --json
 zipci wait 418 --repo demo --timeout 120 --json
 ```
 
-Replace `418` with the ID from `start`. Use `zipci stop 418 --repo demo --json` to cancel. A timeout ends the wait and leaves CI running. [Run from a script](docs/client-api.md#run-from-a-script) covers commit pinning, exit codes and retries.
+Replace `418` with the ID from `start`. Use `zipci stop 418 --repo demo --json` to cancel. A timeout stops waiting without cancelling the run. [Run from a script](docs/client-api.md#run-from-a-script) covers commit pinning, exit codes and retries.
 
 Install the [ZipCI skill](skills/zipci/SKILL.md) with `zipci client skill --install codex` to give your agent setup and recovery instructions.
 
