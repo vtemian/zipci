@@ -869,6 +869,14 @@ impl Config {
     // Only the service thread owns the process and it never signals PIDs
     // read from disk. Poll cancellation during both fetch and execution.
     fn supervise(&self, id: u64, cmd: &mut Command, limit: Duration) -> Result<Phase> {
+        Self::watch(cmd, limit, || self.cancelled(id))
+    }
+
+    fn watch(
+        cmd: &mut Command,
+        limit: Duration,
+        cancelled: impl Fn() -> Result<bool>,
+    ) -> Result<Phase> {
         let deadline = Instant::now() + limit;
         let mut child = cmd.process_group(0).spawn()?;
         let mut check_cancel = Instant::now();
@@ -884,7 +892,7 @@ impl Config {
             let now = Instant::now();
             let cancel = if now >= check_cancel {
                 check_cancel = now + Duration::from_millis(180);
-                self.cancelled(id)
+                cancelled()
             } else {
                 Ok(false)
             };
