@@ -27,9 +27,12 @@ try {
   check("Passed Passed Passed");
   $(".trials button:last-child").click();
   if ($("strong.edit").textContent !== "1664.53 ms") throw Error("Trial selection failed");
-  $("#warm").click();
-  if ([...document.querySelectorAll(".suite .cached")].some(node => !node.offsetWidth)) {
-    throw Error("Both suites should be cached on a repeat run");
+  for (const [phase, expected] of [["cold", "Ran Ran"], ["edit", "Ran Cached"], ["warm", "Cached Cached"]]) {
+    $("#" + phase).click();
+    const visible = [...document.querySelectorAll(".suite span")].filter(node => node.offsetWidth);
+    if (visible.map(node => node.textContent.trim()).join(" ") !== expected) {
+      throw Error("Incorrect suite results for " + phase);
+    }
   }
   $(".trials button").click();
   if ($("strong.warm").textContent !== "9.2 ms") throw Error("Could not return to median");
