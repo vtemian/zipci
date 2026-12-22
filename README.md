@@ -1,74 +1,127 @@
-# ZipCI
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/vtemian/zipci/main/.github/mark.svg" width="32" height="28" alt="" />
+  ZipCI
+</h1>
 
-Self-hosted CI for trusted projects on bare metal. Run independent jobs in parallel, restore a fresh Firecracker microVM on a cache miss and skip SSH and VM startup on a local hit.
+<p align="center">
+  Self-hosted CI for trusted projects. Run jobs in parallel on your hardware and reuse passing results.
+</p>
 
-## Operate CI through an agent
+<p align="center">
+  <a href="#getting-started">Getting Started</a> &middot;
+  <a href="docs/pipelines.md">Pipelines</a> &middot;
+  <a href="#run-ci-from-an-agent">Agent Setup</a> &middot;
+  <a href="docs/matched.md">Benchmarks</a>
+</p>
 
-An agent can start a build, check individual jobs, read logs and stop a run from a terminal. Install [ZipCI 0.2.1](docs/install.md) on the client and worker for these controls. After [configuring the CLI](docs/client-api.md), select the approved repository alias and keep the returned run ID.
+---
+
+> **Direct runs** use SSH to send work to a Linux worker. A local cache hit skips both SSH and VM startup.
+>
+> **Shared CI** adds GitHub triggers, a remote CLI and a web console for your team.
+
+## What it looks like
+
+In this [translation example](https://github.com/vtemian/zipci/tree/main/examples/translations), only the Spanish greeting changed. ZipCI reuses the English result and validates the Spanish file. Both files are valid JSON, but the comparison catches a missing `{name}` placeholder.
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/vtemian/zipci/main/.github/console.png" alt="Sample ZipCI run with a cached English check, a passing Spanish check and a failed comparison highlighting the missing {name} in es.json" />
+</p>
+
+## Getting Started
+
+### Preview a pipeline
+
+From the root of a trusted Git repository with at least one commit, install the client on macOS or Linux and preview your pipeline offline.
+
+```sh
+brew install vtemian/tap/zipci
+zipci client onboard --dry-run --json
+```
+
+ZipCI checks an existing pipeline, previews a [GitHub Actions conversion](docs/github.md) or suggests a starter. The preview leaves your files untouched.
+
+### Prepare a worker
+
+[Install the same ZipCI version](docs/install.md#ubuntu) on an x86-64 Ubuntu machine with KVM. Run setup once on the worker as your SSH user with sudo access.
+
+```sh
+zipci server setup
+```
+
+### Verify the connection
+
+Back in your repository, replace `ci` with your worker’s [SSH alias](docs/install.md#client).
+
+```sh
+zipci client onboard --host ci --verify
+```
+
+Verification runs two sample jobs twice. Expect two executions on the first pass and two local cache hits on the second. Review the pipeline and the exact command ZipCI prints before running your project.
+
+### Share CI with your team
+
+For [shared CI](docs/server.md), start the service as the worker account.
+
+```sh
+zipci server start
+```
+
+Check its status in a second shell on the worker.
+
+```sh
+zipci service status --config /srv/zipci/dashboard/client.toml --json
+```
+
+[Connect GitHub from the terminal](docs/client-api.md#connect-github-from-a-terminal) or [add a repository in the console](docs/console.md#add-a-repository). Review the pipeline before approval. Keep credentials in private files on the worker and use a reachable HTTPS endpoint for signed webhooks.
+
+### Run CI from an agent
+
+Install the [ZipCI skill](skills/zipci/SKILL.md) with `zipci client skill --install codex`. Choose `claude` or `agents` for other skill directories. Restart the agent and try “Preview this repository’s pipeline and show me any missing tools.”
+
+For shared runs, [configure the CLI](docs/client-api.md) and choose an approved repository alias. Replace `demo` with that alias, `418` with the ID returned by `start` and `match` with your job name.
 
 ```sh
 zipci --help --json
 zipci service repos --json
 zipci start --repo demo --json
 zipci status 418 --repo demo --json
-zipci logs 418 --repo demo --job unit --page --json
+zipci logs 418 --repo demo --job match --page --json
 zipci wait 418 --repo demo --timeout 120 --json
 ```
 
-Replace `418` with the ID from `start`. Use `zipci stop 418 --repo demo --json` to cancel. A timeout stops waiting without cancelling the run. [Run from a script](docs/client-api.md#run-from-a-script) covers commit pinning, exit codes and retries.
+A timeout leaves the run active. Use `zipci stop 418 --repo demo --json` to cancel. See [scripting and exit codes](docs/client-api.md#run-from-a-script) for commit pinning and retries.
 
-Install the [ZipCI skill](skills/zipci/SKILL.md) with `zipci client skill --install codex` to give your agent setup and recovery instructions.
+## Architecture
 
-Choose `claude` or `agents` for other skill directories. Restart the agent or give it the skill directly. Try these requests.
-
-- “Preview ZipCI for this repository. Show the jobs, dependencies, required tools and blockers. Keep my existing checks.”
-- “Verify the worker on SSH alias ci, plan the test job at this commit and run it if the tools match.”
-- “Check our [GitHub listener](docs/github-integration.md) on connection team using /etc/zipci/app.toml. Diagnose run 42 and show which jobs need a retry.”
-
-Agents can work offline through pipeline validation. Running jobs needs a trusted worker. Registering a webhook needs a reachable HTTPS endpoint and repository permissions. Keep credentials in private files on the worker.
-
-## Worker
-
-[Install ZipCI](docs/install.md#ubuntu) on an x86-64 Ubuntu machine with KVM. Run once from your SSH account with sudo access.
-
-```sh
-zipci server setup
+```text
+zipci/
+├── src/              CLI, pipeline planner, cache and Firecracker worker
+│   ├── client_api/   Remote service commands and run monitoring
+│   └── github/       Webhooks, run queues, checks and HTTP API
+├── web/              Console and interactive pipeline demo
+├── examples/         Sample pipelines and benchmark workloads
+└── skills/zipci/     Instructions for coding agents
 ```
 
-## Run the CI service
+The client reads committed inputs and schedules independent jobs in parallel. For jobs with [caching](docs/caching.md) enabled, ZipCI checks the command, inputs, runtime and dependency outputs. On a miss, the worker restores a Firecracker microVM from a [snapshot](docs/snapshots.md) and runs the job.
 
-Start the [server](docs/server.md) as the worker account.
+| Task | Guide |
+| --- | --- |
+| Prepare builds | [Automatic environments](docs/runtime.md) · [Worker pools](docs/workers.md) · [Test sharding](docs/optimization.md) |
+| Connect a team | [GitHub triggers](docs/github-integration.md) · [GitHub App checks](docs/github-checks.md) · [Cloudflare Tunnel](docs/cloudflare.md) |
+| Inspect runs | [Console](docs/console.md) · [Test results and artifacts](docs/results.md) · [Deployment approvals](docs/deployments.md) |
+| Measure cache reuse | [Run a benchmark](docs/benchmarks.md) · [Three-runner comparison](docs/matched.md) |
 
-```sh
-zipci server start
-```
+## Tech Stack
 
-In another worker shell, check the service and [connect GitHub from the terminal](docs/client-api.md#connect-github-from-a-terminal).
+| Component | Technology |
+| --- | --- |
+| CLI and service | Rust, Tokio, Axum |
+| Worker | Firecracker, Linux KVM |
+| Run history | SQLite |
+| Console | HTML, CSS, JavaScript |
 
-```sh
-client=/srv/zipci/dashboard/client.toml
-zipci service status --config "$client" --json
-zipci service repos --config "$client" --json
-zipci service --help
-```
+## License
 
-Preview the pipeline and approve its exact digest before registering a signed webhook. Use `zipci show`, `zipci logs`, `zipci results` and `zipci artifact` to investigate runs. The [console](docs/console.md) is optional.
-
-Already using Cloudflare? [Connect a shared tunnel or create one](docs/cloudflare.md#connect-an-existing-tunnel) with `zipci server cloudflare setup`. Add `--dry-run` to preview viewer routes, DNS and optional Access before applying changes.
-
-The [remote CLI](docs/client-api.md) also supports `zipci runs`, `zipci logs 418 --job django --follow`, `zipci rerun 418 --failed` and `zipci cancel 418`. Configure [GitHub App checks](docs/github-checks.md) or [deployment approvals](docs/deployments.md) when needed.
-
-## Client
-
-Run from a Git repository on macOS or Linux. Replace `ci` with your worker’s SSH alias.
-
-```sh
-brew install vtemian/tap/zipci
-zipci client onboard --host ci --verify
-```
-
-ZipCI checks your pipeline, converts a GitHub Actions workflow or creates a starter. It runs two sample jobs twice to verify cache reuse. Review the proposed command before running project code.
-
-ZipCI 0.2.1 includes [automatic environments](docs/runtime.md), [test sharding](docs/optimization.md), [GitHub triggers](docs/github-integration.md) and a [three-runner benchmark](docs/matched.md).
-
-[Installation](docs/install.md) · [Pipelines](docs/pipelines.md) · [Caching](docs/caching.md) · [Workers](docs/workers.md) · [GitHub Actions](docs/github.md) · [Benchmarks](docs/benchmarks.md) · [MIT](LICENSE)
+[MIT](LICENSE)
