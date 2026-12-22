@@ -228,6 +228,17 @@ function timestamp(seconds) {
     d.toLocaleString(undefined, {dateStyle: "medium", timeStyle: "short"}));
 }
 
+function creationLabel(seconds) {
+  const minutes = Math.floor((Date.now() / 1000 - seconds) / 60);
+  if (minutes < 0 || minutes >= 7 * 1440) {
+    return new Date(seconds * 1000).toLocaleDateString(undefined, {dateStyle: "medium"});
+  }
+  if (!minutes) return "Just now";
+  const [value, unit] = minutes < 60 ? [minutes, "minute"] :
+    minutes < 1440 ? [Math.floor(minutes / 60), "hour"] : [Math.floor(minutes / 1440), "day"];
+  return value + " " + unit + (value === 1 ? "" : "s") + " ago";
+}
+
 function runTitle(repo, run) {
   if (run.title) return run.title;
   const target = run.target.review ? "PR #" + run.target.review.number : repo.branch;
@@ -302,13 +313,25 @@ function showHistory(repo, onboarding) {
     ...Object.entries(states).map(([key, [label]]) => el("option", {value: key}, label)));
   const refresh = button("Refresh", () => load(false));
   refresh.prepend(icon("refresh"));
+  const clear = button("Clear filters", () => {
+    search.value = filter.value = "";
+    render();
+    search.focus();
+  });
   const more = button("Load older runs", () => load(true));
   const list = el("ol", {class: "runs", "aria-label": "Run history"});
   const overview = el("div");
   const columns = el("div", {class: "columns", "aria-hidden": "true"},
-    ...["Status", "Run", "Source", "Duration", "Started"].map(label => el("span", {}, label)));
+    ...["Run", "Status", "Duration", "Created"].map(label => el("span", {}, label)));
   const count = el("span", {role: "status", class: "muted"}, "Loading…");
   let runs = [];
+  // Keep relative times current without re-rendering links or resetting filters.
+  const clock = setInterval(() => {
+    for (const time of list.querySelectorAll("time")) {
+      time.textContent = creationLabel(Date.parse(time.dateTime) / 1000);
+    }
+  }, 60000);
+  session.signal.addEventListener("abort", () => clearInterval(clock));
   function render() {
     const term = search.value.toLowerCase().trim();
     const matches = runs.filter(r => {
@@ -316,21 +339,26 @@ function showHistory(repo, onboarding) {
       const fields = [runTitle(repo, r), "#" + r.id, r.target.sha, pr ? "PR #" + pr : repo.branch];
       return (!filter.value || r.phase === filter.value) && fields.join(" ").toLowerCase().includes(term);
     });
-    count.textContent = matches.length === runs.length ? runs.length + " loaded" :
-      matches.length + " of " + runs.length;
+    const total = runs.length + (!more.hidden ? " loaded" : runs.length === 1 ? " run" : " runs");
+    count.textContent = matches.length === runs.length ? total : matches.length + " of " + total;
     columns.hidden = !matches.length;
     list.replaceChildren(...matches.map(run => {
       const label = runTitle(repo, run);
+      const source = refs(repo, run);
+      source.prepend(el("span", {class: "mono"}, "#" + run.id));
+      const created = timestamp(run.created);
+      created.textContent = creationLabel(run.created);
       return el("li", {class: "run"},
+        el("div", {class: "run-info"},
+          el("a", {href: runPath(repo, run.id), class: "run-link", title: label,
+            "aria-label": label + " · Run #" + run.id}, label), source),
         badge(run.phase),
-        el("a", {href: runPath(repo, run.id), class: "run-link", title: label},
-          el("span", {class: "mono"}, "#" + run.id), el("span", {}, label)),
-        refs(repo, run),
-        el("span", {class: "duration", title: "Run duration"}, elapsed(run)),
-        timestamp(run.created), icon("next"));
+        el("span", {class: "duration", title: live(run.phase) ? "Duration at last refresh" : "Run duration"}, elapsed(run)),
+        created, icon("next"));
     }));
     if (!matches.length) list.append(el("li", {class: "empty"},
-      runs.length ? "No loaded runs match these filters." : "This repository has no runs yet."));
+      runs.length ? "No loaded runs match these filters." : "This repository has no runs yet.",
+      runs.length ? clear : null));
   }
   async function load(append) {
     notice.textContent = "";
@@ -355,7 +383,8 @@ function showHistory(repo, onboarding) {
   main.replaceChildren(
     el("div", {class: "row spread"}, el("h1", {}, "Run history"),
       onboarding ? el("a", {class: "button primary", href: "/?setup=1"}, icon("plus"), "Add repository") : null),
-    overview, el("div", {class: "filters run-filters row"}, searchField(search), filter, count, refresh), columns, list,
+    overview, el("div", {class: "filters run-filters row"}, searchField(search), filter, count, refresh),
+    el("div", {class: "history"}, columns, list),
     el("div", {class: "center"}, more));
   load(false);
 }

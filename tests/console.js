@@ -34,6 +34,7 @@
   window.confirm = () => true;
   const sample = {id: 101, phase: "failure", created: 1710000000, started: 1710000001, finished: 1710000071,
     title: "Validate <img src=x> markup", target: {sha: "01020304abcd", review: {number: 12}}, attempt: 2};
+  if (scenario === "history") Date.now = () => (sample.created + 180) * 1000;
   const repo = {alias: "app", repo: "org/application", branch: "main", write: scenario !== "reader"};
   window.addEventListener("error", event => { issue = event.message; });
   window.addEventListener("unhandledrejection", event => { issue = String(event.reason); });
@@ -214,10 +215,14 @@
     } else if (scenario === "history") {
       check(!$("nav .readonly") && $("nav select").getAttribute("aria-label") === "Repository", "writer workspace");
       check($("nav select").value === "app" && document.querySelectorAll(".run").length === 50, "load first page");
+      check($(".run-filters [role=status]").textContent === "50 loaded", "partial count");
       check($(".run-link").pathname === "/runs/app/101" && !$(".run img"), "escaped title and run link");
       check($(".refs a").href.endsWith("/org/application/pull/12"), "review target");
       check($(".refs a.mono").href.endsWith("/commit/01020304abcd"), "commit reference");
       check($(".run .badge").textContent === "Failed" && $(".run-link").title === sample.title, "readable result and title");
+      check($(".run .refs").textContent.includes("#101") && $(".run-link").ariaLabel.includes("#101"), "run identity");
+      check($(".columns").textContent.includes("Created") && $(".run time").textContent === "3 minutes ago" &&
+        $(".run time").title && Date.parse($(".run time").dateTime) === sample.created * 1000, "relative and exact creation times");
       const filters = $(".filters select").getBoundingClientRect();
       const refresh = $(".filters button").getBoundingClientRect();
       check(refresh.top < filters.bottom && filters.top < refresh.bottom, "filter and refresh share a row");
@@ -241,6 +246,12 @@
       $(".filters input").dispatchEvent(new Event("input"));
       check($(".run-link").pathname === "/runs/app/51" && $(".center button").hidden, "search older runs");
       check($(".run-link").textContent.includes("Push to main") && $(".duration").textContent === "—", "missing metadata");
+      $(".filters select").value = "failure";
+      $(".filters select").dispatchEvent(new Event("change"));
+      check(!$(".run-link") && $(".runs .empty button"), "offer to reset empty search");
+      $(".runs .empty button").click();
+      check(document.querySelectorAll(".run").length === 51 && document.activeElement === $(".filters input") &&
+        !$(".filters input").value && !$(".filters select").value, "restore loaded runs and search focus");
     } else if (scenario === "early") {
       await until(() => $(".line"));
       check($(".jobs").hidden && $(".pane h2").textContent === "Runner diagnostics", "no empty job list");
