@@ -238,7 +238,9 @@
       const bars = document.querySelectorAll(".plot a");
       check(bars.length === 30 && bars[0].pathname === "/runs/app/70", "recent measured runs, oldest first");
       check($(".metric strong").textContent === "97%" && $(".summary").textContent.includes("1m 10s"), "summary");
-      check($(".metric").style.getPropertyValue("--pass-rate") === $(".metric strong").textContent, "pass rate ring");
+      const ring = getComputedStyle($(".metric strong"), "::before");
+      check(ring.content !== "none" && ring.backgroundImage.includes("conic-gradient") &&
+        ring.backgroundImage.includes($(".metric strong").textContent), "ring shows the displayed pass rate");
       check(bars[28].getAttribute("aria-label").includes("0 ms") && bars[29].dataset.state === "failure", "zero duration");
       bars[29].focus();
       bars[29].dispatchEvent(new KeyboardEvent("keydown", {key: "ArrowLeft"}));
