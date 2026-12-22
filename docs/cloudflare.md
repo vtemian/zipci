@@ -47,7 +47,9 @@ Set `CF_ACCOUNT_ID` and `CF_ZONE_ID` to the Cloudflare IDs. Put a scoped Cloudfl
 | --- | --- |
 | Account | Cloudflare Tunnel Write |
 | Target zone | Zone Read and DNS Write |
-| Optional `--access-email` | Access Apps and Policies Write, plus Access Organizations, Identity Providers, and Groups Read |
+| Optional `--access-email` | Access Apps and Policies Write, plus Access Organizations Read |
+
+Use the [narrow organization read permission](https://developers.cloudflare.com/fundamentals/api/reference/permissions/) where available. Some tokens expose the [organization lookup](https://developers.cloudflare.com/api/zero-trust/organization/methods/get/) under the combined organization, identity provider and group read permission.
 
 The CLI uses `curl` and reads the API token from the file. Keep that file outside repositories, job environments and images. For read-only previews you can use the corresponding read permissions.
 
@@ -85,7 +87,11 @@ Omit `--run` if you manage the connector separately. The route becomes usable wh
 
 Cloudflare [replaces the full tunnel configuration](https://developers.cloudflare.com/api/tunnels/config/methods/update/). ZipCI rechecks the version immediately before updating and reads back the result. Avoid simultaneous dashboard or Terraform edits because the API cannot make that check and write atomic.
 
-An interrupted run may leave resources in place. Inspect `--dry-run --json` and rerun after resolving the error. To undo, remove only the DNS records and ingress rules created by this invocation, or restore the printed YAML backup and restart the local connector. Confirm the hostname is no longer reachable through that route before removing a new Access app or policy. Keep shared tunnels and policies intact.
+Before applying, save the existing viewer route and its origin settings. An interrupted run may leave resources in place. Inspect `--dry-run --json` and rerun after resolving the error.
+
+1. To roll back, remove only the DNS records and ingress rules created by this invocation. For an existing remote viewer route, restore its previous Access settings and preserve other changes made since setup.
+2. For a local tunnel, review the backup at the path printed by setup. Restore its contents if no other edits have been made, or merge the previous rules back by hand. Restart each connector.
+3. Confirm the new route is no longer in use before removing a new Access app or policy. Keep shared tunnels and policies intact.
 
 ## Generate a plan offline
 
