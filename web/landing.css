@@ -162,7 +162,7 @@ button { cursor: pointer; border: 0; background: none; color: inherit; font: inh
 .launcher[data-run="error"] .signals { stroke: #c83221; }
 .build { overflow: hidden; border-radius: 14px; color: #f7f8f9; background: var(--ink); box-shadow: 0 12px 30px -14px #17191c52; }
 .build :focus-visible { outline: 2px solid #ffad86; outline-offset: -2px; }
-.build-head, .run-bar, .build-head button { display: flex; align-items: center; gap: 10px; }
+.build-head, .branch, .run-bar, .build-head button { display: flex; align-items: center; gap: 10px; }
 .build-head { padding-inline: 20px; font: 13px var(--mono); min-height: 50px; }
 .build-head a { color: #bfc6ce; font-weight: 400; gap: 4px; }
 .build-head a::before { content: "/"; margin-right: 6px; color: #818690; }
@@ -174,6 +174,15 @@ button { cursor: pointer; border: 0; background: none; color: inherit; font: inh
 #source textarea { resize: none; width: 100%; height: 152px; font: 14px/1.6 var(--mono);
   background: transparent; padding: 10px 6px; color: #f7f8f9; border: 0; caret-color: var(--orange); }
 .build-head .reset { padding: 9px; color: #bdc3cc; }
+.build:has(#preview[hidden]) .expand, .build:has(#preview:not([hidden])) .branch { display: none; }
+.build-head .expand { min-height: 40px; }
+.build iframe { display: block; width: 100%; height: 200px; border: 0; background: #101215; }
+.build dialog { padding: 0; width: min(940px, 94vw); height: min(720px, 90dvh); border: 1px solid #444953;
+  background: var(--ink); color: inherit; border-radius: 14px; }
+.build dialog::backdrop { background: #101215aa; }
+.build dialog button { margin-left: auto; padding: 10px; font-size: 16px; }
+.build dialog iframe { height: calc(100% - 50px); }
+body:has(.build dialog[open]) { overflow: hidden; }
 .graph[hidden] { display: none; }
 .graph { display: grid; grid-template-columns: max(128px, 25%) 1fr 25% 1fr 25%; grid-template-rows: 66px 66px; row-gap: 24px;
   align-items: center; padding: 22px; background: radial-gradient(circle, #282c32 1px, transparent 1px) center / 15px 15px #101215; }
@@ -208,9 +217,9 @@ button { cursor: pointer; border: 0; background: none; color: inherit; font: inh
 .run:hover { background: #ff763f; }
 .run:active { transform: translateY(1px); }
 .run svg { fill: currentColor; }
-.run-bar a, .toggle { font-size: 13px; }
-.run-bar a { margin-left: auto; color: #76e4b7; }
-.run-bar a[hidden] { display: none; }
+.view, .toggle { font-size: 13px; }
+.view { margin-left: auto; color: #d3dae2; font-weight: 550; padding-block: 8px; }
+.view:hover { color: white; }
 .toggle { color: #ffb08d; }
 .build button:disabled { opacity: .65; cursor: wait; }
 @media (min-width: 801px) and (max-width: 1120px), (max-width: 500px) {
@@ -225,7 +234,8 @@ button { cursor: pointer; border: 0; background: none; color: inherit; font: inh
 }
 @media (max-width: 380px) {
   .run-bar { flex-wrap: wrap; }
-  .build-head { gap: 6px; padding-inline: 8px; }
+  .build-head, .branch { gap: 6px; }
+  .build-head { padding-inline: 8px; }
   .build-head .edit-source { font-size: 12px; }
   .edit-source svg, .build-head a svg { display: none; }
   [data-job] strong { font-size: 11px; }
@@ -235,7 +245,7 @@ button { cursor: pointer; border: 0; background: none; color: inherit; font: inh
   [data-job]:hover { transform: translateY(-2px); }
   [data-state=Running] span::before { animation: blink .6s infinite alternate; }
   .graph:has([data-job=test][data-state=Running]) .merge path { stroke-dasharray: 6 4; animation: flow .4s linear infinite; }
-  .run-bar a { animation: reveal .25s ease-out; }
+  #preview, .view, .build dialog[open] { animation: reveal .25s ease-out; }
   @keyframes blink { to { opacity: .25; } }
   @keyframes flow { to { stroke-dashoffset: -20; } }
   .lid, .chip { transition: transform .42s cubic-bezier(.25,1.5,.4,1); }

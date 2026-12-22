@@ -41,8 +41,13 @@
         </div>
         <div class="build" aria-label="Site build demo" role="group">
           <div class="build-head">
-            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3v12m0 6a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm0 6c0 6-7 3-10 7"/></svg> main
-            <a href="https://github.com/vtemian/zipci/blob/main/examples/build-demo/zipci.toml">zipci.toml <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+            <div class="branch">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3v12m0 6a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm0 6c0 6-7 3-10 7"/></svg> main
+              <a href="https://github.com/vtemian/zipci/blob/main/examples/build-demo/zipci.toml">zipci.toml <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+            </div>
+            <button class="expand" aria-label="Expand preview of index.html" aria-haspopup="dialog" title="Expand preview">
+              index.html <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M9 4H4v5m11-5h5v5M4 15v5h5m6 0h5v-5"/></svg>
+            </button>
             <button class="edit-source" aria-expanded="false" aria-controls="source"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-14-4 16"/></svg><span>Edit source</span></button>
             <button class="reset" title="Reset build" aria-label="Reset build"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6"/></svg></button>
           </div>
@@ -57,6 +62,16 @@ All services are operational.</textarea>
   --accent: #ff581e;
 }</textarea>
           </div>
+          <div id="preview" hidden>
+            <iframe sandbox="allow-same-origin" title="Built page"></iframe>
+          </div>
+          <dialog aria-label="Expanded preview">
+            <div class="build-head">
+              index.html
+              <button autofocus aria-label="Close preview"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
+            </div>
+            <iframe sandbox="allow-same-origin" title="Built page"></iframe>
+          </dialog>
           <div class="graph">
             <button data-job="html" aria-pressed="false">
               <strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-14-4 16"/></svg> Build HTML</strong>
@@ -83,7 +98,7 @@ All services are operational.</textarea>
           <div class="run-bar">
             <button class="run" aria-keyshortcuts="Meta+Enter Control+Enter" title="Run build (⌘ or Ctrl + Enter)"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M7 4v16l13-8z"/></svg> Run build</button>
             <button class="toggle">Break test</button>
-            <a download="index.html" hidden><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 20h16"/></svg> index.html</a>
+            <button class="view" aria-controls="preview" aria-expanded="false" hidden>Preview</button>
           </div>
         </div>
       </div>
