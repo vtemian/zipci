@@ -671,6 +671,21 @@ fn execute(action: &str, mut args: impl Iterator<Item = String>) -> Result<()> {
             body["target"] = json!(job);
         }
         let run = client.request(&path, Some(&body))?;
+        if action == "start" {
+            let revision = &run["target"]["sha"];
+            ensure!(
+                run["id"]
+                    .as_u64()
+                    .is_some_and(|id| (1..=i64::MAX as u64).contains(&id))
+                    && revision.as_str().is_some_and(crate::github::valid_sha)
+                    && (body["sha"].is_null() || revision == &body["sha"])
+                    && run["target"]["review"].is_null()
+                    && run["job"] == body["target"]
+                    && run["failed_only"] != true
+                    && matches!(run["phase"].as_str(), Some("queued" | "running")),
+                "unexpected start response, check runs before retrying"
+            );
+        }
         return if structured {
             print_json(&run)
         } else {

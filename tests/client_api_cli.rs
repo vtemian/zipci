@@ -331,20 +331,37 @@ fn rejects_bad_log_requests_without_sending_credentials() -> anyhow::Result<()> 
 
 #[test]
 fn controls_the_configured_branch_and_reports_job_status() -> anyhow::Result<()> {
-    let queued = r#"{"id":7,"phase":"queued","target":{"sha":"abc"}}"#;
+    let queued =
+        r#"{"id":7,"phase":"queued","target":{"sha":"0123456789abcdef0123456789abcdef01234567"}}"#;
     assert_eq!(
         requests(&["start", "--json"], vec![("", queued)], Some("{}"))?.trim(),
         queued
     );
     let sha = "0123456789abcdef0123456789abcdef01234567";
+    let partial = r#"{"id":8,"job":"unit","phase":"queued","target":{"sha":"0123456789abcdef0123456789abcdef01234567"}}"#;
     let started = requests(
         &[
-            "client", "start", "--target", "unit", "--sha", sha, "--json",
+            "client", "start", "--target", "unit", "--sha", sha, "--repo", "other", "--json",
         ],
-        vec![("", queued)],
+        vec![("", partial)],
         Some(r#"{"sha":"0123456789abcdef0123456789abcdef01234567","target":"unit"}"#),
     )?;
-    assert_eq!(started.trim(), queued);
+    assert_eq!(started.trim(), partial);
+    for wrong in [
+        queued.to_owned(),
+        partial.replace(sha, &"a".repeat(40)),
+        partial.replace("unit", "other"),
+        partial.replace(r#""id":8"#, r#""id":0"#),
+    ] {
+        let out = invoke(
+            &["start", "--sha", sha, "--target", "unit", "--json"],
+            vec![("", &wrong)],
+            Some(r#"{"sha":"0123456789abcdef0123456789abcdef01234567","target":"unit"}"#),
+        )?;
+        let error: serde_json::Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(error["error"].as_str().unwrap().contains("check runs"));
+    }
     let detail = r#"{"id":7,"jobs":[{"name":"unit","status":"failed"}],"phase":"failure","target":{"sha":"abc"}}"#;
     let status = get(&["status", "7", "--json"], vec![("/7", detail)])?;
     assert_eq!(status.trim(), detail);
