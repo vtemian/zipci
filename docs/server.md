@@ -13,6 +13,10 @@ zipci server start
 
 Setup prepares the worker and creates private files in `/srv/zipci/dashboard`. It leaves existing settings and snapshots in place. Start checks `/etc/zipci/server.toml` first and otherwise uses `/srv/zipci/dashboard/server.toml`. Pass `--config FILE` to select a different file.
 
+For headless setup, run `zipci service status --config /srv/zipci/dashboard/client.toml --json` in another worker shell and follow [Connect GitHub from a terminal](client-api.md#connect-github-from-a-terminal). This covers repository approval, webhook registration and operation without browser sessions. Keep the listener and credentials private.
+
+## Optional console access
+
 For a first visit from a laptop, forward the loopback port using the SSH alias of your worker.
 
 ```sh
