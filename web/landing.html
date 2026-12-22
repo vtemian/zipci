@@ -153,6 +153,28 @@ timeout_secs = <b>21600</b></code></pre>
         </div>
       </div>
     </section>
+    <details class="frame timings" id="benchmark">
+      <summary>
+        <span><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M10 2h4m-2 0v4m0 8 3-3m3-3 2-2"/></svg>Two Python suites on ZipCI</span>
+        <span class="elapsed">First run <strong>2.09 s</strong>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
+          Both cached <strong>9.2 ms</strong>
+        </span>
+        <span>Compare runs <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
+      </summary>
+      <table aria-label="Median run times for two Python suites">
+        <thead><tr><th scope="col">Run</th><th scope="col">ZipCI CLI</th><th scope="col">GitHub Actions</th></tr></thead>
+        <tbody>
+          <tr><th scope="row">First run</th><td>2.09 s</td><td>18 s</td></tr>
+          <tr><th scope="row">One suite changed</th><td>1.50 s</td><td>14 s</td></tr>
+          <tr><th scope="row">Both cached</th><td>9.2 ms</td><td>14 s</td></tr>
+        </tbody>
+      </table>
+      <p>Medians of three trials on different hardware. ZipCI timed the local CLI on a prepared worker, excluding setup and fetch.
+        GitHub Actions included queueing, checkout and upload.
+        <a href="https://github.com/vtemian/zipci/blob/main/docs/matched.md">View trial data <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
+      </p>
+    </details>
     <section class="frame split" id="get-started">
       <div>
         <h2>Preview a pipeline</h2>

@@ -71,6 +71,12 @@ try {
         !converted.textContent.includes(`command = "env bash -ec '${command}'"`) ||
         !converted.textContent.includes("cache = false")) throw Error("Incorrect job preview for " + command);
   }
+  $(".timings summary").click();
+  if (!$(".timings table").offsetWidth || $(".timings tbody").rows.length !== 3) {
+    throw Error("Run comparison unavailable");
+  }
+  $(".timings summary").click();
+  if ($(".timings").open) throw Error("Run comparison stayed open");
   await fetch("/verdict", {method: "POST", body: "passed"});
 } catch (error) {
   await fetch("/verdict", {method: "POST", body: String(error)});
