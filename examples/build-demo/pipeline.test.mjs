@@ -10,8 +10,9 @@ test("starts both branches, joins them for tests and builds a new artifact on ch
   const record = (job, status) => events.push(job + " " + status);
   const first = await pipeline.run("# Orbit", theme, record);
   assert.match(first, /<title>Orbit<\/title>/);
-  assert.deepEqual(events, ["html Running", "css Running", "html Passed", "css Passed",
-    "test Running", "test Passed", "bundle Running", "bundle Passed"]);
+  assert.deepEqual(events.slice(0, 2).sort(), ["css Running", "html Running"]);
+  assert.deepEqual(events.slice(2, 4).sort(), ["css Passed", "html Passed"]);
+  assert.deepEqual(events.slice(4), ["test Running", "test Passed", "bundle Running", "bundle Passed"]);
   events.length = 0;
   assert.equal(await pipeline.run("# Orbit", theme, record), first);
   assert.deepEqual(events, ["html Cached", "css Cached", "test Cached", "bundle Cached"]);
@@ -23,12 +24,14 @@ test("starts both branches, joins them for tests and builds a new artifact on ch
 
 test("never caches failures or publishes a blocked artifact", async () => {
   const pipeline = createPipeline();
-  const status = {};
-  const record = (job, state) => { status[job] = state; };
-  assert.equal(await pipeline.run("Broken", theme, record), undefined);
-  assert.equal(await pipeline.run("Broken", theme, record), undefined);
-  assert.deepEqual(status, {html: "Cached", css: "Cached", test: "Failed", bundle: "Blocked"});
+  async function failedBuild(sheet) {
+    const status = {};
+    const record = (job, state) => { status[job] = state; };
+    assert.equal(await pipeline.run("Broken", sheet, record), undefined);
+    return status;
+  }
+  assert.deepEqual(await failedBuild(theme), {html: "Passed", css: "Passed", test: "Failed", bundle: "Blocked"});
+  assert.deepEqual(await failedBuild(theme), {html: "Cached", css: "Cached", test: "Failed", bundle: "Blocked"});
   pipeline.reset();
-  assert.equal(await pipeline.run("Broken", "", record), undefined);
-  assert.deepEqual(status, {html: "Passed", css: "Failed", test: "Blocked", bundle: "Blocked"});
+  assert.deepEqual(await failedBuild(""), {html: "Passed", css: "Failed", test: "Blocked", bundle: "Blocked"});
 });

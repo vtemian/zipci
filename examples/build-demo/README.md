@@ -8,7 +8,7 @@ From the repository root, use Node.js 18 or later to test the build and
 [configure a ZipCI worker](../../docs/install.md) with Node.js to run the full pipeline.
 
 ```sh
-node --test examples/build-demo/build.test.mjs
+node --test examples/build-demo/*.test.mjs
 zipci client run --connection NAME --pipeline examples/build-demo/zipci.toml --jobs 2 --artifacts results
 ```
 

@@ -22,7 +22,7 @@ test("rejects a missing, empty or duplicate title", () => {
 test("source is text, and the theme accepts only a color", () => {
   const page = bundle(validate(html("# </title><script>1</script> &"), style));
   assert.doesNotMatch(page, /<script>/);
-  assert.match(page, /&lt;script&gt;/);
+  assert.match(page, /&lt;script&gt;1&lt;\/script&gt; &amp;/);
   assert.throws(() => css(":root{--accent:#123456}</style>"));
   assert.throws(() => css("@import 'anything'"));
 });
