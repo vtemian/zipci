@@ -537,6 +537,66 @@ fn transfer_files<'a>(
     Ok(files)
 }
 
+// One `git cat-file --batch` serving a known sequence of blobs.
+struct GitBlobs {
+    child: process::Child,
+    input: Option<process::ChildStdin>,
+    output: BufReader<process::ChildStdout>,
+}
+impl GitBlobs {
+    fn spawn(repo: &Repository) -> Result<Self> {
+        let mut child = repo
+            .git()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        Ok(Self {
+            input: child.stdin.take(),
+            output: BufReader::with_capacity(TRANSFER_BUFFER, child.stdout.take().unwrap()),
+            child,
+        })
+    }
+    fn request(&mut self, blob: &Blob) -> Result<()> {
+        let input = self.input.as_mut().context("Git requests are queued")?;
+        writeln!(input, "{}", blob.oid)?;
+        Ok(())
+    }
+    // Git answers in request order. Check every header against the tree.
+    fn read(&mut self, blob: &Blob, target: &mut dyn Write) -> Result<()> {
+        let mut line = String::new();
+        (&mut self.output).take(256).read_line(&mut line)?;
+        let expected = format!("{} blob {}", blob.oid, blob.entry.size);
+        ensure!(line.trim_end() == expected, "Git blob header mismatch");
+        let mut remaining = blob.entry.size;
+        while remaining > 0 {
+            let chunk = self.output.fill_buf()?;
+            ensure!(!chunk.is_empty(), "short Git blob");
+            let n = chunk
+                .len()
+                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            target.write_all(&chunk[..n])?;
+            self.output.consume(n);
+            remaining -= n as u64;
+        }
+        let mut end = [0];
+        self.output.read_exact(&mut end)?;
+        ensure!(end == [b'\n'], "missing Git blob delimiter");
+        Ok(())
+    }
+    fn finish(mut self, ok: bool) -> Result<()> {
+        drop(self.input.take());
+        if !ok {
+            let _ = self.child.kill();
+        }
+        let status = self.child.wait()?;
+        ensure!(!ok || status.success(), "git cat-file failed");
+        Ok(())
+    }
+}
+
+const TRANSFER_BUFFER: usize = 256 * 1024;
+
 fn transfer(
     repo: &Repository,
     selected: blob_cache::Selection<'_, '_>,
@@ -551,63 +611,99 @@ fn transfer(
     };
     let _timer = benchmark::span("input_send");
     let skip = source_disk::send(s, &files, disk)?;
-    let mut git = None;
-    let result = (|| {
-        let mut pipe = None;
-        for ((e, source), on_disk) in files.into_iter().zip(skip) {
-            if on_disk {
-                continue;
-            }
-            match source {
-                Source::Observer(bytes) => s.write_all(bytes)?,
-                Source::File(path) => {
-                    ensure!(
-                        io::copy(&mut File::open(path)?.take(e.size), s)? == e.size,
-                        "short dependency file"
-                    );
+    // A blob shared between jobs may already be in memory when its turn
+    // comes, so only it is requested on demand. Queue every other blob up
+    // front and let Git stream them without a round trip per file.
+    let queued: Vec<&Blob> = files
+        .iter()
+        .zip(&skip)
+        .filter_map(|((_, source), on_disk)| match source {
+            Source::Git(b) if !on_disk && !selected.cache.shares(b) => Some(*b),
+            _ => None,
+        })
+        .collect();
+    let mut stream = if queued.is_empty() {
+        None
+    } else {
+        Some(GitBlobs::spawn(repo)?)
+    };
+    let mut single = None;
+    // Each small write would otherwise become its own vsock packet.
+    let mut out = io::BufWriter::with_capacity(TRANSFER_BUFFER, s);
+    let requests = stream.as_mut().and_then(|git| git.input.take());
+    let result = thread::scope(|scope| {
+        let writer = requests.map(|pipe| {
+            let queued = &queued;
+            scope.spawn(move || -> io::Result<()> {
+                let mut pipe = io::BufWriter::new(pipe);
+                for blob in queued {
+                    pipe.write_all(blob.oid.as_bytes())?;
+                    pipe.write_all(b"\n")?;
                 }
-                Source::Git(b) => selected.cache.copy(b, s, |target| {
-                    let (input, output) = match &mut pipe {
-                        Some(pair) => pair,
-                        None => {
-                            let child = repo
-                                .git()
-                                .args(["cat-file", "--batch"])
-                                .stdin(Stdio::piped())
-                                .stdout(Stdio::piped())
-                                .spawn()?;
-                            let child = git.insert(child);
-                            pipe.insert((
-                                child.stdin.take().unwrap(),
-                                BufReader::new(child.stdout.take().unwrap()),
-                            ))
+                pipe.flush()
+            })
+        });
+        let mut sent = (|| {
+            let mut buffer = vec![0; TRANSFER_BUFFER];
+            for ((e, source), on_disk) in files.iter().zip(&skip) {
+                if *on_disk {
+                    continue;
+                }
+                match source {
+                    Source::Observer(bytes) => out.write_all(bytes)?,
+                    Source::File(path) => {
+                        let mut file = File::open(path)?.take(e.size);
+                        let mut total = 0;
+                        loop {
+                            let n = file.read(&mut buffer)?;
+                            if n == 0 {
+                                break;
+                            }
+                            out.write_all(&buffer[..n])?;
+                            total += n as u64;
                         }
-                    };
-                    writeln!(input, "{}", b.oid)?;
-                    let mut line = String::new();
-                    output.read_line(&mut line)?;
-                    let expected = format!("{} blob {}", b.oid, e.size);
-                    ensure!(line.trim_end() == expected, "Git blob header mismatch");
-                    ensure!(
-                        io::copy(&mut output.take(e.size), target)? == e.size,
-                        "short Git blob"
-                    );
-                    let mut end = [0];
-                    output.read_exact(&mut end)?;
-                    ensure!(end == [b'\n'], "missing Git blob delimiter");
-                    Ok(())
-                })?,
+                        ensure!(total == e.size, "short dependency file");
+                    }
+                    Source::Git(b) if selected.cache.shares(b) => {
+                        selected.cache.copy(b, &mut out, |target| {
+                            let git = match &mut single {
+                                Some(git) => git,
+                                None => single.insert(GitBlobs::spawn(repo)?),
+                            };
+                            git.request(b)?;
+                            git.read(b, target)
+                        })?
+                    }
+                    Source::Git(b) => stream
+                        .as_mut()
+                        .context("missing Git blob stream")?
+                        .read(b, &mut out)?,
+                }
+            }
+            out.flush()?;
+            Ok(())
+        })();
+        // A stopped reader can leave Git blocked on a full pipe, which in
+        // turn blocks the request writer. Kill before joining.
+        if sent.is_err() {
+            if let Some(git) = &mut stream {
+                let _ = git.child.kill();
             }
         }
-        Ok(())
-    })();
-    if let Some(mut git) = git {
-        if result.is_err() {
-            let _ = git.kill();
+        if let Some(writer) = writer {
+            let queued = writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("Git request writer panicked"))?;
+            if sent.is_ok() {
+                sent = queued.context("queueing Git blob requests");
+            }
         }
-        let status = git.wait()?;
+        sent
+    });
+    for git in [stream, single].into_iter().flatten() {
+        let closed = git.finish(result.is_ok());
         if result.is_ok() {
-            ensure!(status.success(), "git cat-file failed");
+            closed?;
         }
     }
     result

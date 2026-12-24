@@ -87,6 +87,15 @@ impl<'a> Cache<'a> {
         slots
     }
 
+    /// Whether a later job in this run may reuse the bytes of this blob.
+    pub fn shares(&self, blob: &Blob) -> bool {
+        (MIN_BYTES..=self.limit).contains(&blob.entry.size)
+            && self
+                .slots
+                .get_or_init(|| self.index())
+                .contains_key(blob.oid.as_str())
+    }
+
     pub fn copy(
         &self,
         blob: &Blob,
