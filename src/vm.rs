@@ -150,13 +150,19 @@ fn read_line_bounded(r: &mut impl BufRead, limit: u64) -> Result<String> {
     Ok(result)
 }
 fn connect(path: &Path, deadline: Instant) -> Result<UnixStream> {
+    // Firecracker binds its API socket a few milliseconds after exec. Poll
+    // briskly at first so each restore does not sleep past that moment.
+    let mut pause = Duration::from_micros(200);
     loop {
         match UnixStream::connect(path) {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= deadline => {
                 return Err(e).with_context(|| format!("connect {path:?}"));
             }
-            Err(_) => thread::sleep(Duration::from_millis(5)),
+            Err(_) => {
+                thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(5));
+            }
         }
     }
 }
