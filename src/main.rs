@@ -906,7 +906,7 @@ impl Prepared {
         if let Some(p) = cache_read(&self.path(state))? {
             verify(&p)?;
             if let Some(root) = shared.filter(|_| !dry) {
-                store::publish(state, root, &self.key)?
+                store::offer(root, &self.key, p.clone())?
             }
             // An opt-in can reuse the complete trace from a verified exact run.
             // Plans, unobserved products and shared imports cannot seed it.

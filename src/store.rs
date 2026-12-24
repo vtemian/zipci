@@ -142,15 +142,35 @@ fn install(root: &Path, key: &str, source: Product) -> Result<Product> {
     }
 }
 
-/// Publish a complete result that is not yet in local state. If another
-/// worker already holds different bytes for the key, nothing is installed.
-pub(crate) fn offer(shared: &Path, key: &str, staged: Product) -> Result<()> {
-    install(shared, key, staged)?;
-    Ok(())
+// The digest another worker recorded for a key, without reading its files.
+fn recorded(root: &Path, key: &str) -> Result<Option<String>> {
+    let entry = object(root, key)?;
+    match entry.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        meta => ensure!(meta?.is_dir(), "invalid cache entry: {}", entry.display()),
+    }
+    let record = entry.join("digest");
+    ensure!(record.symlink_metadata()?.is_file(), "invalid cache record");
+    let digest = fs::read_to_string(&record)?.trim().to_owned();
+    ensure!(
+        digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "malformed cache record"
+    );
+    Ok(Some(digest))
 }
 
-pub(crate) fn publish(local: &Path, shared: &Path, key: &str) -> Result<()> {
-    let source = peek(local, key)?.context("missing local cache result")?;
+/// Publish a verified result. If the key is already present, compare only
+/// the recorded digests: a conflict is an error, and whoever later imports
+/// the shared entry verifies every byte before using it. Rehashing it here
+/// would cost each warm hit the whole artifact again.
+pub(crate) fn offer(shared: &Path, key: &str, source: Product) -> Result<()> {
+    if let Some(existing) = recorded(shared, key)? {
+        ensure!(
+            existing == source.digest,
+            "workers produced different outputs for the same key; disable caching for this job"
+        );
+        return Ok(());
+    }
     install(shared, key, source)?;
     Ok(())
 }
@@ -184,6 +204,14 @@ mod tests {
         fs::write(path.join("digest"), &digest)?;
         assert_eq!(wire::tree_digest_cache(&outputs)?, digest);
         Ok(outputs)
+    }
+
+    fn publish(local: &Path, shared: &Path, key: &str) -> Result<()> {
+        offer(
+            shared,
+            key,
+            peek(local, key)?.context("missing local result")?,
+        )
     }
 
     fn inode(path: &Path, name: &str) -> Result<u64> {
