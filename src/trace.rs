@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -311,7 +311,7 @@ fn write_trace(state: &Path, index: &str, record: &Trace) -> Result<()> {
     let parent = file.parent().unwrap();
     fs::create_dir_all(parent)?;
     let mut temp = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut temp, record)?;
+    temp.write_all(&serde_json::to_vec(record)?)?;
     temp.persist(&file)?;
     Ok(())
 }

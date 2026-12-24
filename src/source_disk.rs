@@ -193,7 +193,11 @@ pub(crate) fn build(mut args: impl Iterator<Item = String>) -> Result<()> {
         .stdin(Stdio::piped())
         .spawn()
         .context("run source packer with Python 3")?;
-    let result = serde_json::to_writer(child.stdin.take().context("missing source pipe")?, &common);
+    let mut pipe = child.stdin.take().context("missing source pipe")?;
+    let result = serde_json::to_vec(&common)
+        .map_err(std::io::Error::from)
+        .and_then(|list| pipe.write_all(&list));
+    drop(pipe);
     let status = child.wait()?;
     result?;
     ensure!(status.success(), "source disk creation failed");

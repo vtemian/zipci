@@ -1632,7 +1632,9 @@ impl Run<'_> {
                     summary["suites"] = serde_json::to_value(suites)?;
                 }
                 if let Some(mut out) = report_file {
-                    serde_json::to_writer_pretty(&mut out, &summary)?;
+                    // One write. Serializing into the file costs a system
+                    // call per JSON token.
+                    out.write_all(&serde_json::to_vec_pretty(&summary)?)?;
                 }
                 if let Some(output) = self.options.summary {
                     let _ = output.set(summary);

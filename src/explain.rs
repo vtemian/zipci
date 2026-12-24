@@ -7,7 +7,7 @@ use std::{
     cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs::{self, File},
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::{ffi::OsStrExt, fs::OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
@@ -82,8 +82,9 @@ impl Record {
             return Err(io::ErrorKind::InvalidData.into());
         }
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut tmp, self)?;
-        if tmp.as_file().metadata()?.len() <= MAX_RECORD {
+        let record = serde_json::to_vec(self)?;
+        if record.len() as u64 <= MAX_RECORD {
+            tmp.write_all(&record)?;
             tmp.persist(path)?;
         }
         Ok(())
