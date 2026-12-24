@@ -513,6 +513,18 @@ impl Executor for Profile {
                     )
                 });
             }
+            if crate::benchmark::enabled() {
+                let stage = match phase {
+                    RestorePhase::Startup => "startup",
+                    RestorePhase::Handshake => "handshake",
+                    RestorePhase::Submitted => "submitted",
+                };
+                eprintln!(
+                    "VM startup failure detail: stage={stage} kind={kind:?} error={:#} log={:?}",
+                    result.as_ref().err().unwrap(),
+                    log.lines().last().unwrap_or_default()
+                );
+            }
         }
         unreachable!()
     }
