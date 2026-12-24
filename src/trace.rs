@@ -244,13 +244,18 @@ pub fn take(output: &Path) -> Result<Option<Vec<String>>> {
     }
 }
 
-pub fn save(
-    state: &Path,
-    index: &str,
-    key: &str,
-    inputs: &[&Blob],
-    paths: Vec<String>,
-) -> Result<()> {
+/// Reads the guest reported, bound to the Git IDs of this selection.
+pub struct Reads(BTreeMap<String, String>);
+
+impl Reads {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+/// Reject a report that names anything outside the selection. Call this
+/// before the result becomes visible in any cache.
+pub fn reads(inputs: &[&Blob], paths: Vec<String>) -> Result<Reads> {
     let mut reads = BTreeMap::new();
     for name in paths {
         ensure!(path_ok(&name), "invalid observation path");
@@ -260,12 +265,16 @@ pub fn save(
             .context("unexpected observation path")?;
         reads.insert(name, inputs[i].oid.clone());
     }
+    Ok(Reads(reads))
+}
+
+pub fn save(state: &Path, index: &str, key: &str, reads: Reads) -> Result<()> {
     write_trace(
         state,
         index,
         &Trace {
             key: key.to_owned(),
-            reads,
+            reads: reads.0,
         },
     )
 }
@@ -301,7 +310,7 @@ mod tests {
         let mut b = file("b", "unused");
         let id = index("task", &[&a, &b]);
         let key = "f".repeat(64);
-        save(d.path(), &id, &key, &[&a, &b], vec!["a".into()])?;
+        save(d.path(), &id, &key, reads(&[&a, &b], vec!["a".into()])?)?;
         b.oid = "changed".into();
         assert_eq!(lookup(d.path(), &id, &[&a, &b]), Some((key, 1)));
         assert!(lookup(d.path(), &id, &[&file("a", "new"), &b]).is_none());
@@ -364,7 +373,12 @@ mod tests {
         let promote_once = || promote(root, &strict, &relaxed, &key, &inputs);
         assert!(!promote_once()?);
         assert!(!path(root, &relaxed).exists());
-        save(root, &strict, &key, &inputs, vec!["data/a.json".into()])?;
+        save(
+            root,
+            &strict,
+            &key,
+            reads(&inputs, vec!["data/a.json".into()])?,
+        )?;
         assert!(!promote(root, &strict, &strict, &key, &inputs)?);
         assert!(!promote(root, &strict, &relaxed, &"b".repeat(64), &inputs)?);
         assert!(!path(root, &relaxed).exists());
@@ -398,7 +412,12 @@ mod tests {
         let seed = |selectors: &[String]| seed_content(root, &base, selectors, &key, &inputs);
         seed(&one)?;
         assert!(!hint.exists());
-        save(root, &strict, &key, &inputs, vec!["data/a.json".into()])?;
+        save(
+            root,
+            &strict,
+            &key,
+            reads(&inputs, vec!["data/a.json".into()])?,
+        )?;
         seed(&one)?;
         assert!(hint.is_file());
         assert!(path(root, &first).is_file());
@@ -428,7 +447,7 @@ mod tests {
         let paths = [".".into()];
         let relaxed = content_index("task", &[&a, &b], &paths);
         let key = "c".repeat(64);
-        save(root, &strict, &key, &[&a, &b], vec!["read".into()])?;
+        save(root, &strict, &key, reads(&[&a, &b], vec!["read".into()])?)?;
         assert!(promote(root, &strict, &relaxed, &key, &[&a, &b])?);
         b.entry.size += 10;
         b.oid = "after".into();

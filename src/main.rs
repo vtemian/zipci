@@ -1044,6 +1044,11 @@ impl Run<'_> {
         if let Some(contract) = &job.fixture {
             contract.check(&output)?;
         }
+        // Validate the report before the result is visible anywhere.
+        let observation = match (item.index.get(), observation) {
+            (Some(index), Some(paths)) => Some((index, trace::reads(selected.blobs, paths)?)),
+            _ => None,
+        };
         let digest = wire::tree_digest(&output)?;
         let mut installed = false;
         let persisted = if job.cache {
@@ -1077,24 +1082,26 @@ impl Run<'_> {
             Product { path: keep, digest }
         };
         if job.cache {
+            // Publish last. Other workers must never import a result that
+            // this run goes on to report as failed.
             let recorded = (|| -> Result<()> {
-                if let Some(shared) = self.options.shared {
-                    store::publish(self.state, shared, &item.key)?;
-                }
-                if let (Some(index), Some(paths)) = (item.index.get(), observation) {
+                if let Some((index, reads)) = observation {
                     let inputs = selected.blobs;
-                    eprintln!("{n}: observed {} of {} files", paths.len(), inputs.len());
-                    trace::save(self.state, index, &item.key, inputs, paths)?;
+                    eprintln!("{n}: observed {} of {} files", reads.len(), inputs.len());
+                    trace::save(self.state, index, &item.key, reads)?;
                     if let Some(reviewed) = item.content_index.get() {
                         trace::promote(self.state, index, reviewed, &item.key, inputs)?;
                     }
                 } else if job.auto_inputs {
                     eprintln!("{n}: incomplete observation, using exact key only");
                 }
+                if let Some(shared) = self.options.shared {
+                    store::publish(self.state, shared, &item.key)?;
+                }
                 Ok(())
             })();
-            // The job is about to be reported as failed. A result it left
-            // behind would turn the next run green without executing.
+            // A result left behind in local state would turn the next run
+            // green without executing. An orphaned trace resolves to nothing.
             if let Err(error) = recorded {
                 if installed {
                     store::discard(self.state, &item.key);

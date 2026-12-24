@@ -1134,6 +1134,26 @@ fn a_job_reported_failed_for_its_marker_is_not_cached() -> Result<()> {
 }
 
 #[test]
+fn a_job_failed_for_its_marker_never_reaches_the_shared_cache() -> Result<()> {
+    let rig = observing("reads=pkg/a marker=outside", "")?;
+    fs::create_dir(rig.path("shared"))?;
+    let shared = |state| Opts::state(state).arg("--shared-cache", rig.path("shared"));
+    rig.run_with(&shared("state"))?
+        .rejected("unexpected observation path");
+    assert_eq!(rig.entries("state"), 0);
+    assert_eq!(rig.entries("shared"), 0);
+    // Neither this worker nor a fresh one may import the rejected result.
+    for state in ["state", "other"] {
+        let again = rig.run_with(&shared(state))?;
+        again.rejected("unexpected observation path");
+        assert_eq!(again.status("o"), "failed");
+    }
+    assert_eq!(rig.count("o"), 3);
+    assert_eq!(rig.count("down"), 0);
+    Ok(())
+}
+
+#[test]
 fn a_changed_observer_binary_executes() -> Result<()> {
     let rig = observing("reads=pkg/a", "")?;
     rig.expect(&["down", "o"])?;
