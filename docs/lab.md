@@ -118,9 +118,9 @@ Each build adds one change to the one above it.
 
 The reader change moves time more than it removes it. A restored guest is not ready for its inputs any sooner, so `vm_wait` grows by most of what `input_send` saves, and the wall time of `graph` cold stays within noise. The report was costing one system call per JSON token, 26,519 writes for 240 jobs and 1,948 after.
 
-Review changes landed after these measurements, in `5b8b68f`. A second run of five trials compared it with `694a3be` and `901136d` on a worker 85% busy at the median. It was level with `901136d` or faster in every phase and produced the same artifacts.
+Review changes landed after these measurements, in `5b8b68f`. A second run of five trials compared it with `694a3be` and `901136d` on a worker 85% busy at the median. It was level with `901136d` or faster in every phase and produced the same artifacts. Median wall time in milliseconds:
 
-| Median in ms | `694a3be` | `901136d` | `5b8b68f` |
+| Phase | `694a3be` | `901136d` | `5b8b68f` |
 | --- | ---: | ---: | ---: |
 | `restore` cold | 343 | 188 | 178 |
 | `graph` cold | 3,142 | 1,834 | 1,865 |
