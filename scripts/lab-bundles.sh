@@ -41,6 +41,6 @@ PY
   rm -rf "$work"
 }
 
-build small 1 128 80
-build big 2 1024 700
+build small 1 128 80 >&2
+build big 2 1024 700 >&2
 echo "$LAB/bundles/small/profile.toml,$LAB/bundles/big/profile.toml"
