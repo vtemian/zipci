@@ -98,6 +98,22 @@ fn object(root: &Path, key: &str) -> Result<PathBuf> {
     Ok(objects.join(key))
 }
 
+/// Withdraw a result this run installed and then had to reject. Moving it
+/// aside first keeps a concurrent reader from seeing a half-removed entry.
+pub(crate) fn discard(state: &Path, key: &str) {
+    let removed = (|| -> Result<()> {
+        let entry = object(state, key)?;
+        let grave = tempfile::Builder::new()
+            .prefix(".rejected-")
+            .tempdir_in(state.join("objects"))?;
+        fs::rename(entry, grave.path())?;
+        Ok(())
+    })();
+    if let Err(error) = removed {
+        eprintln!("zipci: remove the rejected cache entry {key} before retrying: {error:#}");
+    }
+}
+
 /// Probe an existing trusted mount without creating any files, even on a miss.
 pub(crate) fn peek(shared: &Path, key: &str) -> Result<Option<Product>> {
     cache_read(&object(shared, key)?)

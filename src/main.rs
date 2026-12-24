@@ -1045,6 +1045,7 @@ impl Run<'_> {
             contract.check(&output)?;
         }
         let digest = wire::tree_digest(&output)?;
+        let mut installed = false;
         let persisted = if job.cache {
             store::deduplicate(self.state, &output)?;
             let install = tempfile::Builder::new()
@@ -1053,10 +1054,13 @@ impl Run<'_> {
             fs::rename(&output, install.path().join("outputs"))?;
             fs::write(install.path().join("digest"), &digest)?;
             match fs::rename(install.path(), &cache_dir) {
-                Ok(()) => Product {
-                    path: cache_dir.join("outputs"),
-                    digest,
-                },
+                Ok(()) => {
+                    installed = true;
+                    Product {
+                        path: cache_dir.join("outputs"),
+                        digest,
+                    }
+                }
                 Err(e) => {
                     let other = cache_read(&cache_dir)?.ok_or(e)?;
                     ensure!(
@@ -1073,18 +1077,29 @@ impl Run<'_> {
             Product { path: keep, digest }
         };
         if job.cache {
-            if let Some(shared) = self.options.shared {
-                store::publish(self.state, shared, &item.key)?;
-            }
-            if let (Some(index), Some(paths)) = (item.index.get(), observation) {
-                let inputs = selected.blobs;
-                eprintln!("{n}: observed {} of {} files", paths.len(), inputs.len());
-                trace::save(self.state, index, &item.key, inputs, paths)?;
-                if let Some(reviewed) = item.content_index.get() {
-                    trace::promote(self.state, index, reviewed, &item.key, inputs)?;
+            let recorded = (|| -> Result<()> {
+                if let Some(shared) = self.options.shared {
+                    store::publish(self.state, shared, &item.key)?;
                 }
-            } else if job.auto_inputs {
-                eprintln!("{n}: incomplete observation, using exact key only");
+                if let (Some(index), Some(paths)) = (item.index.get(), observation) {
+                    let inputs = selected.blobs;
+                    eprintln!("{n}: observed {} of {} files", paths.len(), inputs.len());
+                    trace::save(self.state, index, &item.key, inputs, paths)?;
+                    if let Some(reviewed) = item.content_index.get() {
+                        trace::promote(self.state, index, reviewed, &item.key, inputs)?;
+                    }
+                } else if job.auto_inputs {
+                    eprintln!("{n}: incomplete observation, using exact key only");
+                }
+                Ok(())
+            })();
+            // The job is about to be reported as failed. A result it left
+            // behind would turn the next run green without executing.
+            if let Err(error) = recorded {
+                if installed {
+                    store::discard(self.state, &item.key);
+                }
+                return Err(error);
             }
         }
         history::record(self.state, n, duration);

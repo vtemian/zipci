@@ -921,14 +921,15 @@ fn divergent_writers() -> Result<(Rig, &'static str, Outcome, Outcome)> {
 }
 
 #[test]
-fn divergent_writers_on_a_shared_cache_fail_loudly_and_keep_failing() -> Result<()> {
+fn divergent_writers_on_a_shared_cache_fail_loudly_and_keep_one_result() -> Result<()> {
     let (rig, loser, winner, lost) = divergent_writers()?;
     winner.passed();
     lost.rejected("workers produced different outputs");
     assert_eq!(lost.status("n"), "failed");
-    // The rejected local result stays behind, but the shared cache still refuses it.
+    // The loser withdrew its own result, so it imports the published one.
     let again = rig.run_with(&Opts::state(loser).arg("--shared-cache", rig.path("shared")))?;
-    again.rejected("workers produced different outputs");
+    assert_eq!(again.status("n"), "hit");
+    assert_eq!(again.passed().artifacts, winner.artifacts);
     let reader = rig.run_with(&Opts::state("reader").arg("--shared-cache", rig.path("shared")))?;
     assert_eq!(reader.passed().artifacts, winner.artifacts);
     assert_eq!(rig.count("n"), 2);
@@ -936,7 +937,6 @@ fn divergent_writers_on_a_shared_cache_fail_loudly_and_keep_failing() -> Result<
 }
 
 #[test]
-#[ignore = "BUG: a result rejected by the shared cache stays in local state and later hits green"]
 fn a_result_rejected_as_divergent_is_not_cached_locally() -> Result<()> {
     let (rig, loser, winner, lost) = divergent_writers()?;
     winner.passed();
@@ -1118,7 +1118,6 @@ fn a_marker_outside_the_selection_fails_and_records_no_observation() -> Result<(
 }
 
 #[test]
-#[ignore = "BUG: a job failed for an invalid observation path is cached and the rerun hits green"]
 fn a_job_reported_failed_for_its_marker_is_not_cached() -> Result<()> {
     let rig = observing("reads=pkg/a marker=outside", "")?;
     let first = rig.run()?;
