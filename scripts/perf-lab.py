@@ -135,6 +135,30 @@ WORKLOADS = {"restore": (restore, "small"), "graph": (graph, "small"),
              "artifact": (artifact, "big"), "inputs": (inputs, "big")}
 
 
+def busy():
+    """Fraction of all CPU time spent outside idle over half a second."""
+    def read():
+        with open("/proc/stat") as source:
+            values = [int(v) for v in source.readline().split()[1:]]
+        return values[3] + values[4], sum(values)
+    idle, total = read()
+    time.sleep(0.5)
+    later_idle, later_total = read()
+    return 1 - (later_idle - idle) / max(1, later_total - total)
+
+
+def settle(limit, patience):
+    """Other tenants share this worker. Start a sequence only on a calm host."""
+    deadline = time.monotonic() + patience
+    while True:
+        load = busy()
+        if load <= limit:
+            return round(load, 3)
+        if time.monotonic() > deadline:
+            raise RuntimeError(f"host stayed above {limit:.0%} busy for {patience} s")
+        time.sleep(2)
+
+
 def invoke(variant, bundle, repo, rev, state, jobs, extra=()):
     report = state.parent / f"report-{time.monotonic_ns()}.json"
     command = [variant["zipci"], "run", "--repo", str(repo), "--rev", rev, "--state", str(state),
@@ -228,6 +252,9 @@ def main():
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument("--only", action="append", choices=[*WORKLOADS, "concurrent", "shared"])
     parser.add_argument("--artifact-mib", type=int, default=128)
+    parser.add_argument("--max-busy", type=float, default=0.25,
+                        help="wait until at most this CPU fraction is in use before each sequence")
+    parser.add_argument("--patience", type=int, default=1800, help="seconds to wait for a calm host")
     args = parser.parse_args()
     variants = []
     for text in args.variant:
@@ -256,6 +283,7 @@ def main():
             for variant in order:
                 rows = []
                 bundle = WORKLOADS[name][1]
+                calm = settle(args.max_busy, args.patience)
                 scratch = args.work / "trial"
                 if name in chosen:
                     scratch.mkdir()
@@ -273,7 +301,7 @@ def main():
                              shared(variant, bundle, repo, phases, scratch, args.jobs)]
                     shutil.rmtree(scratch)
                 for row in rows:
-                    samples.append(dict(row, trial=trial, variant=variant["label"]))
+                    samples.append(dict(row, trial=trial, variant=variant["label"], host_busy=calm))
                 print(f"trial {trial} {name} {variant['label']}: "
                       + " ".join(f"{r['phase']}={r['wall_ms']:.0f}" for r in rows), file=sys.stderr)
     shutil.rmtree(args.work / "repos")
@@ -305,7 +333,7 @@ def main():
     if any(len(v) != 1 for v in by_phase.values()):
         raise RuntimeError("variants produced different artifacts")
     json.dump({"version": 1, "host": os.uname().release, "cpus": os.cpu_count(), "jobs": args.jobs,
-               "trials": args.trials,
+               "trials": args.trials, "max_busy": args.max_busy,
                "variants": [{k: v[k] for k in ("label", "sha256")} for v in variants],
                "summary": summary, "samples": samples}, sys.stdout, indent=1)
     print()
