@@ -118,6 +118,8 @@ Each build adds one change to the one above it.
 
 The reader change moves time more than it removes it. A restored guest is not ready for its inputs any sooner, so `vm_wait` grows by most of what `input_send` saves, and the wall time of `graph` cold stays within noise. The report was costing one system call per JSON token, 26,519 writes for 240 jobs and 1,948 after.
 
+Review changes landed after these measurements, in `5b8b68f`. A second run of five trials compared it with `694a3be` and `901136d` on a worker 85% busy at the median. It was level with `901136d` or faster in every phase and produced the same artifacts: `restore` cold 343, 188 and 178 ms, `graph` cold 3,142, 1,834 and 1,865 ms, `graph` warm 68.8, 35.2 and 31.2 ms, `outputs` warm 295, 99.4 and 94.2 ms.
+
 ### What still costs time
 
 - **A VM cycle is about 29 ms of host time** for a trivial job: 7.5 ms to load the snapshot, 4 ms to reach the guest, 15 ms until the command returns, of which the command itself takes 6 ms. This is Firecracker and the guest, not the scheduler.
