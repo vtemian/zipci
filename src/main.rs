@@ -1057,27 +1057,49 @@ impl Run<'_> {
             contract.check(&output)?;
         }
         // Validate the report before the result is visible anywhere.
-        let observation = match (item.index.get(), observation) {
-            (Some(index), Some(paths)) => Some((index, trace::reads(selected.blobs, paths)?)),
-            _ => None,
-        };
+        let reads = observation
+            .map(|paths| trace::reads(selected.blobs, paths))
+            .transpose()?;
         let digest = wire::tree_digest(&output)?;
-        let mut installed = false;
         let persisted = if job.cache {
             store::deduplicate(self.state, &output)?;
             let install = tempfile::Builder::new()
                 .prefix(".publish-")
                 .tempdir_in(self.state.join("objects"))?;
-            fs::rename(&output, install.path().join("outputs"))?;
+            let staged = install.path().join("outputs");
+            fs::rename(&output, &staged)?;
             fs::write(install.path().join("digest"), &digest)?;
-            match fs::rename(install.path(), &cache_dir) {
-                Ok(()) => {
-                    installed = true;
-                    Product {
-                        path: cache_dir.join("outputs"),
-                        digest,
+            // Every step that can still fail the job runs while the result
+            // is staged. A trace for a key that never appears resolves to
+            // nothing, and one bound to this digest cannot match another.
+            match (item.index.get(), reads) {
+                (Some(index), Some(reads)) => {
+                    let inputs = selected.blobs;
+                    eprintln!("{n}: observed {} of {} files", reads.len(), inputs.len());
+                    trace::save(self.state, index, &item.key, &digest, reads)?;
+                    if let Some(reviewed) = item.content_index.get() {
+                        trace::promote(self.state, index, reviewed, &item.key, &digest, inputs)?;
                     }
                 }
+                _ if job.auto_inputs => {
+                    eprintln!("{n}: incomplete observation, using exact key only");
+                }
+                _ => {}
+            }
+            if let Some(shared) = self.options.shared {
+                let staged = Product {
+                    path: staged,
+                    digest: digest.clone(),
+                };
+                store::offer(shared, &item.key, staged)?;
+            }
+            // The rename is the last step. A job reported as failed leaves
+            // no local entry for the next run to reuse.
+            match fs::rename(install.path(), &cache_dir) {
+                Ok(()) => Product {
+                    path: cache_dir.join("outputs"),
+                    digest,
+                },
                 Err(e) => {
                     let other = cache_read(&cache_dir)?.ok_or(e)?;
                     ensure!(
@@ -1093,35 +1115,6 @@ impl Run<'_> {
             fs::rename(output, &keep)?;
             Product { path: keep, digest }
         };
-        if job.cache {
-            // Publish last. Other workers must never import a result that
-            // this run goes on to report as failed.
-            let recorded = (|| -> Result<()> {
-                if let Some((index, reads)) = observation {
-                    let inputs = selected.blobs;
-                    eprintln!("{n}: observed {} of {} files", reads.len(), inputs.len());
-                    let made = &persisted.digest;
-                    trace::save(self.state, index, &item.key, made, reads)?;
-                    if let Some(reviewed) = item.content_index.get() {
-                        trace::promote(self.state, index, reviewed, &item.key, made, inputs)?;
-                    }
-                } else if job.auto_inputs {
-                    eprintln!("{n}: incomplete observation, using exact key only");
-                }
-                if let Some(shared) = self.options.shared {
-                    store::publish(self.state, shared, &item.key)?;
-                }
-                Ok(())
-            })();
-            // A result left behind in local state would turn the next run
-            // green without executing. An orphaned trace resolves to nothing.
-            if let Err(error) = recorded {
-                if installed {
-                    store::discard(self.state, &item.key);
-                }
-                return Err(error);
-            }
-        }
         history::record(self.state, n, duration);
         eprintln!("{n}: success in {:.3}s", duration.as_secs_f64());
         Ok(persisted)
