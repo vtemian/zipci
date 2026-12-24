@@ -148,14 +148,16 @@ def busy():
 
 
 def settle(limit, patience):
-    """Other tenants share this worker. Start a sequence only on a calm host."""
+    """Other tenants share this worker. Wait for a calm host before a sequence.
+
+    When patience runs out the sequence runs anyway. Every sample carries the
+    load it started under, and the summary counts the ones above the limit.
+    """
     deadline = time.monotonic() + patience
     while True:
         load = busy()
-        if load <= limit:
+        if load <= limit or time.monotonic() > deadline:
             return round(load, 3)
-        if time.monotonic() > deadline:
-            raise RuntimeError(f"host stayed above {limit:.0%} busy for {patience} s")
         time.sleep(2)
 
 
@@ -254,7 +256,8 @@ def main():
     parser.add_argument("--artifact-mib", type=int, default=128)
     parser.add_argument("--max-busy", type=float, default=0.25,
                         help="wait until at most this CPU fraction is in use before each sequence")
-    parser.add_argument("--patience", type=int, default=1800, help="seconds to wait for a calm host")
+    parser.add_argument("--patience", type=int, default=1800,
+                        help="seconds to wait for a calm host before measuring a sequence anyway")
     args = parser.parse_args()
     variants = []
     for text in args.variant:
@@ -323,6 +326,8 @@ def main():
                         "executed": rows[0]["executed"], "median_ms": round(statistics.median(walls), 2),
                         "min_ms": min(walls), "max_ms": max(walls),
                         "retries": sum(r.get("retries", 0) for r in rows),
+                        "host_busy_median": statistics.median(r["host_busy"] for r in rows),
+                        "busy_samples": sum(r["host_busy"] > args.max_busy for r in rows),
                         "phase_median_ms": {n: round(statistics.median(v), 2)
                                             for n, v in sorted(phases.items())}})
     # Different builds must agree on every artifact, not only on speed.
