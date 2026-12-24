@@ -113,6 +113,23 @@ def artifact(root, mib=128):
     return repo, [("cold", base, 2), ("warm", base, 0), ("consumer-edit", edit, 1), ("repeat", edit, 0)]
 
 
+def outputs(root, producers=8, mib=48):
+    """Several large cached results. A warm run has to verify every byte."""
+    repo = new_repo(root, "outputs")
+    jobs = {}
+    for i in range(producers):
+        (repo / f"seed{i}").write_text(f"{i}\n")
+        jobs[f"make{i}"] = job(f'cat seed{i} > "$ZIPCI_OUT/blob"; '
+                               f'head -c {mib * 1024 * 1024} /dev/zero >> "$ZIPCI_OUT/blob"', [f"seed{i}"])
+    (repo / "note").write_text("one\n")
+    jobs["lint"] = job('cat note > "$ZIPCI_OUT/out"', ["note"])
+    (repo / "zipci.toml").write_text(toml(jobs))
+    base = commit(repo, "base")
+    (repo / "note").write_text("two\n")
+    edit = commit(repo, "note edit")
+    return repo, [("cold", base, producers + 1), ("warm", base, 0), ("note-edit", edit, 1), ("repeat", edit, 0)]
+
+
 def inputs(root, files=4000, size=4096, consumers=8):
     """Several jobs select the same wide tree. One edit invalidates all."""
     repo = new_repo(root, "inputs")
@@ -132,7 +149,7 @@ def inputs(root, files=4000, size=4096, consumers=8):
 
 
 WORKLOADS = {"restore": (restore, "small"), "graph": (graph, "small"),
-             "artifact": (artifact, "big"), "inputs": (inputs, "big")}
+             "artifact": (artifact, "big"), "inputs": (inputs, "big"), "outputs": (outputs, "big")}
 
 
 def busy():
