@@ -849,6 +849,8 @@ struct Prepared {
     index: OnceLock<String>,
     content_only: Vec<String>,
     content_index: OnceLock<String>,
+    // A local result verified for this key moments ago, for one lookup.
+    ahead: Mutex<Option<Product>>,
 }
 impl Prepared {
     fn new(
@@ -887,6 +889,7 @@ impl Prepared {
             content_only: job.content_only.clone(),
             fixture: job.fixture.clone(),
             content_index: OnceLock::new(),
+            ahead: Mutex::new(None),
         })
     }
     fn strict_index(&self, inputs: &[&Blob]) -> Option<&str> {
@@ -917,7 +920,11 @@ impl Prepared {
             }
             Ok(())
         };
-        if let Some(p) = cache_read(&self.path(state))? {
+        let local = match self.ahead.lock().unwrap().take() {
+            Some(verified) => Some(verified),
+            None => cache_read(&self.path(state))?,
+        };
+        if let Some(p) = local {
             verify(&p)?;
             if let Some(root) = shared.filter(|_| !dry) {
                 store::offer(root, &self.key, p.clone())?
@@ -1252,6 +1259,55 @@ impl Run<'_> {
         Ok(persisted)
     }
 
+    // The scheduler looks results up one at a time, and verifying a cached
+    // result hashes every byte of it. Hash the results of all ready jobs on
+    // up to `max` threads first. Anything but a verified local result is
+    // left for the ordinary lookup to find, report or reject.
+    fn verify_ahead<'p>(
+        &self,
+        pipeline: &'p Pipeline,
+        selected: &BTreeMap<Selectors<'p>, Inputs<'_>>,
+        done: &BTreeMap<String, Product>,
+        ready: Vec<&'p String>,
+        max: usize,
+    ) -> Vec<(&'p String, Prepared)> {
+        if ready.len() < 2 || max < 2 {
+            return Vec::new();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut found = Vec::new();
+            while let Some(&name) =
+                ready.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                let job = &pipeline.jobs[name];
+                let inputs = &selected[&job.selectors()];
+                let Ok(vm) = self.options.executor(job, self.vm) else {
+                    continue;
+                };
+                let Ok(item) = Prepared::new(name, job, vm, self.options.observer, inputs, done)
+                else {
+                    continue;
+                };
+                if let Ok(Some(product)) = cache_read(&item.path(self.state)) {
+                    *item.ahead.lock().unwrap() = Some(product);
+                    found.push((name, item));
+                }
+            }
+            found
+        };
+        thread::scope(|scope| {
+            let helpers: Vec<_> = (1..max.min(ready.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            let mut found = work();
+            for helper in helpers {
+                found.extend(helper.join().unwrap_or_default());
+            }
+            found
+        })
+    }
+
     fn all(&self, pipeline: &Pipeline, max: usize) -> Result<BTreeMap<String, Product>> {
         let recorder = github::jobs::Recorder::begin(pipeline, &self.repo.commit)?;
         let timer = benchmark::span("selections");
@@ -1288,6 +1344,7 @@ impl Run<'_> {
             let mut capacity = workers::Capacity::new(self.options.pool);
             let mut failed = None;
             let mut blocked = BTreeMap::<&String, Prepared>::new();
+            let mut staged = BTreeMap::<&String, Prepared>::new();
             let mut launched = 0;
             let mut executor_calls = 0usize;
             let mut batches = 0usize;
@@ -1299,6 +1356,22 @@ impl Run<'_> {
             while !waiting.is_empty() || occupied > 0 {
                 // A competing run may own a key for minutes. Keep other
                 // ready jobs runnable, even with a single execution slot.
+                if failed.is_none() {
+                    let ready = waiting.iter().map(|&(_, n)| n).filter(|n| {
+                        let j = &pipeline.jobs[*n];
+                        j.cache
+                            && !blocked.contains_key(n)
+                            && !staged.contains_key(n)
+                            && j.needs.iter().all(|d| done.contains_key(d))
+                    });
+                    staged.extend(self.verify_ahead(
+                        pipeline,
+                        &selected,
+                        &done,
+                        ready.collect(),
+                        max,
+                    ));
+                }
                 let mut visited = BTreeSet::new();
                 while occupied < max && failed.is_none() {
                     let Some((choice @ (_, next), index)) =
@@ -1322,7 +1395,7 @@ impl Run<'_> {
                     let inputs = &selected[&job.selectors()];
                     let prior = blocked.remove(next);
                     let waited = prior.is_some();
-                    let item = match prior {
+                    let item = match prior.or_else(|| staged.remove(next)) {
                         Some(item) => item,
                         None => Prepared::new(
                             next,
