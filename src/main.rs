@@ -285,6 +285,7 @@ impl Repository {
             commit: String::new(),
             tree: vec![],
         };
+        let timer = benchmark::span("git_rev_parse");
         let r = repo
             .git()
             .args(["rev-parse", "--verify", "--end-of-options"])
@@ -296,6 +297,8 @@ impl Repository {
             String::from_utf8_lossy(&r.stderr).trim()
         );
         repo.commit = String::from_utf8(r.stdout)?.trim().to_owned();
+        drop(timer);
+        let _timer = benchmark::span("git_ls_tree");
         let r = repo
             .git()
             .args(["ls-tree", "-r", "-z", "-l", "--full-tree", &repo.commit])
@@ -542,7 +545,11 @@ fn transfer(
     disk: Option<&source_disk::Disk>,
     s: &mut dyn Write,
 ) -> Result<()> {
-    let files = transfer_files(selected.blobs, needs, extra)?;
+    let files = {
+        let _timer = benchmark::span("input_manifest");
+        transfer_files(selected.blobs, needs, extra)?
+    };
+    let _timer = benchmark::span("input_send");
     let skip = source_disk::send(s, &files, disk)?;
     let mut git = None;
     let result = (|| {
@@ -606,6 +613,7 @@ fn transfer(
     result
 }
 fn cache_read(p: &Path) -> Result<Option<Product>> {
+    let _timer = benchmark::span("cache_verify");
     // Check for absence once. A writer may atomically publish between
     // calls, in which case the post-lock lookup observes the new result.
     match p.symlink_metadata() {
@@ -792,6 +800,7 @@ impl Prepared {
         inputs: &[&Blob],
         dry: bool,
     ) -> Result<Option<(Product, &'static str, usize)>> {
+        let _timer = benchmark::span("lookup");
         let verify = |product: &Product| -> Result<()> {
             if let Some(contract) = &self.fixture {
                 contract.check(&product.path)?;
@@ -1060,8 +1069,12 @@ impl Run<'_> {
         let reads = observation
             .map(|paths| trace::reads(selected.blobs, paths))
             .transpose()?;
-        let digest = wire::tree_digest(&output)?;
+        let digest = {
+            let _timer = benchmark::span("output_digest");
+            wire::tree_digest(&output)?
+        };
         let persisted = if job.cache {
+            let _timer = benchmark::span("output_store");
             store::deduplicate(self.state, &output)?;
             let install = tempfile::Builder::new()
                 .prefix(".publish-")
@@ -1095,6 +1108,7 @@ impl Run<'_> {
                 _ => {}
             }
             if let Some(shared) = self.options.shared {
+                let _timer = benchmark::span("shared_publish");
                 let staged = Product {
                     path: staged,
                     digest: digest.clone(),
@@ -1130,7 +1144,9 @@ impl Run<'_> {
 
     fn all(&self, pipeline: &Pipeline, max: usize) -> Result<BTreeMap<String, Product>> {
         let recorder = github::jobs::Recorder::begin(pipeline, &self.repo.commit)?;
+        let timer = benchmark::span("selections");
         let selected = self.repo.selections(pipeline)?;
+        drop(timer);
         let blobs = &blob_cache::Cache::new(
             pipeline
                 .jobs
@@ -1858,6 +1874,7 @@ fn pipeline_cli(
         onboard::select(&mut cfg, &repo.path)?;
     }
     *stage = "pipeline";
+    let timer = benchmark::span("pipeline_config");
     let mut pipeline = match cfg.get("--pipeline") {
         Some(file) => Pipeline::from_file(file, &fs::read_to_string(file)?)?,
         None => repo.config()?,
@@ -1866,6 +1883,7 @@ fn pipeline_cli(
     if !suites.is_empty() {
         pipeline.validate()?;
     }
+    drop(timer);
     if let Some(name) = cfg.get("--batch-profile") {
         ensure!(
             matches!(action, "plan" | "run"),

@@ -342,6 +342,7 @@ impl Executor for Profile {
                 .transpose()?;
             let log_path = socket_dir.path().join("firecracker.log");
             let start = Instant::now();
+            let timer = crate::benchmark::span("vm_spawn");
             let vm = Vm::launch(
                 &self.firecracker,
                 &api_sock,
@@ -352,6 +353,7 @@ impl Executor for Profile {
                     File::create(&log_path)?
                 },
             )?;
+            drop(timer);
             crate::benchmark::vm_launched();
             let mut phase = RestorePhase::Startup;
             let result: Result<Reply> = (|| {
@@ -364,12 +366,15 @@ impl Executor for Profile {
                 if !self.fixed_root {
                     load["drive_overrides"] = json!([{"drive_id":"rootfs","path_on_host":disk}]);
                 }
+                let timer = crate::benchmark::span("vm_snapshot_load");
                 api(
                     &api_sock,
                     "/snapshot/load",
                     &load,
                     start + remaining.min(Duration::from_secs(10)),
                 )?;
+                drop(timer);
+                let timer = crate::benchmark::span("vm_handshake");
                 // Firecracker reads CONNECT immediately after accept. Preformat
                 // the entire line and write it before any further syscalls.
                 let hello = format!("CONNECT {}\n", wire::PORT);
@@ -395,8 +400,10 @@ impl Executor for Profile {
                     ack.starts_with(b"OK ") && ack.ends_with(b"\n"),
                     "Firecracker vsock handshake failed"
                 );
+                drop(timer);
                 crate::benchmark::vm_ready(setup_started.elapsed());
                 phase = RestorePhase::Submitted;
+                let timer = crate::benchmark::span("vm_send");
                 wire::send(
                     &mut s,
                     &VmRequest {
@@ -418,7 +425,11 @@ impl Executor for Profile {
                     keys.handshake(&mut s)?;
                 }
                 send_inputs(&mut s)?;
+                drop(timer);
+                let timer = crate::benchmark::span("vm_wait");
                 let VmReply { mut reply, timings } = logs.receive(&mut s)?;
+                drop(timer);
+                let _timer = crate::benchmark::span("vm_receive");
                 logs.mask_reply(&mut reply);
                 if let Some(t) = timings {
                     crate::benchmark::record_guest(t);
@@ -431,7 +442,9 @@ impl Executor for Profile {
                 )?;
                 Ok(reply)
             })();
+            let timer = crate::benchmark::span("vm_teardown");
             drop(vm);
+            drop(timer);
             if result.is_ok() {
                 return result;
             }
