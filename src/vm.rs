@@ -11,7 +11,11 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -243,15 +247,58 @@ impl Vm {
         })
     }
 }
+// The kernel needs tens of milliseconds to release a killed guest's memory
+// and KVM state. Every byte of the reply is already on the host, so collect
+// the exit status off the job's slot. A bounded backlog keeps a burst of
+// finished guests from overlapping an unbounded number of new restores.
+static REAPING: AtomicUsize = AtomicUsize::new(0);
+const MAX_REAPING: usize = 16;
+
+struct Reap {
+    child: Arc<Mutex<Child>>,
+    watchdog: Option<thread::JoinHandle<()>>,
+}
+impl Reap {
+    fn run(self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.wait();
+        }
+        if let Some(t) = self.watchdog {
+            let _ = t.join();
+        }
+    }
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         let _ = self.cancel.send(());
+        // SIGKILL is synchronous and cannot be ignored. Only the wait is deferred.
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
-            let _ = child.wait();
         }
-        if let Some(t) = self.watchdog.take() {
-            let _ = t.join();
+        let pending = Arc::new(Mutex::new(Some(Reap {
+            child: Arc::clone(&self.child),
+            watchdog: self.watchdog.take(),
+        })));
+        if REAPING.fetch_add(1, Relaxed) < MAX_REAPING {
+            let handoff = Arc::clone(&pending);
+            let spawned = thread::Builder::new()
+                .name("zipci-reap".into())
+                .spawn(move || {
+                    let reap = handoff.lock().ok().and_then(|mut slot| slot.take());
+                    if let Some(reap) = reap {
+                        reap.run();
+                    }
+                    REAPING.fetch_sub(1, Relaxed);
+                });
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        REAPING.fetch_sub(1, Relaxed);
+        let reap = pending.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(reap) = reap {
+            reap.run();
         }
     }
 }

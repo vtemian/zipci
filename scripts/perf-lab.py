@@ -244,7 +244,8 @@ def main():
     samples = []
     built = {}
     for name in WORKLOADS:
-        if name in chosen or (name in ("restore", "artifact") and {"concurrent", "shared"} & set(chosen)):
+        if (name in chosen or (name == "restore" and {"concurrent", "shared"} & set(chosen))
+                or (name == "artifact" and "shared" in chosen)):
             maker = WORKLOADS[name][0]
             built[name] = maker(args.work, args.artifact_mib) if name == "artifact" else maker(args.work)
             # A fetched checkout is packed. Loose objects would overstate Git costs.
