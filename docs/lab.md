@@ -6,13 +6,15 @@ The lab creates disposable Git repositories and a fresh state directory per tria
 
 ```sh
 B=$(sudo scripts/lab-bundles.sh /srv/lab /srv/lab/bin/zipci-before /srv/lab/firecracker /srv/lab/kernel)
-python3 scripts/perf-lab.py \
+sudo python3 scripts/perf-lab.py \
   --variant before,/srv/lab/bin/zipci-before,$B \
   --variant after,/srv/lab/bin/zipci-after,$B \
   --work /srv/lab/work/run-1 --trials 5 > run-1.json
 ```
 
-`scripts/lab-bundles.sh LAB ZIPCI FIRECRACKER KERNEL` builds two BusyBox snapshots under `LAB` with `ZIPCI` as the guest agent, and prints their profiles. It needs root, Firecracker v1.18.0 and about 1.3 GiB. Use copies of the Firecracker binary and kernel, a directory no service reads, and a worker whose other tenants can spare the CPU.
+`scripts/lab-bundles.sh LAB ZIPCI FIRECRACKER KERNEL` builds two BusyBox snapshots under `LAB` with `ZIPCI` as the guest agent, and prints their profiles. It needs root, KVM, Firecracker v1.18.0, `mkfs.ext4`, a static BusyBox and about 1.3 GiB. Set `BUSYBOX` when the static binary is not `/usr/bin/busybox`. The script refuses to replace a bundle that exists.
+
+The bundles are readable by root only, so run the lab as root too. Use copies of the Firecracker binary and kernel, a directory no service reads, and a worker whose other tenants can spare the CPU.
 
 Each `--variant` is `LABEL,ZIPCI,SMALL_PROFILE,BIG_PROFILE`. Give every variant the same two profiles unless the change is in the guest. The small profile has one vCPU and 128 MiB. The big one has two vCPUs, 1,024 MiB and a 700 MiB temporary filesystem for outputs. Keep `--work` on a filesystem with room for about 1 GiB.
 
@@ -29,7 +31,9 @@ Each `--variant` is `LABEL,ZIPCI,SMALL_PROFILE,BIG_PROFILE`. Give every variant 
 | `inputs` | Eight jobs that each select the same 4,000 files | cold, warm, one-file edit, repeat |
 | `outputs` | Eight jobs with a 48 MiB result each, and one small unrelated job | cold, warm, note edit, repeat |
 
-Cold means an empty ZipCI state. Git objects, the snapshot and the page cache stay as they are. Select workloads with `--only`. `--jobs` sets the slots per run and defaults to four.
+Cold means an empty ZipCI state. Git objects, the snapshot and the page cache stay as they are. `--jobs` sets the slots per run and defaults to four.
+
+Select workloads with `--only`, once per name: `restore`, `graph`, `artifact`, `inputs`, `outputs`, `concurrent` or `shared`. `shared` runs both `shared-restore` and `shared-artifact`.
 
 ## What the lab checks
 
@@ -42,7 +46,7 @@ A faster build that changes a result is a failure, so the run stops with an erro
 
 ## Read the result
 
-Variants alternate order between trials and run back to back inside each trial, so drift on the host reaches all of them. Before each sequence the lab waits until at most `--max-busy` of the CPU time is in use, 25% by default. After `--patience` seconds it measures anyway. `host_busy` on each sample is the load it started under, and `busy_samples` in the summary counts the ones above the limit. On a shared host, compare the minimum as well as the median.
+Variants alternate order between trials and run back to back inside each trial, so drift on the host reaches all of them. Before each sequence the lab waits until at most `--max-busy` of the CPU time is in use, 25% by default. After `--patience` seconds it measures anyway. The load is sampled once, before the first phase of a sequence, and recorded as `host_busy` on every sample of that sequence. `busy_samples` in the summary counts the samples whose sequence started above the limit. On a shared host, compare the minimum as well as the median.
 
 `summary` has one row per workload, phase and variant with `median_ms`, `min_ms`, `max_ms`, `retries` and `phase_median_ms`. Wall time covers one `zipci run` process from start to exit.
 
@@ -54,7 +58,7 @@ Variants alternate order between trials and run back to back inside each trial, 
 | `lookup`, `cache_verify` | Finding a result and hashing it. `lookup` includes `cache_verify` |
 | `vm_spawn`, `vm_snapshot_load`, `vm_handshake` | Starting Firecracker, loading the snapshot and reaching the guest |
 | `vm_send`, `input_manifest`, `input_send` | Sending the request and the input files. `vm_send` includes `input_send` |
-| `vm_wait`, `vm_receive`, `vm_teardown` | Waiting for the command, receiving outputs and stopping the VM |
+| `vm_wait`, `vm_receive`, `vm_teardown` | Waiting for the command, receiving outputs and killing the VM. Since `487599c` the wait for the killed process happens off the job slot and is not counted |
 | `output_digest`, `output_store`, `shared_publish` | Hashing and storing the result |
 | `guest_read`, `guest_materialize`, `guest_command` | Time inside the guest, from its own report |
 
@@ -125,8 +129,8 @@ The reader change moves time more than it removes it. A restored guest is not re
 
 ```sh
 cargo zigbuild --release --locked --target x86_64-unknown-linux-musl   # at each commit
-B=$(scripts/lab-bundles.sh "$LAB" "$LAB/bin/zipci-694a3be" "$LAB/inputs/firecracker" "$LAB/inputs/kernel")
-python3 scripts/perf-lab.py \
+B=$(sudo scripts/lab-bundles.sh "$LAB" "$LAB/bin/zipci-694a3be" "$LAB/inputs/firecracker" "$LAB/inputs/kernel")
+sudo python3 scripts/perf-lab.py \
   --variant base,$LAB/bin/zipci-694a3be,$B --variant fixes,$LAB/bin/zipci-8da10c8,$B \
   --variant reap,$LAB/bin/zipci-487599c,$B --variant pipe,$LAB/bin/zipci-34f813f,$B \
   --variant poll,$LAB/bin/zipci-c724d72,$B --variant offer,$LAB/bin/zipci-f7c0e43,$B \

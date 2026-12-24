@@ -13,7 +13,8 @@ mkdir -p "$LAB/bundles" "$LAB/disks"
 
 build() { # name vcpus memory_mib tmpfs_mib
   local name=$1 work
-  [ ! -e "$LAB/bundles/$name" ] || { echo "$LAB/bundles/$name exists" >&2; return; }
+  # An existing bundle may hold another guest agent. Never reuse it silently.
+  [ ! -e "$LAB/bundles/$name" ] || { echo "$LAB/bundles/$name exists, remove it first" >&2; exit 1; }
   work=$(mktemp -d "$LAB/build.XXXXXX")
   mkdir -p "$work/root/bin" "$work/root/dev" "$work/root/tmp" "$work/root/usr/bin"
   sed "s/size=80m/size=${4}m/" "$SCRIPTS/init" > "$work/root/init"

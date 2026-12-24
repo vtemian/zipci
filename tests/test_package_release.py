@@ -22,6 +22,7 @@ FILES = {
     "skills/zipci/SKILL.md",
     "examples/shared-fixtures/zipci.toml",
     "scripts/init", "scripts/snapshot.py", "scripts/dependency_snapshot.py", "scripts/smoke.sh", "scripts/cache-smoke.sh",
+    "scripts/perf-lab.py", "scripts/lab-bundles.sh",
 }
 
 

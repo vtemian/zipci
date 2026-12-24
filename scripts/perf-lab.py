@@ -18,12 +18,14 @@ import sys
 import time
 
 GIT = ["git", "-c", "user.name=ZipCI", "-c", "user.email=lab@example.invalid",
-       "-c", "commit.gpgSign=false", "-c", "core.autocrlf=false"]
+       "-c", "commit.gpgSign=false", "-c", "core.autocrlf=false", "-c", "core.hooksPath=/dev/null"]
+# Hooks, templates and filters from the user or the system could write elsewhere.
+GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL="/dev/null", GIT_CONFIG_NOSYSTEM="1", GIT_TEMPLATE_DIR="")
 
 
 def git(repo, *args):
     return subprocess.run(GIT + ["-C", str(repo), *args], check=True, capture_output=True,
-                          text=True).stdout.strip()
+                          text=True, env=GIT_ENV).stdout.strip()
 
 
 def commit(repo, message):
@@ -242,6 +244,7 @@ def concurrent(variant, repo, rev, work, jobs, writers, count):
     if executed != count or len(digests) != 1 or not all(d["passed"] for d in data):
         raise RuntimeError(f"concurrent writers executed {executed} of {count} jobs")
     return {"phase": f"{writers}-writers-cold", "wall_ms": round(wall, 3), "executed": executed,
+            "digests": hashlib.sha256(digests.pop().encode()).hexdigest(),
             "waited_hits": sum(d["waited_hits"] for d in data),
             "retries": sum(len(re.findall(r"^Transient VM startup failure", e, re.M)) for e in errors)}
 
@@ -276,6 +279,8 @@ def main():
     parser.add_argument("--patience", type=int, default=1800,
                         help="seconds to wait for a calm host before measuring a sequence anyway")
     args = parser.parse_args()
+    if args.trials < 1:
+        parser.error("--trials must be at least 1")
     variants = []
     for text in args.variant:
         label, zipci, small, big = text.split(",")

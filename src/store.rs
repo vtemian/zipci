@@ -169,7 +169,15 @@ pub(crate) fn offer(shared: &Path, key: &str, source: Product) -> Result<()> {
             existing == source.digest,
             "workers produced different outputs for the same key; disable caching for this job"
         );
-        return Ok(());
+        // Names, sizes and modes cost one stat per file. A copy that lost
+        // or truncated a file takes the verifying path below and stops
+        // this run, not only the next worker that imports it.
+        let there = object(shared, key)?.join("outputs");
+        if let (Ok(theirs), Ok(ours)) = (wire::scan_cache(&there), wire::scan_cache(&source.path)) {
+            if theirs == ours {
+                return Ok(());
+            }
+        }
     }
     install(shared, key, source)?;
     Ok(())
@@ -234,6 +242,35 @@ mod tests {
         wire::copy_tree_cache(&a, &exported)?;
         assert_ne!(inode(&a, "data")?, inode(&exported, "data")?);
         assert_eq!(wire::tree_digest(&exported)?, wire::tree_digest_cache(&a)?);
+        Ok(())
+    }
+
+    #[test]
+    fn republishing_skips_an_intact_copy_and_reports_a_damaged_one() -> Result<()> {
+        let local = tempfile::tempdir()?;
+        let remote = tempfile::tempdir()?;
+        let key = "a".repeat(64);
+        seed(local.path(), &key, b"one")?;
+        publish(local.path(), remote.path(), &key)?;
+        let copy = remote.path().join("objects").join(&key).join("outputs");
+        let before = inode(&copy, "data")?;
+        publish(local.path(), remote.path(), &key)?;
+        assert_eq!(inode(&copy, "data")?, before);
+
+        // A lost file, a truncated file and a changed mode are all visible
+        // without reading a byte.
+        let writable = |path: &Path| fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+        writable(&copy)?;
+        fs::remove_file(copy.join("tool"))?;
+        assert!(publish(local.path(), remote.path(), &key).is_err());
+        fs::write(copy.join("tool"), b"on")?;
+        assert!(publish(local.path(), remote.path(), &key).is_err());
+
+        // Another worker's different result for the key is a conflict.
+        let other = tempfile::tempdir()?;
+        seed(other.path(), &key, b"two")?;
+        let error = publish(other.path(), remote.path(), &key).unwrap_err();
+        assert!(error.to_string().contains("different outputs"), "{error:#}");
         Ok(())
     }
 

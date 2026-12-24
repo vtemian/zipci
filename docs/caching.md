@@ -128,7 +128,7 @@ New cached artifacts with identical content and executable mode share read-only 
 
 Pass `--shared-cache DIR` to `run` and `plan` for an existing trusted mount distinct from `--state`. Use the same worker UID and isolate each repository and trust boundary. Runs publish exact results and copy verified shared hits into local state. Concurrent runs sharing local state coordinate misses without consuming a slot while waiting. Independent workers can still execute the same miss. A malformed record or digest mismatch stops the run. Investigate corruption before reusing the store.
 
-A result becomes reusable only after its job has passed every check: first in the shared cache, then in local state. A job reported as failed leaves nothing behind that a later run could hit. When the shared cache already holds the key, the worker compares the recorded digests and stops on a conflict. The worker that imports an entry verifies every byte before using it.
+A result becomes reusable only after its job has passed every check: first in the shared cache, then in local state. A job that fails a check leaves nothing behind that a later run could hit. If the local store itself fails after the shared copy is written, the run fails and the checked result stays in the shared cache. When the shared cache already holds the key, the worker compares the recorded digest, file names, sizes and modes, and stops on a conflict. The worker that imports an entry verifies every byte before using it.
 
 For finer control, [cache individual tests](pipelines.md#cache-individual-tests) or [reuse input files on SSH workers](workers.md#reuse-inputs-on-a-worker).
 
@@ -138,7 +138,7 @@ For finer control, [cache individual tests](pipelines.md#cache-individual-tests)
 cargo test --locked --test cache_adversarial
 ```
 
-The suite drives the real CLI against a fake guest whose output is a pure function of the command and the bytes it received. After each scenario it compares the artifacts with a cold run in an empty state, so a wrong hit shows up as a different artifact. It runs without KVM.
+The suite drives the real CLI against a fake guest. Unless a scenario tells it to fail, diverge or misreport, its output is a pure function of the command and the bytes it received. Scenarios that expect a pass compare the artifacts with a cold run in an empty state, so a wrong hit shows up as a different artifact. Scenarios about corruption, failures and nondeterministic jobs assert what ran, what failed and what was left in the cache. It runs without KVM.
 
 | Area | Scenarios |
 | --- | --- |

@@ -1289,10 +1289,12 @@ impl Run<'_> {
                 else {
                     continue;
                 };
+                // A miss keeps its key, so the serial pass does not
+                // walk the selected inputs a second time.
                 if let Ok(Some(product)) = cache_read(&item.path(self.state)) {
                     *item.ahead.lock().unwrap() = Some(product);
-                    found.push((name, item));
                 }
+                found.push((name, item));
             }
             found
         };
@@ -1705,9 +1707,10 @@ impl Run<'_> {
                     summary["suites"] = serde_json::to_value(suites)?;
                 }
                 if let Some(mut out) = report_file {
-                    // One write. Serializing into the file costs a system
-                    // call per JSON token.
-                    out.write_all(&serde_json::to_vec_pretty(&summary)?)?;
+                    // Unbuffered, this costs a system call per JSON token.
+                    let mut out = io::BufWriter::new(&mut out);
+                    serde_json::to_writer_pretty(&mut out, &summary)?;
+                    out.flush()?;
                 }
                 if let Some(output) = self.options.summary {
                     let _ = output.set(summary);

@@ -275,6 +275,17 @@ impl Reap {
     }
 }
 
+impl Vm {
+    // A killed process can still be inside a write to its log. Callers that
+    // read the log next wait for it to be gone.
+    fn exited(&self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 impl Drop for Vm {
     fn drop(&mut self) {
         let _ = self.cancel.send(());
@@ -496,6 +507,10 @@ impl Executor for Profile {
                 Ok(reply)
             })();
             let timer = crate::benchmark::span("vm_teardown");
+            if result.is_err() {
+                // The log decides whether this start is retried.
+                vm.exited();
+            }
             drop(vm);
             drop(timer);
             if result.is_ok() {

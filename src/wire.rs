@@ -15,7 +15,7 @@ const MAX_FILES: usize = 100_000;
 pub(crate) const MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const LOG_LIMIT: u64 = 256 * 1024;
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Entry {
     pub path: String,
     pub size: u64,
