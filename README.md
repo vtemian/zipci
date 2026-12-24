@@ -111,7 +111,7 @@ The client reads committed inputs and schedules independent jobs in parallel. Fo
 | Prepare builds | [Automatic environments](docs/runtime.md) · [Worker pools](docs/workers.md) · [Test sharding](docs/optimization.md) |
 | Connect a team | [GitHub triggers](docs/github-integration.md) · [GitHub App checks](docs/github-checks.md) · [Cloudflare Tunnel](docs/cloudflare.md) |
 | Inspect runs | [Console](docs/console.md) · [Test results and artifacts](docs/results.md) · [Deployment approvals](docs/deployments.md) |
-| Measure cache reuse | [Run a benchmark](docs/benchmarks.md) · [Three-runner comparison](docs/matched.md) |
+| Measure cache reuse | [Run a benchmark](docs/benchmarks.md) · [Three-runner comparison](docs/matched.md) · [Compare builds on one worker](docs/lab.md) |
 
 ## Tech Stack
 
