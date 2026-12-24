@@ -87,6 +87,15 @@ impl<'a> Cache<'a> {
         slots
     }
 
+    /// Whether a later job in this run may reuse the bytes of this blob.
+    pub fn shares(&self, blob: &Blob) -> bool {
+        (MIN_BYTES..=self.limit).contains(&blob.entry.size)
+            && self
+                .slots
+                .get_or_init(|| self.index())
+                .contains_key(blob.oid.as_str())
+    }
+
     pub fn copy(
         &self,
         blob: &Blob,
@@ -249,6 +258,7 @@ mod tests {
             path: dir.path().join("repo"),
             commit: String::new(),
             tree: vec![],
+            readers: Default::default(),
         };
         fs::create_dir(&repo.path)?;
         ensure!(
@@ -300,6 +310,68 @@ mod tests {
                 fs::rename(&repo.path, dir.path().join("offline"))?;
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_git_reader_serves_the_next_job_only_after_complete_answers() -> Result<()> {
+        use crate::{Repository, transfer, wire};
+        use std::{collections::BTreeMap, fs};
+
+        let dir = tempfile::tempdir()?;
+        let repo = Repository {
+            path: dir.path().join("repo"),
+            commit: String::new(),
+            tree: vec![],
+            readers: Default::default(),
+        };
+        fs::create_dir(&repo.path)?;
+        let init = ["init", "--bare", "--quiet", "--template="];
+        ensure!(repo.git().args(init).status()?.success());
+        let store = |name: &str, data: &[u8]| -> Result<Blob> {
+            let file = dir.path().join(name);
+            fs::write(&file, data)?;
+            let hash = repo
+                .git()
+                .args(["hash-object", "-w", "--no-filters"])
+                .arg(file)
+                .output()?;
+            ensure!(hash.status.success());
+            let mut made = blob(String::from_utf8(hash.stdout)?.trim(), data.len() as u64);
+            made.entry.path = name.into();
+            Ok(made)
+        };
+        let (one, two) = (store("one", b"first")?, store("two", &[7; 70_000])?);
+        let send = |blobs: &[&Blob]| -> Result<Vec<Vec<u8>>> {
+            let cache = Cache::default();
+            let mut frame = Vec::new();
+            let none = BTreeMap::new();
+            transfer(&repo, cache.select(blobs), &none, &[], None, &mut frame)?;
+            let dst = tempfile::tempdir()?;
+            wire::receive_files(&mut frame.as_slice(), dst.path())?;
+            let read = |b: &&Blob| fs::read(dst.path().join("src").join(&b.entry.path));
+            Ok(blobs.iter().map(read).collect::<std::io::Result<_>>()?)
+        };
+        let idle = || -> Vec<u32> {
+            let readers = repo.readers.lock().unwrap();
+            readers.iter().map(|git| git.child.id()).collect()
+        };
+        assert_eq!(send(&[&one, &two])?, [b"first".to_vec(), vec![7; 70_000]]);
+        let first = idle();
+        assert_eq!(first.len(), 1);
+        // The same process answers a different request list correctly.
+        assert_eq!(send(&[&two, &one])?, [vec![7; 70_000], b"first".to_vec()]);
+        assert_eq!(idle(), first);
+
+        // A reply that disagrees with the tree fails the transfer, and the
+        // process that gave it is never handed to another job.
+        let mut wrong = blob(&two.oid, 5);
+        wrong.entry.path = "two".into();
+        let error = send(&[&wrong, &one]).unwrap_err();
+        assert!(error.to_string().contains("header mismatch"), "{error:#}");
+        assert!(idle().is_empty());
+        assert_eq!(send(&[&one])?, [b"first".to_vec()]);
+        assert_ne!(idle(), first);
         Ok(())
     }
 

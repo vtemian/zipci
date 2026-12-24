@@ -1430,6 +1430,67 @@ fn corrupt_local(kinds: &[&str]) -> Result<()> {
     Ok(())
 }
 
+// Several results are ready at once, so the scheduler verifies them on
+// more than one thread before it looks any of them up.
+fn wide() -> Result<Rig> {
+    let rig = Rig::new()?;
+    let mut text = String::new();
+    for i in 0..6 {
+        rig.write(&format!("in{i}"), format!("payload {i}"))?;
+        text += &job(&format!("w{i}"), "", &[&format!("in{i}")], "");
+    }
+    text += &job("join", "", &[], "needs=['w0','w1','w2','w3','w4','w5']");
+    rig.pipeline(&text)?;
+    Ok(rig)
+}
+
+#[test]
+fn one_corrupt_result_among_many_ready_ones_fails_closed() -> Result<()> {
+    let kinds = [
+        "flip",
+        "same size",
+        "truncate",
+        "delete digest",
+        "other digest",
+        "delete file",
+        "extra file",
+        "symlink outputs",
+    ];
+    let rig = wide()?;
+    for (n, kind) in kinds.into_iter().enumerate() {
+        let state = format!("wide{n}");
+        let opts = Opts::state(&state).arg("--jobs", "4");
+        rig.run_with(&opts)?.passed();
+        rig.expect_with(&opts, &[])?;
+        let entry = rig.path(&state).join("objects");
+        damage(&entry.join(rig.key(&state, "w3")?), kind)?;
+        let calls = rig.calls().len();
+        let result = rig.run_with(&opts)?;
+        assert!(!result.ok, "{kind}: {}", result.report);
+        assert!(!result.stderr.contains("panicked"), "{kind}");
+        assert!(
+            result.stderr.contains("job w3"),
+            "{kind}: {}",
+            result.stderr
+        );
+        assert!(result.artifacts.is_empty(), "{kind}");
+        assert_eq!(rig.calls().len(), calls, "{kind}");
+    }
+    Ok(())
+}
+
+#[test]
+fn one_missing_result_among_many_ready_ones_runs_only_that_job() -> Result<()> {
+    let rig = wide()?;
+    let opts = Opts::default().arg("--jobs", "4");
+    rig.run_with(&opts)?.passed();
+    fs::remove_dir_all(rig.path("state/objects").join(rig.key("state", "w3")?))?;
+    // Its rebuilt artifact is identical, so the dependant still hits.
+    rig.expect_with(&opts, &["w3"])?;
+    rig.expect_with(&opts, &[])?;
+    Ok(())
+}
+
 #[test]
 fn corrupt_cached_file_contents_fail_closed() -> Result<()> {
     corrupt_local(&[

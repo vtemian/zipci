@@ -540,6 +540,7 @@ fn provision_detects_tools_in_commands_without_manifests() -> Result<()> {
         path: ".".into(),
         commit: String::new(),
         tree: Vec::new(),
+        readers: Default::default(),
     };
     let pipeline = Pipeline::from_file("zipci.yml", "tasks:\n  test:\n    run: node --version\n")?;
     let request = local_request(&repo, &pipeline, false)?;

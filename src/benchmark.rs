@@ -12,7 +12,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     sync::{
-        OnceLock,
+        Mutex, OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
@@ -84,9 +84,39 @@ pub fn vm_ready(elapsed: Duration) {
         SETUP_US.fetch_add(elapsed.as_micros() as u64, Relaxed);
     }
 }
+// Accumulated host time per named phase. Concurrent jobs overlap, so a
+// total can exceed wall time. Disabled runs pay one cached boolean check.
+static PHASES: Mutex<BTreeMap<&'static str, (u64, u64)>> = Mutex::new(BTreeMap::new());
+
+pub(crate) struct Span(Option<(&'static str, Instant)>);
+
+pub(crate) fn span(name: &'static str) -> Span {
+    Span(enabled().then(|| (name, Instant::now())))
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        if let Some((name, start)) = self.0.take() {
+            if let Ok(mut phases) = PHASES.lock() {
+                let row = phases.entry(name).or_default();
+                row.0 += start.elapsed().as_micros() as u64;
+                row.1 += 1;
+            }
+        }
+    }
+}
+
 pub fn add_metrics(summary: &mut Value) {
     if enabled() {
+        let phases: BTreeMap<_, _> = PHASES
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(name, (us, count))| (name, json!({"us":us,"count":count})))
+            .collect();
         summary["benchmark"] = json!({
+            "phases":phases,
             "input_bytes":INPUT.load(Relaxed),
             "source_disk_bytes":DISK.load(Relaxed),
             "output_bytes":OUTPUT.load(Relaxed),

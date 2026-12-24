@@ -11,7 +11,11 @@ use std::{
     os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{Arc, Mutex, mpsc},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -146,13 +150,19 @@ fn read_line_bounded(r: &mut impl BufRead, limit: u64) -> Result<String> {
     Ok(result)
 }
 fn connect(path: &Path, deadline: Instant) -> Result<UnixStream> {
+    // Firecracker binds its API socket a few milliseconds after exec. Poll
+    // briskly at first so each restore does not sleep past that moment.
+    let mut pause = Duration::from_micros(200);
     loop {
         match UnixStream::connect(path) {
             Ok(s) => return Ok(s),
             Err(e) if Instant::now() >= deadline => {
                 return Err(e).with_context(|| format!("connect {path:?}"));
             }
-            Err(_) => thread::sleep(Duration::from_millis(5)),
+            Err(_) => {
+                thread::sleep(pause);
+                pause = (pause * 2).min(Duration::from_millis(5));
+            }
         }
     }
 }
@@ -243,15 +253,69 @@ impl Vm {
         })
     }
 }
-impl Drop for Vm {
-    fn drop(&mut self) {
-        let _ = self.cancel.send(());
+// The kernel needs tens of milliseconds to release a killed guest's memory
+// and KVM state. Every byte of the reply is already on the host, so collect
+// the exit status off the job's slot. A bounded backlog keeps a burst of
+// finished guests from overlapping an unbounded number of new restores.
+static REAPING: AtomicUsize = AtomicUsize::new(0);
+const MAX_REAPING: usize = 16;
+
+struct Reap {
+    child: Arc<Mutex<Child>>,
+    watchdog: Option<thread::JoinHandle<()>>,
+}
+impl Reap {
+    fn run(self) {
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.wait();
+        }
+        if let Some(t) = self.watchdog {
+            let _ = t.join();
+        }
+    }
+}
+
+impl Vm {
+    // A killed process can still be inside a write to its log. Callers that
+    // read the log next wait for it to be gone.
+    fn exited(&self) {
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        if let Some(t) = self.watchdog.take() {
-            let _ = t.join();
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        let _ = self.cancel.send(());
+        // SIGKILL is synchronous and cannot be ignored. Only the wait is deferred.
+        if let Ok(mut child) = self.child.lock() {
+            let _ = child.kill();
+        }
+        let pending = Arc::new(Mutex::new(Some(Reap {
+            child: Arc::clone(&self.child),
+            watchdog: self.watchdog.take(),
+        })));
+        if REAPING.fetch_add(1, Relaxed) < MAX_REAPING {
+            let handoff = Arc::clone(&pending);
+            let spawned = thread::Builder::new()
+                .name("zipci-reap".into())
+                .spawn(move || {
+                    let reap = handoff.lock().ok().and_then(|mut slot| slot.take());
+                    if let Some(reap) = reap {
+                        reap.run();
+                    }
+                    REAPING.fetch_sub(1, Relaxed);
+                });
+            if spawned.is_ok() {
+                return;
+            }
+        }
+        REAPING.fetch_sub(1, Relaxed);
+        let reap = pending.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(reap) = reap {
+            reap.run();
         }
     }
 }
@@ -342,6 +406,7 @@ impl Executor for Profile {
                 .transpose()?;
             let log_path = socket_dir.path().join("firecracker.log");
             let start = Instant::now();
+            let timer = crate::benchmark::span("vm_spawn");
             let vm = Vm::launch(
                 &self.firecracker,
                 &api_sock,
@@ -352,6 +417,7 @@ impl Executor for Profile {
                     File::create(&log_path)?
                 },
             )?;
+            drop(timer);
             crate::benchmark::vm_launched();
             let mut phase = RestorePhase::Startup;
             let result: Result<Reply> = (|| {
@@ -364,12 +430,15 @@ impl Executor for Profile {
                 if !self.fixed_root {
                     load["drive_overrides"] = json!([{"drive_id":"rootfs","path_on_host":disk}]);
                 }
+                let timer = crate::benchmark::span("vm_snapshot_load");
                 api(
                     &api_sock,
                     "/snapshot/load",
                     &load,
                     start + remaining.min(Duration::from_secs(10)),
                 )?;
+                drop(timer);
+                let timer = crate::benchmark::span("vm_handshake");
                 // Firecracker reads CONNECT immediately after accept. Preformat
                 // the entire line and write it before any further syscalls.
                 let hello = format!("CONNECT {}\n", wire::PORT);
@@ -395,8 +464,10 @@ impl Executor for Profile {
                     ack.starts_with(b"OK ") && ack.ends_with(b"\n"),
                     "Firecracker vsock handshake failed"
                 );
+                drop(timer);
                 crate::benchmark::vm_ready(setup_started.elapsed());
                 phase = RestorePhase::Submitted;
+                let timer = crate::benchmark::span("vm_send");
                 wire::send(
                     &mut s,
                     &VmRequest {
@@ -418,7 +489,11 @@ impl Executor for Profile {
                     keys.handshake(&mut s)?;
                 }
                 send_inputs(&mut s)?;
+                drop(timer);
+                let timer = crate::benchmark::span("vm_wait");
                 let VmReply { mut reply, timings } = logs.receive(&mut s)?;
+                drop(timer);
+                let _timer = crate::benchmark::span("vm_receive");
                 logs.mask_reply(&mut reply);
                 if let Some(t) = timings {
                     crate::benchmark::record_guest(t);
@@ -431,7 +506,13 @@ impl Executor for Profile {
                 )?;
                 Ok(reply)
             })();
+            let timer = crate::benchmark::span("vm_teardown");
+            if result.is_err() {
+                // The log decides whether this start is retried.
+                vm.exited();
+            }
             drop(vm);
+            drop(timer);
             if result.is_ok() {
                 return result;
             }
@@ -452,6 +533,18 @@ impl Executor for Profile {
                         log.trim()
                     )
                 });
+            }
+            if crate::benchmark::enabled() {
+                let stage = match phase {
+                    RestorePhase::Startup => "startup",
+                    RestorePhase::Handshake => "handshake",
+                    RestorePhase::Submitted => "submitted",
+                };
+                eprintln!(
+                    "VM startup failure detail: stage={stage} kind={kind:?} error={:#} log={:?}",
+                    result.as_ref().err().unwrap(),
+                    log.lines().last().unwrap_or_default()
+                );
             }
         }
         unreachable!()

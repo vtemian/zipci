@@ -46,7 +46,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
-    sync::{OnceLock, mpsc},
+    sync::{Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -268,6 +268,8 @@ struct Repository {
     path: PathBuf,
     commit: String,
     tree: Vec<Blob>,
+    // Idle `git cat-file --batch` processes, each with no reply pending.
+    readers: Mutex<Vec<GitBlobs>>,
 }
 impl Repository {
     fn git(&self) -> Command {
@@ -284,7 +286,9 @@ impl Repository {
             path: path.canonicalize()?,
             commit: String::new(),
             tree: vec![],
+            readers: Default::default(),
         };
+        let timer = benchmark::span("git_rev_parse");
         let r = repo
             .git()
             .args(["rev-parse", "--verify", "--end-of-options"])
@@ -296,6 +300,8 @@ impl Repository {
             String::from_utf8_lossy(&r.stderr).trim()
         );
         repo.commit = String::from_utf8(r.stdout)?.trim().to_owned();
+        drop(timer);
+        let _timer = benchmark::span("git_ls_tree");
         let r = repo
             .git()
             .args(["ls-tree", "-r", "-z", "-l", "--full-tree", &repo.commit])
@@ -534,6 +540,76 @@ fn transfer_files<'a>(
     Ok(files)
 }
 
+// One `git cat-file --batch`. Git answers in request order and flushes
+// after every object, so a process that has answered everything it was
+// asked can serve the next job.
+struct GitBlobs {
+    child: process::Child,
+    input: Option<process::ChildStdin>,
+    output: BufReader<process::ChildStdout>,
+}
+impl GitBlobs {
+    fn open(repo: &Repository) -> Result<Self> {
+        if let Some(idle) = repo.readers.lock().unwrap().pop() {
+            return Ok(idle);
+        }
+        let mut child = repo
+            .git()
+            .args(["cat-file", "--batch"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        Ok(Self {
+            input: child.stdin.take(),
+            output: BufReader::with_capacity(TRANSFER_BUFFER, child.stdout.take().unwrap()),
+            child,
+        })
+    }
+    fn request(&mut self, blob: &Blob) -> Result<()> {
+        let input = self.input.as_mut().context("Git requests are queued")?;
+        writeln!(input, "{}", blob.oid)?;
+        Ok(())
+    }
+    // Check every header against the tree.
+    fn read(&mut self, blob: &Blob, target: &mut dyn Write) -> Result<()> {
+        let mut line = String::new();
+        (&mut self.output).take(256).read_line(&mut line)?;
+        let expected = format!("{} blob {}", blob.oid, blob.entry.size);
+        ensure!(line.trim_end() == expected, "Git blob header mismatch");
+        let mut remaining = blob.entry.size;
+        while remaining > 0 {
+            let chunk = self.output.fill_buf()?;
+            ensure!(!chunk.is_empty(), "short Git blob");
+            let n = chunk
+                .len()
+                .min(usize::try_from(remaining).unwrap_or(usize::MAX));
+            target.write_all(&chunk[..n])?;
+            self.output.consume(n);
+            remaining -= n as u64;
+        }
+        let mut end = [0];
+        self.output.read_exact(&mut end)?;
+        ensure!(end == [b'\n'], "missing Git blob delimiter");
+        Ok(())
+    }
+    // Keep a process only when every request was answered in full. After
+    // any failure its stream position is unknown, so it is killed.
+    fn release(self, repo: &Repository, answered: bool) {
+        if answered && self.input.is_some() && self.output.buffer().is_empty() {
+            repo.readers.lock().unwrap().push(self);
+        }
+    }
+}
+impl Drop for GitBlobs {
+    fn drop(&mut self) {
+        // Git may be blocked on a reply nobody will read.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+const TRANSFER_BUFFER: usize = 256 * 1024;
+
 fn transfer(
     repo: &Repository,
     selected: blob_cache::Selection<'_, '_>,
@@ -542,70 +618,112 @@ fn transfer(
     disk: Option<&source_disk::Disk>,
     s: &mut dyn Write,
 ) -> Result<()> {
-    let files = transfer_files(selected.blobs, needs, extra)?;
+    let files = {
+        let _timer = benchmark::span("input_manifest");
+        transfer_files(selected.blobs, needs, extra)?
+    };
+    let _timer = benchmark::span("input_send");
     let skip = source_disk::send(s, &files, disk)?;
-    let mut git = None;
-    let result = (|| {
-        let mut pipe = None;
-        for ((e, source), on_disk) in files.into_iter().zip(skip) {
-            if on_disk {
-                continue;
-            }
-            match source {
-                Source::Observer(bytes) => s.write_all(bytes)?,
-                Source::File(path) => {
-                    ensure!(
-                        io::copy(&mut File::open(path)?.take(e.size), s)? == e.size,
-                        "short dependency file"
-                    );
+    // A blob shared between jobs may already be in memory when its turn
+    // comes, so only it is requested on demand. Queue every other blob up
+    // front and let Git stream them without a round trip per file.
+    let queued: Vec<&Blob> = files
+        .iter()
+        .zip(&skip)
+        .filter_map(|((_, source), on_disk)| match source {
+            Source::Git(b) if !on_disk && !selected.cache.shares(b) => Some(*b),
+            _ => None,
+        })
+        .collect();
+    let mut stream = if queued.is_empty() {
+        None
+    } else {
+        Some(GitBlobs::open(repo)?)
+    };
+    let mut single = None;
+    // Each small write would otherwise become its own vsock packet.
+    let mut out = io::BufWriter::with_capacity(TRANSFER_BUFFER, s);
+    let requests = stream.as_mut().and_then(|git| git.input.take());
+    let result = thread::scope(|scope| {
+        let writer = requests.map(|pipe| {
+            let queued = &queued;
+            scope.spawn(move || -> io::Result<process::ChildStdin> {
+                let mut pipe = io::BufWriter::new(pipe);
+                for blob in queued {
+                    pipe.write_all(blob.oid.as_bytes())?;
+                    pipe.write_all(b"\n")?;
                 }
-                Source::Git(b) => selected.cache.copy(b, s, |target| {
-                    let (input, output) = match &mut pipe {
-                        Some(pair) => pair,
-                        None => {
-                            let child = repo
-                                .git()
-                                .args(["cat-file", "--batch"])
-                                .stdin(Stdio::piped())
-                                .stdout(Stdio::piped())
-                                .spawn()?;
-                            let child = git.insert(child);
-                            pipe.insert((
-                                child.stdin.take().unwrap(),
-                                BufReader::new(child.stdout.take().unwrap()),
-                            ))
+                Ok(pipe.into_inner()?)
+            })
+        });
+        let mut sent = (|| {
+            let mut buffer = vec![0; TRANSFER_BUFFER];
+            for ((e, source), on_disk) in files.iter().zip(&skip) {
+                if *on_disk {
+                    continue;
+                }
+                match source {
+                    Source::Observer(bytes) => out.write_all(bytes)?,
+                    Source::File(path) => {
+                        let mut file = File::open(path)?.take(e.size);
+                        let mut total = 0;
+                        loop {
+                            let n = file.read(&mut buffer)?;
+                            if n == 0 {
+                                break;
+                            }
+                            out.write_all(&buffer[..n])?;
+                            total += n as u64;
                         }
-                    };
-                    writeln!(input, "{}", b.oid)?;
-                    let mut line = String::new();
-                    output.read_line(&mut line)?;
-                    let expected = format!("{} blob {}", b.oid, e.size);
-                    ensure!(line.trim_end() == expected, "Git blob header mismatch");
-                    ensure!(
-                        io::copy(&mut output.take(e.size), target)? == e.size,
-                        "short Git blob"
-                    );
-                    let mut end = [0];
-                    output.read_exact(&mut end)?;
-                    ensure!(end == [b'\n'], "missing Git blob delimiter");
-                    Ok(())
-                })?,
+                        ensure!(total == e.size, "short dependency file");
+                    }
+                    Source::Git(b) if selected.cache.shares(b) => {
+                        selected.cache.copy(b, &mut out, |target| {
+                            let git = match &mut single {
+                                Some(git) => git,
+                                None => single.insert(GitBlobs::open(repo)?),
+                            };
+                            git.request(b)?;
+                            git.read(b, target)
+                        })?
+                    }
+                    Source::Git(b) => stream
+                        .as_mut()
+                        .context("missing Git blob stream")?
+                        .read(b, &mut out)?,
+                }
+            }
+            out.flush()?;
+            Ok(())
+        })();
+        // A stopped reader can leave Git blocked on a full pipe, which in
+        // turn blocks the request writer. Kill before joining.
+        if sent.is_err() {
+            if let Some(git) = &mut stream {
+                let _ = git.child.kill();
             }
         }
-        Ok(())
-    })();
-    if let Some(mut git) = git {
-        if result.is_err() {
-            let _ = git.kill();
+        if let Some(writer) = writer {
+            let queued = writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("Git request writer panicked"))?;
+            match queued {
+                Ok(pipe) => stream.as_mut().unwrap().input = Some(pipe),
+                Err(e) if sent.is_ok() => {
+                    sent = Err(e).context("queueing Git blob requests");
+                }
+                Err(_) => {}
+            }
         }
-        let status = git.wait()?;
-        if result.is_ok() {
-            ensure!(status.success(), "git cat-file failed");
-        }
+        sent
+    });
+    for git in [stream, single].into_iter().flatten() {
+        git.release(repo, result.is_ok());
     }
     result
 }
 fn cache_read(p: &Path) -> Result<Option<Product>> {
+    let _timer = benchmark::span("cache_verify");
     // Check for absence once. A writer may atomically publish between
     // calls, in which case the post-lock lookup observes the new result.
     match p.symlink_metadata() {
@@ -731,6 +849,8 @@ struct Prepared {
     index: OnceLock<String>,
     content_only: Vec<String>,
     content_index: OnceLock<String>,
+    // A local result verified for this key moments ago, for one lookup.
+    ahead: Mutex<Option<Product>>,
 }
 impl Prepared {
     fn new(
@@ -769,6 +889,7 @@ impl Prepared {
             content_only: job.content_only.clone(),
             fixture: job.fixture.clone(),
             content_index: OnceLock::new(),
+            ahead: Mutex::new(None),
         })
     }
     fn strict_index(&self, inputs: &[&Blob]) -> Option<&str> {
@@ -792,16 +913,21 @@ impl Prepared {
         inputs: &[&Blob],
         dry: bool,
     ) -> Result<Option<(Product, &'static str, usize)>> {
+        let _timer = benchmark::span("lookup");
         let verify = |product: &Product| -> Result<()> {
             if let Some(contract) = &self.fixture {
                 contract.check(&product.path)?;
             }
             Ok(())
         };
-        if let Some(p) = cache_read(&self.path(state))? {
+        let local = match self.ahead.lock().unwrap().take() {
+            Some(verified) => Some(verified),
+            None => cache_read(&self.path(state))?,
+        };
+        if let Some(p) = local {
             verify(&p)?;
             if let Some(root) = shared.filter(|_| !dry) {
-                store::publish(state, root, &self.key)?
+                store::offer(root, &self.key, p.clone())?
             }
             // An opt-in can reuse the complete trace from a verified exact run.
             // Plans, unobserved products and shared imports cannot seed it.
@@ -1060,8 +1186,12 @@ impl Run<'_> {
         let reads = observation
             .map(|paths| trace::reads(selected.blobs, paths))
             .transpose()?;
-        let digest = wire::tree_digest(&output)?;
+        let digest = {
+            let _timer = benchmark::span("output_digest");
+            wire::tree_digest(&output)?
+        };
         let persisted = if job.cache {
+            let _timer = benchmark::span("output_store");
             store::deduplicate(self.state, &output)?;
             let install = tempfile::Builder::new()
                 .prefix(".publish-")
@@ -1095,6 +1225,7 @@ impl Run<'_> {
                 _ => {}
             }
             if let Some(shared) = self.options.shared {
+                let _timer = benchmark::span("shared_publish");
                 let staged = Product {
                     path: staged,
                     digest: digest.clone(),
@@ -1128,9 +1259,62 @@ impl Run<'_> {
         Ok(persisted)
     }
 
+    // The scheduler looks results up one at a time, and verifying a cached
+    // result hashes every byte of it. Hash the results of all ready jobs on
+    // up to `max` threads first. Anything but a verified local result is
+    // left for the ordinary lookup to find, report or reject.
+    fn verify_ahead<'p>(
+        &self,
+        pipeline: &'p Pipeline,
+        selected: &BTreeMap<Selectors<'p>, Inputs<'_>>,
+        done: &BTreeMap<String, Product>,
+        ready: Vec<&'p String>,
+        max: usize,
+    ) -> Vec<(&'p String, Prepared)> {
+        if ready.len() < 2 || max < 2 {
+            return Vec::new();
+        }
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let work = || {
+            let mut found = Vec::new();
+            while let Some(&name) =
+                ready.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+            {
+                let job = &pipeline.jobs[name];
+                let inputs = &selected[&job.selectors()];
+                let Ok(vm) = self.options.executor(job, self.vm) else {
+                    continue;
+                };
+                let Ok(item) = Prepared::new(name, job, vm, self.options.observer, inputs, done)
+                else {
+                    continue;
+                };
+                // A miss keeps its key, so the serial pass does not
+                // walk the selected inputs a second time.
+                if let Ok(Some(product)) = cache_read(&item.path(self.state)) {
+                    *item.ahead.lock().unwrap() = Some(product);
+                }
+                found.push((name, item));
+            }
+            found
+        };
+        thread::scope(|scope| {
+            let helpers: Vec<_> = (1..max.min(ready.len()))
+                .map(|_| scope.spawn(work))
+                .collect();
+            let mut found = work();
+            for helper in helpers {
+                found.extend(helper.join().unwrap_or_default());
+            }
+            found
+        })
+    }
+
     fn all(&self, pipeline: &Pipeline, max: usize) -> Result<BTreeMap<String, Product>> {
         let recorder = github::jobs::Recorder::begin(pipeline, &self.repo.commit)?;
+        let timer = benchmark::span("selections");
         let selected = self.repo.selections(pipeline)?;
+        drop(timer);
         let blobs = &blob_cache::Cache::new(
             pipeline
                 .jobs
@@ -1162,6 +1346,7 @@ impl Run<'_> {
             let mut capacity = workers::Capacity::new(self.options.pool);
             let mut failed = None;
             let mut blocked = BTreeMap::<&String, Prepared>::new();
+            let mut staged = BTreeMap::<&String, Prepared>::new();
             let mut launched = 0;
             let mut executor_calls = 0usize;
             let mut batches = 0usize;
@@ -1173,6 +1358,22 @@ impl Run<'_> {
             while !waiting.is_empty() || occupied > 0 {
                 // A competing run may own a key for minutes. Keep other
                 // ready jobs runnable, even with a single execution slot.
+                if failed.is_none() {
+                    let ready = waiting.iter().map(|&(_, n)| n).filter(|n| {
+                        let j = &pipeline.jobs[*n];
+                        j.cache
+                            && !blocked.contains_key(n)
+                            && !staged.contains_key(n)
+                            && j.needs.iter().all(|d| done.contains_key(d))
+                    });
+                    staged.extend(self.verify_ahead(
+                        pipeline,
+                        &selected,
+                        &done,
+                        ready.collect(),
+                        max,
+                    ));
+                }
                 let mut visited = BTreeSet::new();
                 while occupied < max && failed.is_none() {
                     let Some((choice @ (_, next), index)) =
@@ -1196,7 +1397,7 @@ impl Run<'_> {
                     let inputs = &selected[&job.selectors()];
                     let prior = blocked.remove(next);
                     let waited = prior.is_some();
-                    let item = match prior {
+                    let item = match prior.or_else(|| staged.remove(next)) {
                         Some(item) => item,
                         None => Prepared::new(
                             next,
@@ -1506,7 +1707,10 @@ impl Run<'_> {
                     summary["suites"] = serde_json::to_value(suites)?;
                 }
                 if let Some(mut out) = report_file {
+                    // Unbuffered, this costs a system call per JSON token.
+                    let mut out = io::BufWriter::new(&mut out);
                     serde_json::to_writer_pretty(&mut out, &summary)?;
+                    out.flush()?;
                 }
                 if let Some(output) = self.options.summary {
                     let _ = output.set(summary);
@@ -1858,6 +2062,7 @@ fn pipeline_cli(
         onboard::select(&mut cfg, &repo.path)?;
     }
     *stage = "pipeline";
+    let timer = benchmark::span("pipeline_config");
     let mut pipeline = match cfg.get("--pipeline") {
         Some(file) => Pipeline::from_file(file, &fs::read_to_string(file)?)?,
         None => repo.config()?,
@@ -1866,6 +2071,7 @@ fn pipeline_cli(
     if !suites.is_empty() {
         pipeline.validate()?;
     }
+    drop(timer);
     if let Some(name) = cfg.get("--batch-profile") {
         ensure!(
             matches!(action, "plan" | "run"),
@@ -2407,6 +2613,7 @@ cache = true
                     kind: "file".into(),
                 })
                 .collect(),
+            readers: Default::default(),
         }
     }
 
@@ -2641,6 +2848,7 @@ auto_inputs=true",
             path: root.to_owned(),
             commit: "unused".into(),
             tree: vec![],
+            readers: Default::default(),
         };
         let pipeline = Pipeline::parse(
             "[jobs.a]
@@ -2700,6 +2908,7 @@ cache=true",
             path: root.to_owned(),
             commit: "unused".into(),
             tree: vec![],
+            readers: Default::default(),
         };
         let pipeline = Pipeline::parse(
             "[jobs.a]
@@ -2739,6 +2948,7 @@ needs=['a']",
             path: root.to_owned(),
             commit: "unused".into(),
             tree: vec![],
+            readers: Default::default(),
         };
         let mut pipeline = Pipeline::parse(
             "[jobs.a]

@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io,
+    io::{self, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::Duration,
@@ -71,7 +71,7 @@ fn update(file: &Path, ms: u64) -> io::Result<()> {
         estimate_ms: prior.map_or(ms, |old| (old.estimate_ms * 3 + ms + 2) / 4),
     };
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    serde_json::to_writer(&mut tmp, &sample)?;
+    tmp.write_all(&serde_json::to_vec(&sample)?)?;
     tmp.persist(file)?;
     Ok(())
 }

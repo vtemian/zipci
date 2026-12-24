@@ -1,6 +1,6 @@
 # Benchmark a trusted pipeline
 
-See the [three-provider workload, methodology and measurements](matched.md) for a reproducible cold, incremental and warm comparison.
+See the [three-provider workload, methodology and measurements](matched.md) for a reproducible cold, incremental and warm comparison. To measure a change to ZipCI itself, [compare builds on one worker](lab.md).
 
 Run a five-step cache check on a [prepared KVM worker](snapshots.md). The bundled example uses Git on the host and BusyBox in the guest.
 
