@@ -1231,10 +1231,11 @@ fn unusable_trace_files_execute_without_panicking() -> Result<()> {
     Ok(())
 }
 
-/// The state directory is trusted: a trace is not bound to its result or signed.
-/// These assertions pin that boundary, so a future binding shows up as a change.
+/// A trace is bound to the artifact it observed, but the state directory is
+/// trusted and nothing signs the list of reads. These assertions pin that
+/// boundary, so a future change shows up here.
 #[test]
-fn tampered_traces_are_trusted_and_can_select_wrong_results() -> Result<()> {
+fn a_trace_borrowing_another_result_is_ignored_but_edited_reads_are_trusted() -> Result<()> {
     let rig = observing("reads=pkg/a", "")?;
     rig.expect(&["down", "o"])?;
     let other = rig.key("state", "down")?;
@@ -1245,9 +1246,11 @@ fn tampered_traces_are_trusted_and_can_select_wrong_results() -> Result<()> {
     borrowed["key"] = other.into();
     fs::write(&path, serde_json::to_vec(&borrowed)?)?;
     rig.edit("pkg/b", "BBBB")?;
+    // The record carries the digest of the artifact it observed, so a key
+    // that resolves to a different artifact is a miss.
     let result = rig.run()?;
-    assert_eq!(result.passed().status("o"), "hit");
-    assert_ne!(result.artifact("o"), rig.oracle()?["o/out"].0);
+    assert_eq!(result.passed().status("o"), "executed");
+    assert_eq!(result.artifacts, rig.oracle()?);
 
     let mut blind = valid.clone();
     blind["reads"] = serde_json::json!({});
@@ -1256,7 +1259,7 @@ fn tampered_traces_are_trusted_and_can_select_wrong_results() -> Result<()> {
     let result = rig.run()?;
     assert_eq!(result.passed().status("o"), "hit");
     assert_ne!(result.artifacts, rig.oracle()?);
-    assert_eq!(rig.count("o"), 1);
+    assert_eq!(rig.count("o"), 2);
     Ok(())
 }
 

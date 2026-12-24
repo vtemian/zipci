@@ -810,7 +810,14 @@ impl Prepared {
                     .index_base
                     .as_deref()
                     .context("missing observation index")?;
-                trace::seed_content(state, base, &self.content_only, &self.key, inputs)?;
+                trace::seed_content(
+                    state,
+                    base,
+                    &self.content_only,
+                    &self.key,
+                    &p.digest,
+                    inputs,
+                )?;
             }
             return Ok(Some((p, "local", inputs.len())));
         }
@@ -827,12 +834,17 @@ impl Prepared {
         }
         // Reuse lazy indices across lock retries. Always prefer a strict hit.
         let observed = |index: &str, source| -> Result<_> {
-            let Some((key, count)) = trace::lookup(state, index, inputs) else {
+            let Some((key, count, made)) = trace::lookup(state, index, inputs) else {
                 return Ok(None);
             };
             let Some(p) = cache_read(&state.join("objects").join(key))? else {
                 return Ok(None);
             };
+            // The key may now hold another worker's result for the same
+            // recipe. Only the artifact this trace observed can stand in.
+            if made.is_some_and(|digest| digest != p.digest) {
+                return Ok(None);
+            }
             verify(&p)?;
             Ok(Some((p, source, count)))
         };
@@ -1088,9 +1100,10 @@ impl Run<'_> {
                 if let Some((index, reads)) = observation {
                     let inputs = selected.blobs;
                     eprintln!("{n}: observed {} of {} files", reads.len(), inputs.len());
-                    trace::save(self.state, index, &item.key, reads)?;
+                    let made = &persisted.digest;
+                    trace::save(self.state, index, &item.key, made, reads)?;
                     if let Some(reviewed) = item.content_index.get() {
-                        trace::promote(self.state, index, reviewed, &item.key, inputs)?;
+                        trace::promote(self.state, index, reviewed, &item.key, made, inputs)?;
                     }
                 } else if job.auto_inputs {
                     eprintln!("{n}: incomplete observation, using exact key only");

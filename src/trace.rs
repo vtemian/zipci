@@ -84,6 +84,16 @@ pub fn command(raw: &str) -> String {
 struct Trace {
     key: String,
     reads: BTreeMap<String, String>,
+    // The artifact this execution produced. A key can later resolve to a
+    // result imported from another worker, which this trace never observed.
+    // Records written before this field existed carry no digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+}
+impl Trace {
+    fn observed(&self, key: &str, digest: &str) -> bool {
+        self.key == key && self.digest.as_deref().is_none_or(|d| d == digest)
+    }
 }
 
 pub fn index(base: &str, inputs: &[&Blob]) -> String {
@@ -150,9 +160,15 @@ fn matching_trace(state: &Path, index: &str, inputs: &[&Blob]) -> Option<Trace> 
     Some(record)
 }
 
-pub fn lookup(state: &Path, index: &str, inputs: &[&Blob]) -> Option<(String, usize)> {
+/// The key, the number of observed reads and the recorded artifact digest.
+/// The caller must compare that digest with the entry the key resolves to.
+pub fn lookup(
+    state: &Path,
+    index: &str,
+    inputs: &[&Blob],
+) -> Option<(String, usize, Option<String>)> {
     let record = matching_trace(state, index, inputs)?;
-    Some((record.key, record.reads.len()))
+    Some((record.key, record.reads.len(), record.digest))
 }
 
 /// Seed a newly enabled policy only from the trace for this verified exact
@@ -162,18 +178,24 @@ pub fn promote(
     strict: &str,
     relaxed: &str,
     verified_key: &str,
+    verified_digest: &str,
     inputs: &[&Blob],
 ) -> Result<bool> {
     if strict == relaxed {
         return Ok(false);
     }
-    let Some(record) = matching_trace(state, strict, inputs) else {
+    let Some(mut record) = matching_trace(state, strict, inputs) else {
         return Ok(false);
     };
-    if record.key != verified_key
-        || matching_trace(state, relaxed, inputs)
-            .is_some_and(|current| current.key == record.key && current.reads == record.reads)
-    {
+    if !record.observed(verified_key, verified_digest) {
+        return Ok(false);
+    }
+    record.digest = Some(verified_digest.to_owned());
+    if matching_trace(state, relaxed, inputs).is_some_and(|current| {
+        current.key == record.key
+            && current.reads == record.reads
+            && current.digest == record.digest
+    }) {
         return Ok(false);
     }
     write_trace(state, relaxed, &record)?;
@@ -188,8 +210,13 @@ pub fn seed_content(
     base: &str,
     selectors: &[String],
     key: &str,
+    digest: &str,
     inputs: &[&Blob],
 ) -> Result<()> {
+    let ready = |id: &str| {
+        lookup(state, id, inputs)
+            .is_some_and(|(k, _, d)| k == key && d.as_deref().is_some_and(|d| d == digest))
+    };
     let dir = state.join("observed-ready-v1");
     let hint = dir.join(base);
     let mut sha = Sha256::new_with_prefix(b"zipci:content-ready:v1");
@@ -205,14 +232,13 @@ pub fn seed_content(
             && bytes[32..].iter().all(u8::is_ascii_hexdigit)
         {
             let id = std::str::from_utf8(&bytes[32..])?;
-            if lookup(state, id, inputs).is_some_and(|(k, _)| k == key) {
+            if ready(id) {
                 return Ok(());
             }
         }
     }
     let reviewed = content_index(base, inputs, selectors);
-    let ready = lookup(state, &reviewed, inputs).is_some_and(|(k, _)| k == key);
-    if ready || promote(state, &index(base, inputs), &reviewed, key, inputs)? {
+    if ready(&reviewed) || promote(state, &index(base, inputs), &reviewed, key, digest, inputs)? {
         // Failure to store a hint only costs another scan on the next run.
         let _ = (|| -> Result<()> {
             use std::io::Write;
@@ -268,13 +294,14 @@ pub fn reads(inputs: &[&Blob], paths: Vec<String>) -> Result<Reads> {
     Ok(Reads(reads))
 }
 
-pub fn save(state: &Path, index: &str, key: &str, reads: Reads) -> Result<()> {
+pub fn save(state: &Path, index: &str, key: &str, digest: &str, reads: Reads) -> Result<()> {
     write_trace(
         state,
         index,
         &Trace {
             key: key.to_owned(),
             reads: reads.0,
+            digest: Some(digest.to_owned()),
         },
     )
 }
@@ -292,6 +319,7 @@ fn write_trace(state: &Path, index: &str, record: &Trace) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    const MADE: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     fn file(name: &str, oid: &str) -> Blob {
         Blob {
             entry: crate::wire::Entry {
@@ -310,14 +338,30 @@ mod tests {
         let mut b = file("b", "unused");
         let id = index("task", &[&a, &b]);
         let key = "f".repeat(64);
-        save(d.path(), &id, &key, reads(&[&a, &b], vec!["a".into()])?)?;
+        save(
+            d.path(),
+            &id,
+            &key,
+            MADE,
+            reads(&[&a, &b], vec!["a".into()])?,
+        )?;
         b.oid = "changed".into();
-        assert_eq!(lookup(d.path(), &id, &[&a, &b]), Some((key, 1)));
+        assert_eq!(
+            lookup(d.path(), &id, &[&a, &b]),
+            Some((key, 1, Some(MADE.into())))
+        );
         assert!(lookup(d.path(), &id, &[&file("a", "new"), &b]).is_none());
         assert_ne!(id, index("task", &[&a]));
         b.entry.size += 1;
         assert_ne!(id, index("task", &[&a, &b]));
         assert_ne!(id, index("other", &[&a, &b]));
+        // A record from before digests were stored still loads, without one.
+        let legacy = serde_json::json!({"key": "f".repeat(64), "reads": {"a": "first"}});
+        fs::write(path(d.path(), &id), legacy.to_string())?;
+        assert_eq!(
+            lookup(d.path(), &id, &[&a, &b]),
+            Some(("f".repeat(64), 1, None))
+        );
         fs::write(path(d.path(), &id), b"{")?;
         assert!(lookup(d.path(), &id, &[&a, &b]).is_none());
         Ok(())
@@ -370,17 +414,34 @@ mod tests {
         let strict = index("task", &inputs);
         let relaxed = content_index("task", &inputs, &[".".into()]);
         let key = "a".repeat(64);
-        let promote_once = || promote(root, &strict, &relaxed, &key, &inputs);
+        let promote_once = || promote(root, &strict, &relaxed, &key, MADE, &inputs);
         assert!(!promote_once()?);
         assert!(!path(root, &relaxed).exists());
         save(
             root,
             &strict,
             &key,
+            MADE,
             reads(&inputs, vec!["data/a.json".into()])?,
         )?;
-        assert!(!promote(root, &strict, &strict, &key, &inputs)?);
-        assert!(!promote(root, &strict, &relaxed, &"b".repeat(64), &inputs)?);
+        assert!(!promote(root, &strict, &strict, &key, MADE, &inputs)?);
+        assert!(!promote(
+            root,
+            &strict,
+            &relaxed,
+            &"b".repeat(64),
+            MADE,
+            &inputs
+        )?);
+        // Another artifact under the same key is not the observed execution.
+        assert!(!promote(
+            root,
+            &strict,
+            &relaxed,
+            &key,
+            &"2".repeat(64),
+            &inputs
+        )?);
         assert!(!path(root, &relaxed).exists());
         assert!(promote_once()?);
         let dest = path(root, &relaxed);
@@ -390,7 +451,10 @@ mod tests {
         fs::write(path(root, &strict), b"{")?;
         assert!(!promote_once()?);
         assert_eq!(inode, dest.metadata()?.ino());
-        assert_eq!(lookup(root, &relaxed, &inputs), Some((key, 1)));
+        assert_eq!(
+            lookup(root, &relaxed, &inputs),
+            Some((key, 1, Some(MADE.into())))
+        );
         Ok(())
     }
 
@@ -409,13 +473,14 @@ mod tests {
         let first = content_index(&base, &inputs, &one);
         let second = content_index(&base, &inputs, &both);
         let hint = root.join("observed-ready-v1").join(&base);
-        let seed = |selectors: &[String]| seed_content(root, &base, selectors, &key, &inputs);
+        let seed = |selectors: &[String]| seed_content(root, &base, selectors, &key, MADE, &inputs);
         seed(&one)?;
         assert!(!hint.exists());
         save(
             root,
             &strict,
             &key,
+            MADE,
             reads(&inputs, vec!["data/a.json".into()])?,
         )?;
         seed(&one)?;
@@ -447,17 +512,26 @@ mod tests {
         let paths = [".".into()];
         let relaxed = content_index("task", &[&a, &b], &paths);
         let key = "c".repeat(64);
-        save(root, &strict, &key, reads(&[&a, &b], vec!["read".into()])?)?;
-        assert!(promote(root, &strict, &relaxed, &key, &[&a, &b])?);
+        save(
+            root,
+            &strict,
+            &key,
+            MADE,
+            reads(&[&a, &b], vec!["read".into()])?,
+        )?;
+        assert!(promote(root, &strict, &relaxed, &key, MADE, &[&a, &b])?);
         b.entry.size += 10;
         b.oid = "after".into();
         assert_eq!(relaxed, content_index("task", &[&a, &b], &paths));
-        assert_eq!(lookup(root, &relaxed, &[&a, &b]), Some((key.clone(), 1)));
+        assert_eq!(
+            lookup(root, &relaxed, &[&a, &b]),
+            Some((key.clone(), 1, Some(MADE.into())))
+        );
         b.entry.size -= 10;
         a.oid = "changed".into();
         assert_eq!(strict, index("task", &[&a, &b]));
         assert!(lookup(root, &relaxed, &[&a, &b]).is_none());
-        assert!(!promote(root, &strict, &relaxed, &key, &[&a, &b])?);
+        assert!(!promote(root, &strict, &relaxed, &key, MADE, &[&a, &b])?);
         a.entry.size += 1;
         assert_eq!(relaxed, content_index("task", &[&a, &b], &paths));
         assert!(lookup(root, &relaxed, &[&a, &b]).is_none());
