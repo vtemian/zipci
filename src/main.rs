@@ -46,7 +46,7 @@ use std::{
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{self, Command, Stdio},
-    sync::{OnceLock, mpsc},
+    sync::{Mutex, OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -268,6 +268,8 @@ struct Repository {
     path: PathBuf,
     commit: String,
     tree: Vec<Blob>,
+    // Idle `git cat-file --batch` processes, each with no reply pending.
+    readers: Mutex<Vec<GitBlobs>>,
 }
 impl Repository {
     fn git(&self) -> Command {
@@ -284,6 +286,7 @@ impl Repository {
             path: path.canonicalize()?,
             commit: String::new(),
             tree: vec![],
+            readers: Default::default(),
         };
         let timer = benchmark::span("git_rev_parse");
         let r = repo
@@ -537,14 +540,19 @@ fn transfer_files<'a>(
     Ok(files)
 }
 
-// One `git cat-file --batch` serving a known sequence of blobs.
+// One `git cat-file --batch`. Git answers in request order and flushes
+// after every object, so a process that has answered everything it was
+// asked can serve the next job.
 struct GitBlobs {
     child: process::Child,
     input: Option<process::ChildStdin>,
     output: BufReader<process::ChildStdout>,
 }
 impl GitBlobs {
-    fn spawn(repo: &Repository) -> Result<Self> {
+    fn open(repo: &Repository) -> Result<Self> {
+        if let Some(idle) = repo.readers.lock().unwrap().pop() {
+            return Ok(idle);
+        }
         let mut child = repo
             .git()
             .args(["cat-file", "--batch"])
@@ -562,7 +570,7 @@ impl GitBlobs {
         writeln!(input, "{}", blob.oid)?;
         Ok(())
     }
-    // Git answers in request order. Check every header against the tree.
+    // Check every header against the tree.
     fn read(&mut self, blob: &Blob, target: &mut dyn Write) -> Result<()> {
         let mut line = String::new();
         (&mut self.output).take(256).read_line(&mut line)?;
@@ -584,14 +592,19 @@ impl GitBlobs {
         ensure!(end == [b'\n'], "missing Git blob delimiter");
         Ok(())
     }
-    fn finish(mut self, ok: bool) -> Result<()> {
-        drop(self.input.take());
-        if !ok {
-            let _ = self.child.kill();
+    // Keep a process only when every request was answered in full. After
+    // any failure its stream position is unknown, so it is killed.
+    fn release(self, repo: &Repository, answered: bool) {
+        if answered && self.input.is_some() && self.output.buffer().is_empty() {
+            repo.readers.lock().unwrap().push(self);
         }
-        let status = self.child.wait()?;
-        ensure!(!ok || status.success(), "git cat-file failed");
-        Ok(())
+    }
+}
+impl Drop for GitBlobs {
+    fn drop(&mut self) {
+        // Git may be blocked on a reply nobody will read.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -625,7 +638,7 @@ fn transfer(
     let mut stream = if queued.is_empty() {
         None
     } else {
-        Some(GitBlobs::spawn(repo)?)
+        Some(GitBlobs::open(repo)?)
     };
     let mut single = None;
     // Each small write would otherwise become its own vsock packet.
@@ -634,13 +647,13 @@ fn transfer(
     let result = thread::scope(|scope| {
         let writer = requests.map(|pipe| {
             let queued = &queued;
-            scope.spawn(move || -> io::Result<()> {
+            scope.spawn(move || -> io::Result<process::ChildStdin> {
                 let mut pipe = io::BufWriter::new(pipe);
                 for blob in queued {
                     pipe.write_all(blob.oid.as_bytes())?;
                     pipe.write_all(b"\n")?;
                 }
-                pipe.flush()
+                Ok(pipe.into_inner()?)
             })
         });
         let mut sent = (|| {
@@ -668,7 +681,7 @@ fn transfer(
                         selected.cache.copy(b, &mut out, |target| {
                             let git = match &mut single {
                                 Some(git) => git,
-                                None => single.insert(GitBlobs::spawn(repo)?),
+                                None => single.insert(GitBlobs::open(repo)?),
                             };
                             git.request(b)?;
                             git.read(b, target)
@@ -694,17 +707,18 @@ fn transfer(
             let queued = writer
                 .join()
                 .map_err(|_| anyhow::anyhow!("Git request writer panicked"))?;
-            if sent.is_ok() {
-                sent = queued.context("queueing Git blob requests");
+            match queued {
+                Ok(pipe) => stream.as_mut().unwrap().input = Some(pipe),
+                Err(e) if sent.is_ok() => {
+                    sent = Err(e).context("queueing Git blob requests");
+                }
+                Err(_) => {}
             }
         }
         sent
     });
     for git in [stream, single].into_iter().flatten() {
-        let closed = git.finish(result.is_ok());
-        if result.is_ok() {
-            closed?;
-        }
+        git.release(repo, result.is_ok());
     }
     result
 }
@@ -2521,6 +2535,7 @@ cache = true
                     kind: "file".into(),
                 })
                 .collect(),
+            readers: Default::default(),
         }
     }
 
@@ -2755,6 +2770,7 @@ auto_inputs=true",
             path: root.to_owned(),
             commit: "unused".into(),
             tree: vec![],
+            readers: Default::default(),
         };
         let pipeline = Pipeline::parse(
             "[jobs.a]
@@ -2814,6 +2830,7 @@ cache=true",
             path: root.to_owned(),
             commit: "unused".into(),
             tree: vec![],
+            readers: Default::default(),
         };
         let pipeline = Pipeline::parse(
             "[jobs.a]
@@ -2853,6 +2870,7 @@ needs=['a']",
             path: root.to_owned(),
             commit: "unused".into(),
             tree: vec![],
+            readers: Default::default(),
         };
         let mut pipeline = Pipeline::parse(
             "[jobs.a]

@@ -415,6 +415,7 @@ mod tests {
             path: "unused".into(),
             commit: "unused".into(),
             tree,
+            readers: Default::default(),
         }
     }
 
