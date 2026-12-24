@@ -142,6 +142,13 @@ fn install(root: &Path, key: &str, source: Product) -> Result<Product> {
     }
 }
 
+/// Publish a complete result that is not yet in local state. If another
+/// worker already holds different bytes for the key, nothing is installed.
+pub(crate) fn offer(shared: &Path, key: &str, staged: Product) -> Result<()> {
+    install(shared, key, staged)?;
+    Ok(())
+}
+
 pub(crate) fn publish(local: &Path, shared: &Path, key: &str) -> Result<()> {
     let source = peek(local, key)?.context("missing local cache result")?;
     install(shared, key, source)?;

@@ -810,7 +810,14 @@ impl Prepared {
                     .index_base
                     .as_deref()
                     .context("missing observation index")?;
-                trace::seed_content(state, base, &self.content_only, &self.key, inputs)?;
+                trace::seed_content(
+                    state,
+                    base,
+                    &self.content_only,
+                    &self.key,
+                    &p.digest,
+                    inputs,
+                )?;
             }
             return Ok(Some((p, "local", inputs.len())));
         }
@@ -827,12 +834,17 @@ impl Prepared {
         }
         // Reuse lazy indices across lock retries. Always prefer a strict hit.
         let observed = |index: &str, source| -> Result<_> {
-            let Some((key, count)) = trace::lookup(state, index, inputs) else {
+            let Some((key, count, made)) = trace::lookup(state, index, inputs) else {
                 return Ok(None);
             };
             let Some(p) = cache_read(&state.join("objects").join(key))? else {
                 return Ok(None);
             };
+            // The key may now hold another worker's result for the same
+            // recipe. Only the artifact this trace observed can stand in.
+            if made.is_some_and(|digest| digest != p.digest) {
+                return Ok(None);
+            }
             verify(&p)?;
             Ok(Some((p, source, count)))
         };
@@ -1044,14 +1056,53 @@ impl Run<'_> {
         if let Some(contract) = &job.fixture {
             contract.check(&output)?;
         }
+        // Validate the report before the result is visible anywhere.
+        let reads = observation
+            .map(|paths| trace::reads(selected.blobs, paths))
+            .transpose()?;
         let digest = wire::tree_digest(&output)?;
         let persisted = if job.cache {
             store::deduplicate(self.state, &output)?;
             let install = tempfile::Builder::new()
                 .prefix(".publish-")
                 .tempdir_in(self.state.join("objects"))?;
-            fs::rename(&output, install.path().join("outputs"))?;
+            let staged = install.path().join("outputs");
+            fs::rename(&output, &staged)?;
             fs::write(install.path().join("digest"), &digest)?;
+            // A forced retry can meet an entry an earlier run left under
+            // this key. Find a conflict before anyone else can import ours.
+            if let Some(other) = cache_read(&cache_dir)? {
+                ensure!(
+                    other.digest == digest,
+                    "concurrent result differs for one key; disable cache on nondeterministic jobs"
+                );
+            }
+            // Every step that can still fail the job runs while the result
+            // is staged. A trace for a key that never appears resolves to
+            // nothing, and one bound to this digest cannot match another.
+            match (item.index.get(), reads) {
+                (Some(index), Some(reads)) => {
+                    let inputs = selected.blobs;
+                    eprintln!("{n}: observed {} of {} files", reads.len(), inputs.len());
+                    trace::save(self.state, index, &item.key, &digest, reads)?;
+                    if let Some(reviewed) = item.content_index.get() {
+                        trace::promote(self.state, index, reviewed, &item.key, &digest, inputs)?;
+                    }
+                }
+                _ if job.auto_inputs => {
+                    eprintln!("{n}: incomplete observation, using exact key only");
+                }
+                _ => {}
+            }
+            if let Some(shared) = self.options.shared {
+                let staged = Product {
+                    path: staged,
+                    digest: digest.clone(),
+                };
+                store::offer(shared, &item.key, staged)?;
+            }
+            // The rename is the last step. A job reported as failed leaves
+            // no local entry for the next run to reuse.
             match fs::rename(install.path(), &cache_dir) {
                 Ok(()) => Product {
                     path: cache_dir.join("outputs"),
@@ -1072,21 +1123,6 @@ impl Run<'_> {
             fs::rename(output, &keep)?;
             Product { path: keep, digest }
         };
-        if job.cache {
-            if let Some(shared) = self.options.shared {
-                store::publish(self.state, shared, &item.key)?;
-            }
-            if let (Some(index), Some(paths)) = (item.index.get(), observation) {
-                let inputs = selected.blobs;
-                eprintln!("{n}: observed {} of {} files", paths.len(), inputs.len());
-                trace::save(self.state, index, &item.key, inputs, paths)?;
-                if let Some(reviewed) = item.content_index.get() {
-                    trace::promote(self.state, index, reviewed, &item.key, inputs)?;
-                }
-            } else if job.auto_inputs {
-                eprintln!("{n}: incomplete observation, using exact key only");
-            }
-        }
         history::record(self.state, n, duration);
         eprintln!("{n}: success in {:.3}s", duration.as_secs_f64());
         Ok(persisted)
