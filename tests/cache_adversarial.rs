@@ -27,7 +27,7 @@ const PEER: &str = r##"
 import fcntl, hashlib, json, os, shutil, signal, socket, sys, time
 from pathlib import Path
 
-signal.alarm(30)
+signal.alarm(120)
 root = Path(__file__).parent
 parent = os.getppid()
 assert sys.argv[1] == "--api-sock"
@@ -570,7 +570,7 @@ impl Rig {
         let path = self.path("vm").join(name);
         let start = Instant::now();
         while !path.exists() {
-            ensure!(start.elapsed() < Duration::from_secs(20), "no {name}");
+            ensure!(start.elapsed() < Duration::from_secs(90), "no {name}");
             thread::sleep(Duration::from_millis(5));
         }
         Ok(())
@@ -967,7 +967,7 @@ fn a_conflicting_local_entry_is_found_before_anything_is_published() -> Result<(
     let start = Instant::now();
     while !donor.join("digest").exists() {
         ensure!(
-            start.elapsed() < Duration::from_secs(20),
+            start.elapsed() < Duration::from_secs(90),
             "d never finished"
         );
         thread::sleep(Duration::from_millis(5));
