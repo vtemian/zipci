@@ -951,6 +951,41 @@ fn a_result_rejected_as_divergent_is_not_cached_locally() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_conflicting_local_entry_is_found_before_anything_is_published() -> Result<()> {
+    let rig = Rig::new()?;
+    rig.pipeline(&(job("k", "", &[], "") + &job("d", "", &[], "")))?;
+    fs::create_dir(rig.path("shared"))?;
+    let shared = Opts::default().arg("--shared-cache", rig.path("shared"));
+    rig.flag("hold.k", "")?;
+    let running = rig.spawn(&shared)?;
+    rig.wait_for("held.k")?;
+    // While the guest of `k` is still working, plant the complete result of
+    // `d` under the key of `k`, as an earlier divergent execution would.
+    let objects = rig.path("state/objects");
+    let donor = objects.join(rig.key("state", "d")?);
+    let start = Instant::now();
+    while !donor.join("digest").exists() {
+        ensure!(
+            start.elapsed() < Duration::from_secs(20),
+            "d never finished"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    let planted = objects.join(rig.key("state", "k")?);
+    fs::create_dir_all(planted.join("outputs"))?;
+    fs::copy(donor.join("outputs/out"), planted.join("outputs/out"))?;
+    fs::copy(donor.join("digest"), planted.join("digest"))?;
+    let published = rig.entries("shared");
+    fs::write(rig.path("vm/release"), "")?;
+    running
+        .finish()?
+        .rejected("concurrent result differs for one key");
+    // Only `d` is in the shared cache. No other worker can import `k`.
+    assert_eq!((published, rig.entries("shared")), (1, 1));
+    Ok(())
+}
+
 fn kill_midway(flag: &str) -> Result<()> {
     let rig = Rig::new()?;
     rig.pipeline(&job("k", "", &[], ""))?;

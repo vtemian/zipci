@@ -1069,6 +1069,14 @@ impl Run<'_> {
             let staged = install.path().join("outputs");
             fs::rename(&output, &staged)?;
             fs::write(install.path().join("digest"), &digest)?;
+            // A forced retry can meet an entry an earlier run left under
+            // this key. Find a conflict before anyone else can import ours.
+            if let Some(other) = cache_read(&cache_dir)? {
+                ensure!(
+                    other.digest == digest,
+                    "concurrent result differs for one key; disable cache on nondeterministic jobs"
+                );
+            }
             // Every step that can still fail the job runs while the result
             // is staged. A trace for a key that never appears resolves to
             // nothing, and one bound to this digest cannot match another.
