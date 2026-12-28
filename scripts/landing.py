@@ -14,6 +14,8 @@ ASSETS = (
     "examples/build-demo/pipeline.mjs",
     ".github/mark.svg",
     ".github/console.png",
+    "site/_headers",
+    "site/_redirects",
 )
 
 HEAD = """  <link rel="icon" href="/mark.svg" type="image/svg+xml">

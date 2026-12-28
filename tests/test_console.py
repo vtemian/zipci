@@ -60,7 +60,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             )
             mime = "text/html"
         self.send_response(200)
-        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'")
+        if site:
+            # The public site has one header rule covering all paths.
+            for line in (site / "_headers").read_text().splitlines()[1:]:
+                name, value = line.strip().split(": ", 1)
+                self.send_header(name, value)
+        else:
+            self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'")
         self.send_header("Content-Type", mime + ";charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -129,6 +135,7 @@ class Console(unittest.TestCase):
             self.assertEqual({file.name for file in site.iterdir()}, {
                 "index.html", "landing.css", "landing.js", "stack.svg",
                 "pipeline.mjs", "build.mjs", "mark.svg", "console.png",
+                "_headers", "_redirects",
             })
             page = (site / "index.html").read_text(encoding="utf-8")
             self.assertNotIn("signin", page)
