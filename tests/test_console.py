@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -28,8 +29,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return
         if path == "/fixture.js":
             self.server.fixture_requested.set()
-        if path == "/about":
-            body = (ROOT / "web/landing.html").read_bytes().replace(
+        site = self.server.site
+        if (site and path == "/") or (not site and path == "/about"):
+            page = site / "index.html" if site else ROOT / "web/landing.html"
+            body = page.read_bytes().replace(
                 b"</body>", b'<script type="module" src="/demo-test.js"></script></body>'
             )
             mime = "text/html"
@@ -39,8 +42,14 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.server.fixture_requested.set()
             file = {"/demo-test.js": "tests/landing.js",
                     "/build.mjs": "examples/build-demo/build.mjs", "/pipeline.mjs": "examples/build-demo/pipeline.mjs"}
-            body = (ROOT / file.get(path, "web" + path)).read_bytes()
+            if site and path != "/demo-test.js":
+                body = (site / path[1:]).read_bytes()
+            else:
+                body = (ROOT / file.get(path, "web" + path)).read_bytes()
             mime = {"/landing.css": "text/css", "/stack.svg": "image/svg+xml"}.get(path, "text/javascript")
+        elif site:
+            self.send_error(404)
+            return
         elif path in ("/app.css", "/app.js", "/fixture.js"):
             file = ROOT / ("tests/console.js" if path == "/fixture.js" else "web" + path)
             mime = "text/css" if path.endswith("css") else "text/javascript"
@@ -51,7 +60,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
             )
             mime = "text/html"
         self.send_response(200)
-        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'")
+        if site:
+            # The public site has one header rule covering all paths.
+            for line in (site / "_headers").read_text().splitlines()[1:]:
+                name, value = line.strip().split(": ", 1)
+                self.send_header(name, value)
+        else:
+            self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'")
         self.send_header("Content-Type", mime + ";charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -81,8 +96,9 @@ class Console(unittest.TestCase):
                 detail = errors.read(2048).decode(errors="replace")
                 self.fail(f"{CHROME} {reason} while {stage} for {path}\n{detail}")
 
-    def check_page(self, path, width=1100):
+    def check_page(self, path, width=1100, site=None):
         with tempfile.TemporaryDirectory() as profile, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            server.site = site
             server.done = threading.Event()
             server.fixture_requested = threading.Event()
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -111,6 +127,21 @@ class Console(unittest.TestCase):
 
     def test_landing(self):
         self.check_page("/about", 375)
+
+    def test_public_site(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            site = Path(tmp) / "public"
+            subprocess.run([sys.executable, ROOT / "scripts/landing.py", site], check=True)
+            self.assertEqual({file.name for file in site.iterdir()}, {
+                "index.html", "landing.css", "landing.js", "stack.svg",
+                "pipeline.mjs", "build.mjs", "mark.svg", "console.png",
+                "_headers", "_redirects",
+            })
+            page = (site / "index.html").read_text(encoding="utf-8")
+            self.assertNotIn("signin", page)
+            self.assertEqual(page.count('href="#get-started">Install ZipCI'), 2)
+            self.assertIn('rel="canonical" href="https://tryzipci.com/"', page)
+            self.check_page("/?utm_source=github", site=site)
 
     def test_history(self):
         self.check_page("/?test=history")
