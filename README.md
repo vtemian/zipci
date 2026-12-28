@@ -8,6 +8,7 @@
 </p>
 
 <p align="center">
+  <a href="https://tryzipci.com/">Live Demo</a> &middot;
   <a href="#getting-started">Getting Started</a> &middot;
   <a href="docs/pipelines.md">Pipelines</a> &middot;
   <a href="#run-ci-from-an-agent">Agent Setup</a> &middot;

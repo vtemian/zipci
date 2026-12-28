@@ -1,6 +1,6 @@
 # Build a static site
 
-The [interactive demo](https://ci.sisif.ai/about) runs these same four functions in your browser.
+The [interactive demo](https://tryzipci.com/) runs these same four functions in your browser.
 The HTML and CSS jobs read independent inputs. The test job checks their outputs.
 Only a passing build reaches the bundle job, which produces a standalone `index.html`.
 
