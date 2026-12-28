@@ -14,7 +14,7 @@ sudo apt-get update
 sudo apt-get install -y zipci
 ```
 
-If the PPA is still publishing, download the [amd64 worker package](https://github.com/vtemian/zipci/releases/download/v0.2.1/zipci_0.2.1_amd64.deb) and check it against [SHA256SUMS](https://github.com/vtemian/zipci/releases/download/v0.2.1/SHA256SUMS). From the download directory, install it with `sudo apt-get install ./zipci_0.2.1_amd64.deb`. Continue with [server setup](#server).
+If the PPA is still publishing, download the [amd64 worker package](https://github.com/vtemian/zipci/releases/download/v0.2.2/zipci_0.2.2_amd64.deb) and check it against [SHA256SUMS](https://github.com/vtemian/zipci/releases/download/v0.2.2/SHA256SUMS). From the download directory, install it with `sudo apt-get install ./zipci_0.2.2_amd64.deb`. Continue with [server setup](#server).
 
 ### Homebrew
 
@@ -26,9 +26,11 @@ brew install vtemian/tap/zipci
 
 [GitHub Releases](https://github.com/vtemian/zipci/releases) also offers standalone archives, static Linux packages and checksums.
 
-## Upgrade to 0.2.1
+## Upgrade to 0.2.2
 
-Upgrade both the client and worker. Use `brew update && brew upgrade vtemian/tap/zipci` with Homebrew or `sudo apt-get update && sudo apt-get install --only-upgrade zipci` with the PPA. Check that `zipci --version` prints `zipci 0.2.1` on both machines. Restart the shared service with the upgraded binary when its queue is idle.
+This release fixes two cases where a failed job could appear as a cache hit on retry. They involved invalid read markers with `auto_inputs` and conflicting outputs from concurrent writers to a shared cache.
+
+Upgrade both the client and worker. Use `brew update && brew upgrade vtemian/tap/zipci` with Homebrew or `sudo apt-get update && sudo apt-get install --only-upgrade zipci` with the PPA. Check that `zipci --version` prints `zipci 0.2.2` on both machines. Restart the shared service with the upgraded binary when its queue is idle.
 
 Check `zipci --help --json` for `run_control` and follow the [agent workflow](client-api.md#run-from-a-script). If you already installed the agent skill, review `zipci client skill` against your copy. The installer preserves local edits.
 
