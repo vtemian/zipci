@@ -23,6 +23,21 @@ function checkCleared() {
 
 try {
   if ($("h1").textContent !== "CI for coding agents.") throw Error("Missing agent headline");
+  function checkPhase(ran, median) {
+    const count = id => document.querySelectorAll('.wave use[href="#' + id + '"]').length;
+    if (!$(".wave").getBoundingClientRect().width) throw Error("Missing job diagram");
+    if (count("ran") !== ran || count("cached") !== 240 - ran ||
+        $(".readout output").textContent !== ran + " ran " + (240 - ran) + " cached " + median + " median") {
+      throw Error("Benchmark differs from the graph workload in docs/lab.md");
+    }
+  }
+  checkPhase(21, "279 ms");
+  for (const [phase, ran, median] of [
+    ["cold", 240, "1.998 s"], ["leaf", 1, "73.9 ms"], ["repeat", 0, "39 ms"], ["root", 21, "279 ms"],
+  ]) {
+    $('input[name="phase"][value="' + phase + '"]').click();
+    checkPhase(ran, median);
+  }
   await build(".run", "Passed Passed Passed Passed");
   checkPreview("Orbit");
   $(".expand").click();

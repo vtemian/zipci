@@ -201,3 +201,56 @@ for (const snippet of document.querySelectorAll(".snippet")) {
   bindCopy(button, snippet.querySelector("code"));
   snippet.append(button);
 }
+
+// The graph workload in scripts/perf-lab.py, rotated so column zero is near the center.
+// Each job uses the two inputs directly above it, so a root edit fans out by one per layer.
+function showBenchmark() {
+  const figure = document.querySelector("#benchmark");
+  const wave = figure.querySelector(".wave");
+  const controls = figure.querySelector("fieldset");
+  const motion = matchMedia("(prefers-reduced-motion: no-preference)");
+  const cells = [];
+  for (let layer = 0; layer < 6; layer++) {
+    for (let column = 0; column < 40; column++) {
+      const tile = document.createElementNS(wave.namespaceURI, "use");
+      const ridge = 54 * Math.cos((column + 0.72 * layer - 6) * 0.218);
+      const ripple = 13 * Math.sin(column * 0.54 + layer * 0.6);
+      tile.setAttribute("x", 154 + column * 28 - 22 * layer);
+      tile.setAttribute("y", Math.round(101 + layer * 21 - ridge + ripple));
+      wave.append(tile);
+      cells.push({tile, layer, column});
+      tile.onpointerenter = () => {
+        if (motion.matches && !tile.getAnimations().length) {
+          tile.animate({transform: ["none", "translateY(-13px)", "none"]}, {duration: 380, easing: "ease-out"});
+        }
+      };
+    }
+  }
+
+  // Median wall times for the 901136d build, five trials on one worker (docs/lab.md).
+  const times = {cold: "1.998 s", root: "279 ms", leaf: "73.9 ms", repeat: "39 ms"};
+  function draw() {
+    const phase = controls.querySelector(":checked").value;
+    for (const animation of wave.getAnimations({subtree: true})) animation.cancel();
+    let ran = 0;
+    for (const {tile, layer, column} of cells) {
+      const runs = phase === "cold" ||
+        (phase === "root" && column >= 22 - layer && column <= 22) ||
+        (phase === "leaf" && layer === 5 && column === 22);
+      if (runs) ran++;
+      tile.setAttribute("href", runs ? "#ran" : "#cached");
+      if (motion.matches) {
+        tile.animate({transform: ["translateY(12px)", "translateY(-6px)", "none"]},
+          {duration: 400, delay: column * 9 + layer * 22, easing: "ease-out", fill: "backwards"});
+      }
+    }
+    figure.querySelector(".ran").textContent = ran + " ran";
+    figure.querySelector(".cached").textContent = (cells.length - ran) + " cached";
+    figure.querySelector(".median").textContent = times[phase] + " median";
+  }
+  controls.onchange = draw;
+  figure.hidden = false;
+  draw();
+}
+
+showBenchmark();

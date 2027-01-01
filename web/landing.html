@@ -33,6 +33,36 @@
         </details>
       </div>
     </section>
+    <figure class="frame workload" id="benchmark" hidden>
+      <svg class="wave" aria-hidden="true" viewBox="22 -20 1256 355" preserveAspectRatio="none">
+        <defs>
+          <g id="cached">
+            <path fill="#fc5012" d="M0 0h24L5 18v35h-24V18Z"/>
+            <path fill="#cd3900" d="M24 0 5 18v35l19-18Z"/>
+            <path fill="#ff9461" d="M0 0h24L5 18h-24Z"/>
+          </g>
+          <g id="ran">
+            <path fill="#1d1d19" d="M0-45h24L5-27v80h-24v-80Z"/>
+            <path fill="#10100e" d="M24-45 5-27v80l19-18Z"/>
+            <path fill="#393934" d="M0-45h24L5-27h-24Z"/>
+            <path stroke="white" stroke-width="2" d="m-1-36 2 3 10-7"/>
+          </g>
+        </defs>
+      </svg>
+      <figcaption>
+        <fieldset>
+          <legend class="hidden">Change in a 240-job benchmark</legend>
+          <label><input class="hidden" name="phase" type="radio" value="cold">First run</label>
+          <label><input class="hidden" name="phase" type="radio" value="root" checked>Shared file<span> changed</span></label>
+          <label><input class="hidden" name="phase" type="radio" value="leaf">Single job<span> changed</span></label>
+          <label><input class="hidden" name="phase" type="radio" value="repeat">Run again</label>
+        </fieldset>
+        <div class="readout">
+          <output aria-atomic="true"><span class="ran"></span> <span class="cached"></span> <span class="median"></span></output>
+          <a href="https://github.com/vtemian/zipci/blob/main/docs/lab.md#measured-on-2026-12-24">240-job benchmark ↗</a>
+        </div>
+      </figcaption>
+    </figure>
     <section class="frame split playground" id="demo" hidden>
       <div>
         <h2>One more commit</h2>
