@@ -22,6 +22,7 @@ button { cursor: pointer; border: 0; background: none; color: inherit; font: inh
 nav, footer, .actions, .snippet { display: flex; align-items: center; }
 nav { height: 92px; gap: 34px; font-size: 15px; }
 nav a { font-weight: 500; }
+body:has(#demo[hidden]) nav [href="#demo"] { display: none; }
 .brand { color: var(--ink); font-size: 28px; letter-spacing: -.055em; font-weight: 730; }
 .brand svg { width: 32px; }
 nav .brand { margin-right: auto; }
@@ -64,7 +65,7 @@ h1 span { display: inline-block; }
   .workload figcaption { flex-direction: column; }
 }
 @media (max-width: 650px) {
-  .workload { width: 94%; margin-block: 35px 48px; }
+  .frame.workload { width: 94%; margin-block: 35px 48px; }
   .wave { height: 44vw; }
   .workload fieldset { gap: 0; }
   .workload label { font-size: clamp(12px, 3.3vw, 14px); padding: 11px 1.9vw; }

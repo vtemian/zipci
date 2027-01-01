@@ -88,13 +88,15 @@ try {
   let copied;
   Object.defineProperty(navigator, "clipboard", {value: {writeText: text => { copied = text; }}});
   const prompt = $("#prompt");
-  $("#copy-prompt").click();
+  const copyPrompt = $('button[aria-label="Copy setup prompt"]');
+  if (!copyPrompt.offsetWidth) throw Error("Agent setup unavailable");
+  copyPrompt.click();
   if (copied !== prompt.value || !copied.includes("zipci client onboard --dry-run --json") ||
       !copied.includes("zipci client skill")) throw Error("Missing agent setup steps");
   $(".actions summary").click();
   if (!prompt.offsetWidth) throw Error("Prompt cannot be previewed");
   prompt.value += " Use four slots.";
-  $("#copy-prompt").click();
+  copyPrompt.click();
   if (copied !== prompt.value) throw Error("Prompt edit was lost");
   $(".actions summary").click();
   $(".local .copy").click();
@@ -106,7 +108,7 @@ try {
   if (getSelection().toString() !== "zipci client onboard --host ci --verify") {
     throw Error("Expected the connection command to be selected for manual copying");
   }
-  $("#copy-prompt").click();
+  copyPrompt.click();
   await Promise.resolve();
   if (!prompt.offsetWidth || document.activeElement !== prompt ||
       prompt.selectionStart !== 0 || prompt.selectionEnd !== prompt.value.length) {
