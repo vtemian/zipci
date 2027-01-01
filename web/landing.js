@@ -184,20 +184,6 @@ machine.onpointermove = event => {
 };
 demo.hidden = false;
 
-// These single-job examples differ only in the command preserved by client import.
-const languages = document.querySelector(".languages");
-const conversion = document.querySelector(".conversion");
-function selectExample() {
-  const command = languages.querySelector(":checked").value;
-  for (const mark of conversion.querySelectorAll("mark")) mark.textContent = command;
-}
-languages.onchange = () => {
-  selectExample();
-  replay(conversion, "import");
-};
-selectExample();
-languages.hidden = false;
-
 const copyButton = document.querySelector("#copy-command");
 for (const snippet of document.querySelectorAll(".snippet")) {
   const command = snippet.querySelector("code");
