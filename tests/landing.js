@@ -22,6 +22,7 @@ function checkCleared() {
 }
 
 try {
+  if ($("h1").textContent !== "CI for coding agents.") throw Error("Missing agent headline");
   await build(".run", "Passed Passed Passed Passed");
   checkPreview("Orbit");
   $(".expand").click();
@@ -71,6 +72,16 @@ try {
   }
   let copied;
   Object.defineProperty(navigator, "clipboard", {value: {writeText: text => { copied = text; }}});
+  const prompt = $("#prompt");
+  $("#copy-prompt").click();
+  if (copied !== prompt.value || !copied.includes("zipci client onboard --dry-run --json") ||
+      !copied.includes("zipci client skill")) throw Error("Missing agent setup steps");
+  $(".actions summary").click();
+  if (!prompt.offsetWidth) throw Error("Prompt cannot be previewed");
+  prompt.value += " Use four slots.";
+  $("#copy-prompt").click();
+  if (copied !== prompt.value) throw Error("Prompt edit was lost");
+  $(".actions summary").click();
   $(".local .copy").click();
   if (copied !== "brew install vtemian/tap/zipci\nzipci client onboard --dry-run") throw Error("Wrong setup commands");
   navigator.clipboard.writeText = async () => { throw Error("Clipboard unavailable"); };
@@ -79,6 +90,12 @@ try {
   await Promise.resolve();
   if (getSelection().toString() !== "zipci client onboard --host ci --verify") {
     throw Error("Expected the connection command to be selected for manual copying");
+  }
+  $("#copy-prompt").click();
+  await Promise.resolve();
+  if (!prompt.offsetWidth || document.activeElement !== prompt ||
+      prompt.selectionStart !== 0 || prompt.selectionEnd !== prompt.value.length) {
+    throw Error("Expected the prompt to open and select for manual copying");
   }
   await fetch("/verdict", {method: "POST", body: "passed"});
 } catch (error) {

@@ -1,7 +1,6 @@
 import {createPipeline} from "/pipeline.mjs";
 
 const demo = document.querySelector(".playground");
-const launcher = demo.querySelector(".launcher");
 const build = demo.querySelector(".build");
 const run = demo.querySelector(".run");
 const toggle = demo.querySelector(".toggle");
@@ -33,7 +32,6 @@ function clearBuild() {
     target.contentDocument.body.replaceChildren();
     target.contentDocument.adoptedStyleSheets = [];
   }
-  delete launcher.dataset.run;
   for (const job of jobs) {
     delete job.dataset.state;
     delete job.dataset.log;
@@ -133,7 +131,6 @@ async function execute() {
   summary = "#" + ++number + " · " + (failure || `Build passed · ${hits}/4 cached`);
   if (!graph.querySelector('[aria-pressed="true"]')) result.textContent = summary;
   if (artifact) showPreview(artifact);
-  replay(launcher, failure ? "error" : hits === jobs.length ? "cached" : "fresh");
   build.setAttribute("aria-busy", "false");
   run.disabled = toggle.disabled = edit.disabled = reset.disabled = false;
 }
@@ -169,37 +166,38 @@ demo.onkeydown = event => {
   }
 };
 
-function replay(element, outcome) {
-  delete element.dataset.run;
-  // Flush the old animation so consecutive runs with the same result replay it.
-  void element.offsetWidth;
-  element.dataset.run = outcome;
-}
-
-const machine = demo.querySelector(".machine");
-machine.onpointermove = event => {
-  const box = machine.getBoundingClientRect();
-  const shift = (event.clientX - box.left) / box.width - 0.5;
-  machine.style.setProperty("--shift", shift * 42 + "px");
-};
 demo.hidden = false;
 
-const copyButton = document.querySelector("#copy-command");
-for (const snippet of document.querySelectorAll(".snippet")) {
-  const command = snippet.querySelector("code");
-  const button = copyButton.content.firstElementChild.cloneNode(true);
+function bindCopy(button, field) {
   const status = button.querySelector("span");
+  const label = status.textContent;
   let timer;
   button.onclick = async () => {
     try {
-      await navigator.clipboard.writeText(command.textContent);
+      await navigator.clipboard.writeText(field.value ?? field.textContent);
       status.textContent = "Copied";
     } catch {
-      window.getSelection().selectAllChildren(command);
+      if (field instanceof HTMLTextAreaElement) {
+        field.closest("details").open = true;
+        field.focus();
+        field.select();
+      } else {
+        window.getSelection().selectAllChildren(field);
+      }
       status.textContent = "Copy manually";
     }
     clearTimeout(timer);
-    timer = setTimeout(() => { status.textContent = ""; }, 1600);
+    timer = setTimeout(() => { status.textContent = label; }, 2000);
   };
+}
+
+const copyPrompt = document.querySelector("#copy-prompt");
+bindCopy(copyPrompt, document.querySelector("#prompt"));
+copyPrompt.hidden = false;
+
+const copyButton = document.querySelector("#copy-command");
+for (const snippet of document.querySelectorAll(".snippet")) {
+  const button = copyButton.content.firstElementChild.cloneNode(true);
+  bindCopy(button, snippet.querySelector("code"));
   snippet.append(button);
 }
