@@ -138,6 +138,8 @@ class Console(unittest.TestCase):
                 "_headers", "_redirects",
             })
             page = (site / "index.html").read_text(encoding="utf-8")
+            self.assertIn("<title>ZipCI · CI for coding agents</title>", page)
+            self.assertIn('property="og:title" content="ZipCI · CI for coding agents"', page)
             self.assertNotIn("signin", page)
             self.assertEqual(page.count('href="#get-started">Install ZipCI'), 2)
             self.assertIn('rel="canonical" href="https://tryzipci.com/"', page)

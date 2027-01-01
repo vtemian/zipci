@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ZipCI · Self-hosted continuous integration</title>
-  <meta name="description" content="Build and test trusted projects on your own hardware. ZipCI reuses passing results and runs independent jobs in parallel in Firecracker microVMs.">
+  <title>ZipCI · CI for coding agents</title>
+  <meta name="description" content="Your agent can install ZipCI and configure your pipeline. Run large test suites in parallel and reuse results across commits.">
   <script type="module" src="/landing.js"></script>
   <link rel="stylesheet" href="/landing.css">
 </head>
@@ -12,33 +12,64 @@
   <header>
     <nav class="frame" aria-label="Main">
       <a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 28 25"><path fill="#ff581e" stroke="none" d="M6 2h22l-4 5H2zm8 7h8l-9 7H5zM4 18h21l-4 5H0z"/></svg>ZipCI</a>
-      <a href="#github-actions">GitHub Actions</a>
-      <a href="https://github.com/vtemian/zipci#readme">Docs</a>
+      <a href="#demo">Build demo</a>
+      <a href="https://github.com/vtemian/zipci#readme">Docs ↗</a>
+      <a href="https://github.com/vtemian/zipci">GitHub ↗</a>
       <a class="button" href="/?signin=1">Open console <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
     </nav>
   </header>
   <main>
     <section class="frame hero">
-      <div>
-        <p class="eyebrow">Self-hosted CI</p>
-        <h1>Fast builds on<br>your hardware.</h1>
-        <p>ZipCI runs jobs in parallel and reuses passing results when inputs match.</p>
-        <div class="actions">
-          <a class="button" href="#get-started">Get started <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
-          <a href="https://github.com/vtemian/zipci">View on GitHub <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
-        </div>
+      <h1>CI for <span>coding agents.</span></h1>
+      <p>Your agent can install ZipCI and configure your pipeline.<br> Run large test suites in parallel and reuse results across commits.</p>
+      <div class="actions">
+        <button id="copy-prompt" class="button" aria-label="Copy setup prompt" hidden>
+          <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M5 16H4q-1 0-1-2V5q0-2 2-2h9q2 0 2 2v1"/></svg>
+          <span role="status">Copy setup prompt</span>
+        </button>
+        <details>
+          <summary>View prompt <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></summary>
+          <textarea aria-label="Setup prompt for your coding agent" id="prompt" rows="6">Install the ZipCI client for this repo using https://github.com/vtemian/zipci/blob/main/docs/install.md and read `zipci client skill`. Run `zipci client onboard --dry-run --json`. Show me how to split our tests into parallel jobs and which results we can safely cache. After I approve the plan, configure the pipeline and verify it with my worker. Ask me for the SSH alias before connecting. Keep existing CI checks in place.</textarea>
+        </details>
       </div>
-      <div class="playground" hidden>
-        <div class="launcher">
-          <svg class="machine" aria-hidden="true" viewBox="0 0 600 500">
-            <use href="/stack.svg#wires"/>
-            <path class="signals" d="M19 198H55L100 216H160L218 245M566 211H512L440 247"/>
-            <use href="/stack.svg#base"/>
-            <use href="/stack.svg#guides"/>
-            <use class="chip" href="/stack.svg#chip"/>
-            <use class="lid" href="/stack.svg#lid"/>
-          </svg>
+    </section>
+    <figure class="frame workload" id="benchmark" hidden>
+      <svg class="wave" aria-hidden="true" viewBox="22 -20 1256 355" preserveAspectRatio="none">
+        <defs>
+          <g id="cached">
+            <path fill="#fc5012" d="M0 0h24L5 18v35h-24V18Z"/>
+            <path fill="#cd3900" d="M24 0 5 18v35l19-18Z"/>
+            <path fill="#ff9461" d="M0 0h24L5 18h-24Z"/>
+          </g>
+          <g id="ran">
+            <path fill="#1d1d19" d="M0-45h24L5-27v80h-24v-80Z"/>
+            <path fill="#10100e" d="M24-45 5-27v80l19-18Z"/>
+            <path fill="#393934" d="M0-45h24L5-27h-24Z"/>
+            <path stroke="white" stroke-width="2" d="m-1-36 2 3 10-7"/>
+          </g>
+        </defs>
+      </svg>
+      <figcaption>
+        <fieldset>
+          <legend class="hidden">Change in a 240-job benchmark</legend>
+          <label><input class="hidden" name="phase" type="radio" value="cold">First run</label>
+          <label><input class="hidden" name="phase" type="radio" value="root" checked>Shared file<span> changed</span></label>
+          <label><input class="hidden" name="phase" type="radio" value="leaf">Single job<span> changed</span></label>
+          <label><input class="hidden" name="phase" type="radio" value="repeat">Run again</label>
+        </fieldset>
+        <div class="readout">
+          <output aria-atomic="true"><span class="ran"></span> <span class="cached"></span> <span class="median"></span></output>
+          <a href="https://github.com/vtemian/zipci/blob/main/docs/lab.md#measured-on-2026-12-24">240-job benchmark ↗</a>
         </div>
+      </figcaption>
+    </figure>
+    <section class="frame split playground" id="demo" hidden>
+      <div>
+        <h2>One more commit</h2>
+        <p>Your agent rewrites thousands of lines. The next commit changes one file. ZipCI reuses passing jobs when their inputs match.</p>
+        <a href="https://github.com/vtemian/zipci/blob/main/docs/caching.md">How caching works ↗</a>
+      </div>
+      <div>
         <div class="build" aria-label="Site build demo" role="group">
           <div class="build-head">
             <div class="branch">
@@ -102,83 +133,11 @@ All services are operational.</textarea>
           </div>
         </div>
       </div>
-      <noscript><img width="600" height="500" src="/stack.svg" alt=""></noscript>
     </section>
-    <div class="frame features">
-      <a href="https://github.com/vtemian/zipci/blob/main/docs/github-integration.md"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3v12m0 6a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm0 6c0 6-7 3-10 7"/></svg> GitHub triggers</a>
-      <a href="https://github.com/vtemian/zipci/blob/main/docs/caching.md"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg> Result caching</a>
-      <a href="https://github.com/vtemian/zipci/blob/main/docs/install.md#server"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 4h18v6H3zM3 14h18v6H3zM7 7h1m-1 10h1"/></svg> Firecracker microVMs</a>
-    </div>
-    <section id="github-actions">
-      <div class="frame">
-        <div class="import-head">
-          <div>
-            <h2>From GitHub Actions to ZipCI</h2>
-            <p>Preview a job locally without changing your workflow.</p>
-          </div>
-          <fieldset class="languages" hidden>
-            <legend class="hidden">Example workflow</legend>
-            <label><input class="hidden" name="example" type="radio" value="node --test" checked>Node.js</label>
-            <label><input class="hidden" name="example" type="radio" value="python3 -m unittest">Python</label>
-            <label><input class="hidden" name="example" type="radio" value="go test ./...">Go</label>
-          </fieldset>
-        </div>
-        <div class="conversion">
-          <div class="file">
-            <div><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="7" cy="7" r="5"/><path d="m6 5 3 2-3 2ZM7 12v4q0 2 2 2h4"/><circle cx="17" cy="18" r="4"/></svg>
-              GitHub Actions <code>.github/workflows/ci.yml</code></div>
-            <pre><code><b>on</b>: [push]
-<b>jobs</b>:
-  <b>test</b>:
-    <b>runs-on</b>: ubuntu-latest
-    <b>steps</b>:
-      - <b>uses</b>: actions/checkout@v4
-      - <b>run</b>: <mark>node --test</mark></code></pre>
-          </div>
-          <span class="convert-arrow" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></span>
-          <div class="file">
-            <div><svg aria-hidden="true" viewBox="0 0 28 25"><path fill="#ff581e" stroke="none" d="M6 2h22l-4 5H2zm8 7h8l-9 7H5zM4 18h21l-4 5H0z"/></svg>
-              ZipCI <code>zipci.toml</code></div>
-            <pre aria-live="polite" aria-atomic="true"><code><b>[jobs.test]</b>
-command = "env bash -ec '<mark>node --test</mark>'"
-inputs = ["."]
-needs = []
-cache = <b>false</b>
-timeout_secs = <b>21600</b></code></pre>
-          </div>
-        </div>
-        <div class="import-foot">
-          <div class="snippet"><code>zipci client import .github/workflows/ci.yml</code></div>
-          <a href="https://github.com/vtemian/zipci/blob/main/docs/github.md#conversion-rules">Supported workflows <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
-        </div>
-      </div>
-    </section>
-    <details class="frame timings" id="benchmark">
-      <summary>
-        <span><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="14" r="8"/><path d="M10 2h4m-2 0v4m0 8 3-3m3-3 2-2"/></svg>Two Python suites on ZipCI</span>
-        <span class="elapsed">First run <strong>2.09 s</strong>
-          <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg>
-          Both cached <strong>9.2 ms</strong>
-        </span>
-        <span>Compare runs <svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></span>
-      </summary>
-      <table aria-label="Median run times for two Python suites">
-        <thead><tr><th scope="col">Run</th><th scope="col">ZipCI CLI</th><th scope="col">GitHub Actions</th></tr></thead>
-        <tbody>
-          <tr><th scope="row">First run</th><td>2.09 s</td><td>18 s</td></tr>
-          <tr><th scope="row">One suite changed</th><td>1.50 s</td><td>14 s</td></tr>
-          <tr><th scope="row">Both cached</th><td>9.2 ms</td><td>14 s</td></tr>
-        </tbody>
-      </table>
-      <p>Medians of three trials on different hardware. ZipCI timed the local CLI on a prepared worker, excluding setup and fetch.
-        GitHub Actions included queueing, checkout, caching and artifact upload.
-        <a href="https://github.com/vtemian/zipci/blob/main/docs/matched.md">View trial data <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
-      </p>
-    </details>
     <section class="frame split" id="get-started">
       <div>
-        <h2>Try it in your repo</h2>
-        <p>Preview your pipeline offline. To run builds, connect an x86-64 Ubuntu worker with KVM.</p>
+        <h2>Self-host ZipCI</h2>
+        <p>Preview a trusted repo offline. To run builds, connect your own x86-64 Ubuntu worker with KVM.</p>
         <a href="https://github.com/vtemian/zipci/blob/main/docs/install.md">Installation guide <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
       </div>
       <div class="terminal">
