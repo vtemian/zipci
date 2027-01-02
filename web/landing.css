@@ -49,6 +49,7 @@ h1 span { display: inline-block; }
 .hero:has(+ .workload:not([hidden])) { padding-bottom: 0; }
 .workload { margin-block: 18px 62px; }
 .wave { display: block; width: 100%; height: auto; overflow: visible; stroke: #291b10; stroke-width: 1.2; }
+.wave :not(.executed) > use[href="#ran"] { pointer-events: none; }
 .wave use[href="#ran"] { opacity: 0; transform-box: fill-box; transform-origin: center bottom; transform: scaleY(.54); }
 .wave .executed use[href="#ran"] { opacity: 1; transform: none; }
 .workload figcaption, .workload fieldset, .readout, .readout output { display: flex; align-items: center; }

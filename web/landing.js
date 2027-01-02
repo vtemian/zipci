@@ -238,13 +238,21 @@ function showBenchmark() {
       }
       strip.append(tile);
       cells.push({tile, layer, column});
-      tile.onpointermove = () => {
-        if (motion.matches && !tile.getAnimations().length) {
-          tile.animate({translate: ["none", "0 -14px", "none"]}, {duration: 380, easing: "ease-out"});
-        }
-      };
     }
   }
+
+  // Follow the pointer, not the columns moving under a stationary cursor.
+  let hovered;
+  wave.onpointerleave = () => { hovered = null; };
+  wave.onpointermove = event => {
+    if (!motion.matches) return;
+    const tile = event.target.closest(".wave > g > g");
+    if (tile === hovered) return;
+    hovered = tile;
+    if (tile && !tile.getAnimations().length) {
+      tile.animate({translate: ["none", "0 -14px", "none"]}, {duration: 380, easing: "ease-out"});
+    }
+  };
 
   // Median wall times for the 901136d build, five trials on one worker (docs/lab.md).
   const times = {cold: "1.998 s", root: "279 ms", leaf: "73.9 ms", repeat: "39 ms"};

@@ -33,7 +33,18 @@ try {
   }
   checkPhase(21, "279 ms");
   const playback = $(".playback");
+  const tile = $(".wave > g > g");
+  const move = () => tile.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
+  move();
   if (matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+    const [lift] = tile.getAnimations();
+    if (!lift) throw Error("Missing tile lift");
+    lift.cancel();
+    move();
+    if (tile.getAnimations().length) throw Error("Movement inside one tile repeated its lift");
+    $(".wave").dispatchEvent(new PointerEvent("pointerleave"));
+    move();
+    if (!tile.getAnimations().length) throw Error("Returning to the tile did not lift it");
     if (playback.hidden || $(".readout output").getAttribute("aria-live") !== "off") throw Error("Missing playback controls");
     // Let the viewport observer start playback, then skip to the next tick.
     const deadline = performance.now() + 1500;
@@ -52,7 +63,7 @@ try {
     if (playback.ariaLabel !== "Pause benchmark") throw Error("Resume failed");
     $('input[value="leaf"]').click();
     if (playback.ariaLabel !== "Play benchmark") throw Error("Reselecting a run did not stop playback");
-  } else if (!playback.hidden || $("#benchmark").classList.contains("playing")) {
+  } else if (tile.getAnimations().length || !playback.hidden || $("#benchmark").classList.contains("playing")) {
     throw Error("Unexpected playback with reduced motion");
   }
   for (const [phase, ran, median] of [
