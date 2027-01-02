@@ -94,10 +94,11 @@ try {
   if (!at(35, 5).matches(".downstream") || at(34, 5).matches(".downstream")) {
     throw Error("Dependencies did not wrap across the edge of the graph");
   }
-  // Skip ahead, then replay from the beginning. Only visited steps get checks.
+  // Skip ahead, restart, then rewind a finished sequence and skip just the test edit.
   for (const [phase, ran, completed] of [
     ["repeat", 0, "cold repeat"], ["cold", 240, "cold"], ["root", 21, "cold root"],
     ["leaf", 1, "cold root leaf"], ["repeat", 0, "cold root leaf repeat"],
+    ["root", 21, "cold root"], ["repeat", 0, "cold root repeat"],
   ]) {
     const button = action(phase);
     button.click();
@@ -168,8 +169,8 @@ try {
       move(at(22, 5));
       checkTip("Test views", "Ran", "test_views.py changed", "reads the changed file");
       checkPath(20, 0);
-    } else if (phase === "repeat" && completed.includes("leaf")) {
-      checkTip("Test views", "Cached", "", "No changes");
+    } else if (phase === "repeat") {
+      checkTip(completed.includes("leaf") ? "Test views" : "Build payments", "Cached", "", "No changes");
     }
     if (Boolean($(".changed-file").offsetWidth) !== (phase === "root")) throw Error("Wrong shared-file marker");
   }
