@@ -68,6 +68,18 @@ h1 span { display: inline-block; }
 .wave .executed use[href="#ran"] { opacity: 1; pointer-events: auto; transform: none; }
 .wave .running use[href="#ran"] { opacity: 1; pointer-events: auto; transform: translateY(-30px); --cap: #fff; --tick: none; --dial: #191916; }
 .wave .inspected:not(.running) { --top: #fff; --cap: #fff; --tick: #191916; stroke-width: 2; }
+/* A short cached input can disappear behind the job that used it. Bring its
+   orange face level with the checks while inspecting a rerun. */
+.wave:has(:is(.inspected, .downstream):is(.executed, .queued))
+  :is(.inspected, .upstream):not(.executed, .queued) use[href="#ran"] {
+  opacity: 1; transform: none; pointer-events: auto;
+  --front: #fc5012; --side: #cd3900; --cap: var(--top, #ff9461); --tick: none; }
+/* Keep the overlapping faces opaque, even when the rest of the graph fades. */
+.wave:has(.inspected) > g > g:not(.inspected, .upstream, .downstream) {
+  stroke: #d6d3c9; --front: #eceae1; --side: #e2e0d7;
+  --top: #f7f5ef; --cap: #f2f0e9; --tick: #c1beb4; }
+.wave:has(.inspected) .running:not(.inspected, .upstream, .downstream) use[href="#ran"] { --cap: #f2f0e9; --dial: #c1beb4; }
+.workload:has(.inspected) .changed-file, .workload:has(.inspected)::after { visibility: hidden; }
 .job-tip {
   position: absolute; z-index: 2; top: 0; left: 0; pointer-events: none;
   width: min(258px, 100%); padding: 13px 15px; border-radius: 10px;
@@ -92,6 +104,7 @@ h1 span { display: inline-block; }
 @media (prefers-reduced-motion: no-preference) {
   .wave > g { animation: swell 4s ease-in-out; }
   .workload:has(.paused) .wave > g { animation-play-state: paused; }
+  .wave path { transition: fill .13s ease-out, stroke .13s ease-out; }
   .wave use[href="#ran"] { transition: transform .18s ease-out, opacity .15s; }
   .wave .running use[href="#ran"] { transition: none; }
   [data-phase="repeat"] .wave use[href="#ran"] { transition-delay: var(--sweep); }

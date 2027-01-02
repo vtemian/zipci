@@ -217,12 +217,25 @@ function inspectJobs(figure, layers, motion) {
   layers.forEach((row, layer) => row.forEach((tile, column) => {
     const module = modules[(column + row.length - 22) % row.length];
     const parents = layer ? [layers[layer - 1][column], layers[layer - 1][(column + 1) % row.length]] : [];
-    jobs.set(tile, {name: stages[layer] + " " + module, parents, layer, column});
+    jobs.set(tile, {name: stages[layer] + " " + module, parents, children: [], layer, column});
+    for (const parent of parents) jobs.get(parent).children.push(tile);
   }));
 
   const wave = figure.querySelector(".wave");
   const tip = figure.querySelector(".job-tip");
+  const related = new Set();
   let selected, frame, lastPhase, lastResult;
+
+  // Follow one direction at a time. Turning around at a shared input would
+  // bring unrelated sibling jobs into the path.
+  function trace(tile, direction) {
+    for (const next of jobs.get(tile)[direction]) {
+      if (related.has(next)) continue;
+      related.add(next);
+      next.classList.add(direction === "parents" ? "upstream" : "downstream");
+      trace(next, direction);
+    }
+  }
 
   function describe() {
     if (!selected) return;
@@ -230,7 +243,7 @@ function inspectJobs(figure, layers, motion) {
     const phase = figure.dataset.phase;
     const result = selected.matches(".running") ? "Running" : selected.matches(".queued") ? "Queued"
       : selected.matches(".executed") ? "Ran" : phase ? "Cached" : "Ready";
-    if (phase === lastPhase && result === lastResult) return;
+    if (phase === lastPhase && result === lastResult) return position();
     lastPhase = phase;
     lastResult = result;
     const file = {root: "views.py", leaf: "test_views.py"}[phase];
@@ -252,19 +265,29 @@ function inspectJobs(figure, layers, motion) {
     position();
   }
 
-  // The visible face moves as the wave settles and jobs rise. Track just the
-  // inspected block and keep the pointer aligned even at the edges of the graph.
+  // Inputs climb to the right. Tuck the tooltip to the left when possible,
+  // then clear any highlighted blocks still underneath it on narrow screens.
   function position() {
     if (!selected) return;
     cancelAnimationFrame(frame);
-    const face = selected.matches(".running, .executed") ? selected.lastElementChild : selected.firstElementChild;
+    const raised = selected.lastElementChild;
+    const face = getComputedStyle(raised).pointerEvents === "none" ? selected.firstElementChild : raised;
     const box = face.getBoundingClientRect();
     if (box.bottom < 0 || box.top >= innerHeight) return select(null);
     const bounds = figure.getBoundingClientRect();
     const center = box.left + box.width / 2 - bounds.left;
-    const left = Math.max(0, Math.min(center - tip.offsetWidth / 2, bounds.width - tip.offsetWidth));
-    const below = box.top < tip.offsetHeight + 18;
-    const top = (below ? Math.max(box.top + 26, 8) : box.top - tip.offsetHeight - 10) - bounds.top;
+    const width = tip.offsetWidth;
+    const height = tip.offsetHeight;
+    const left = Math.max(0, Math.min(center + 16, bounds.width) - width);
+    let above = box.top, under = box.bottom;
+    for (const tile of related) {
+      const rect = tile.getBoundingClientRect();
+      if (rect.left > bounds.left + left + width || rect.right < bounds.left + left) continue;
+      above = Math.min(above, rect.top);
+      under = Math.max(under, rect.bottom);
+    }
+    const below = above < height + 18 && innerHeight - under > above;
+    const top = Math.max(8, Math.min(below ? under + 10 : above - height - 10, innerHeight - height - 8)) - bounds.top;
     tip.classList.toggle("below", below);
     tip.style.setProperty("--anchor", (center - left) + "px");
     tip.style.transform = "translate(" + left + "px," + top + "px)";
@@ -277,6 +300,8 @@ function inspectJobs(figure, layers, motion) {
     if (selected === tile) return;
     cancelAnimationFrame(frame);
     selected?.classList.remove("inspected");
+    for (const job of related) job.classList.remove("upstream", "downstream");
+    related.clear();
     selected = tile;
     lastResult = null;
     tip.hidden = !tile;
@@ -286,6 +311,8 @@ function inspectJobs(figure, layers, motion) {
     }
     wave.setAttribute("aria-describedby", tip.id);
     tile.classList.add("inspected");
+    trace(tile, "parents");
+    trace(tile, "children");
     if (motion.matches && !tile.getAnimations().length) {
       tile.animate({translate: ["none", "0 -14px", "none"]}, {duration: 380, easing: "ease-out"});
     }
