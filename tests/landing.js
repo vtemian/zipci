@@ -80,6 +80,7 @@ try {
     }
     if ($(".wave .running, .wave .queued, #benchmark[aria-busy=true]")) throw Error("Run stayed busy");
     checkPhase(ran, median);
+    if (Boolean($(".changed-file").offsetWidth) !== (phase === "root")) throw Error("Wrong shared-file marker");
     if (!action(next).classList.contains("next") || action(phase).ariaCurrent !== "step") {
       throw Error("Wrong next run after " + phase);
     }
