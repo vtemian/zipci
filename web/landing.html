@@ -12,7 +12,7 @@
   <header>
     <nav class="frame" aria-label="Main">
       <a class="brand" href="#top"><svg aria-hidden="true" viewBox="0 0 28 25"><path fill="#ff581e" stroke="none" d="M6 2h22l-4 5H2zm8 7h8l-9 7H5zM4 18h21l-4 5H0z"/></svg>ZipCI</a>
-      <a href="#demo">Build demo</a>
+      <button aria-controls="demo" aria-haspopup="dialog" hidden>Build demo</button>
       <a href="https://github.com/vtemian/zipci#readme">Docs ↗</a>
       <a href="https://github.com/vtemian/zipci">GitHub ↗</a>
       <a class="button" href="/?signin=1">Open console <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 12h16m-7-7 7 7-7 7"/></svg></a>
@@ -66,17 +66,10 @@
         </ol>
       </figcaption>
     </figure>
-    <section class="frame split playground" id="demo" hidden>
-      <div>
-        <h2>What runs again?</h2>
-        <p>Change the CSS and the HTML build stays cached.</p>
-        <a href="https://github.com/vtemian/zipci/blob/main/docs/caching.md">How caching works ↗</a>
-      </div>
-      <div>
-        <div class="build" aria-label="Site build demo" role="group">
+    <dialog class="playground" id="demo" aria-label="Build demo" closedby="any">
+        <div class="build">
           <div class="build-head">
             <div class="branch">
-              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M6 3v12m0 6a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM18 3a3 3 0 1 0 0 6 3 3 0 1 0 0-6Zm0 6c0 6-7 3-10 7"/></svg> main
               <a href="https://github.com/vtemian/zipci/blob/main/examples/build-demo/zipci.toml">zipci.toml <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
             </div>
             <button class="expand" aria-label="Expand preview of index.html" aria-haspopup="dialog" title="Expand preview">
@@ -84,6 +77,7 @@
             </button>
             <button class="edit-source" aria-expanded="false" aria-controls="source"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m8 6-6 6 6 6m8-12 6 6-6 6m-2-14-4 16"/></svg><span>Edit source</span></button>
             <button class="reset" title="Reset build" aria-label="Reset build"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 11a9 9 0 0 1 16-5l2 3m-6 0h6V3m0 10A9 9 0 0 1 5 18l-2-3m6 0H3v6"/></svg></button>
+            <button class="dismiss" aria-label="Close demo"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button>
           </div>
           <div id="source" hidden>
             <button aria-pressed="true" aria-controls="markdown">index.md</button>
@@ -135,8 +129,7 @@ All services are operational.</textarea>
             <button class="view" aria-controls="preview" aria-expanded="false" hidden>Preview</button>
           </div>
         </div>
-      </div>
-    </section>
+    </dialog>
     <section class="frame split" id="get-started">
       <div>
         <h2>Self-host ZipCI</h2>

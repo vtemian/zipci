@@ -166,7 +166,7 @@ demo.onkeydown = event => {
   }
 };
 
-demo.hidden = false;
+demo.querySelector(".dismiss").onclick = () => demo.close();
 
 function bindCopy(button, field) {
   const status = button.querySelector("span");
@@ -204,7 +204,7 @@ for (const snippet of document.querySelectorAll(".snippet")) {
 
 // Give the synthetic graph a Python project’s filenames and job names. As in
 // perf-lab.py, each job reads its file and the two parents in the preceding layer.
-function inspectJobs(figure, layers, motion) {
+function inspectJobs(figure, layers, motion, onInspect) {
   const modules = [
     "views", "models", "admin", "auth", "sessions", "tokens", "users", "groups",
     "roles", "permissions", "search", "tags", "posts", "comments", "media", "uploads",
@@ -302,9 +302,11 @@ function inspectJobs(figure, layers, motion) {
     selected?.classList.remove("inspected");
     for (const job of related) job.classList.remove("upstream", "downstream");
     related.clear();
+    const changed = Boolean(selected) !== Boolean(tile);
     selected = tile;
     lastResult = null;
     tip.hidden = !tile;
+    if (changed) onInspect(Boolean(tile));
     if (!tile) {
       wave.removeAttribute("aria-describedby");
       return;
@@ -393,7 +395,27 @@ function showBenchmark() {
     }
   }
 
-  const refreshInspector = inspectJobs(figure, layers, motion);
+  let visibleRatio = 0, inspecting = false, paused = false;
+  let clock, frame, tick;
+  const refreshInspector = inspectJobs(figure, layers, motion, active => {
+    inspecting = active;
+    syncPlayback();
+  });
+
+  // Keep a deliberate pause independent of temporary holds. Both the run
+  // and the gap between steps resume at the same instant they stopped.
+  function syncPlayback() {
+    const hold = paused || inspecting || demo.open || document.hidden || visibleRatio < 0.001;
+    figure.classList.toggle("held", hold);
+    if (!clock || clock.playState === "finished") return;
+    if (hold) {
+      clock.pause();
+      cancelAnimationFrame(frame);
+    } else if (clock.playState === "paused") {
+      clock.play();
+      tick?.();
+    }
+  }
 
   // The measured graph uses four slots. Spread the cold run across four
   // fronts and finish each layer before starting jobs that depend on it.
@@ -415,10 +437,11 @@ function showBenchmark() {
 
   const durations = {cold: 4500, root: 2600, leaf: 1000, repeat: 750};
 
-  function runPhase(button) {
-    observer.disconnect();
-    document.removeEventListener("visibilitychange", startFirstRun);
-    let clock, frame;
+  function runPhase(button, autoplay = button === actions[0]) {
+    // Choosing a step during the gap takes control from the automatic replay.
+    clock?.cancel();
+    clock = null;
+    paused = false;
     const phase = button.value;
     const queue = batches(phase);
     figure.dataset.phase = phase;
@@ -451,59 +474,84 @@ function showBenchmark() {
 
     function finish() {
       cancelAnimationFrame(frame);
+      tick = null;
       clock?.cancel();
-      motion.onchange = null;
+      clock = null;
+      paused = false;
       advance(queue.length);
       button.onclick = () => runPhase(button);
       button.removeAttribute("aria-label");
       button.classList.remove("active", "paused");
       button.classList.add("complete");
       for (const action of actions) action.disabled = false;
+      const next = actions[actions.indexOf(button) + 1];
+      if (next && autoplay && motion.matches) {
+        const delay = figure.animate([], 1500);
+        clock = delay;
+        delay.onfinish = () => {
+          if (clock === delay && motion.matches) runPhase(next, true);
+        };
+      }
+      syncPlayback();
     }
     if (!motion.matches) return finish();
 
     const duration = durations[phase];
     button.classList.add("active");
     clock = button.animate({"--progress": ["0%", "100%"]}, {duration, fill: "forwards"});
-    function tick() {
+    tick = () => {
       if (clock.playState === "finished") return;
       const target = Math.floor(clock.currentTime / duration * queue.length);
       if (step !== target) advance(target);
       frame = requestAnimationFrame(tick);
-    }
+    };
     clock.onfinish = finish;
-    motion.onchange = () => { if (!motion.matches) clock.finish(); };
     button.setAttribute("aria-label", "Pause " + button.textContent);
     button.onclick = () => {
       if (clock.playState === "finished") return;
-      const pause = clock.playState !== "paused";
-      if (pause) {
-        clock.pause();
-        cancelAnimationFrame(frame);
-      } else {
-        clock.play();
-        tick();
-      }
-      button.classList.toggle("paused", pause);
-      button.setAttribute("aria-label", (pause ? "Resume " : "Pause ") + button.textContent);
+      paused = !paused;
+      button.classList.toggle("paused", paused);
+      button.setAttribute("aria-label", (paused ? "Resume " : "Pause ") + button.textContent);
+      syncPlayback();
     };
     advance(0);
     tick();
+    syncPlayback();
   }
 
-  // Don't spend the first run below the fold or in a background tab.
-  let inView = false;
-  function startFirstRun() {
-    if (inView && !document.hidden && !figure.dataset.phase) runPhase(actions[0]);
+  // Wait for half the graph on first entry, then keep playing until it leaves.
+  function visibilityChanged() {
+    if (visibleRatio >= 0.5 && !document.hidden && !figure.dataset.phase) runPhase(actions[0]);
+    else syncPlayback();
   }
   const observer = new IntersectionObserver(([entry]) => {
-    inView = entry.intersectionRatio >= 0.5;
-    startFirstRun();
-  }, {threshold: 0.5});
-  document.addEventListener("visibilitychange", startFirstRun);
+    visibleRatio = entry.intersectionRatio;
+    visibilityChanged();
+  }, {threshold: [0.001, 0.5]});
+  document.addEventListener("visibilitychange", visibilityChanged);
+  motion.onchange = () => {
+    if (motion.matches || !clock) return;
+    if (tick) return clock.finish();
+    clock.cancel();
+    clock = null;
+  };
   for (const button of actions) button.onclick = () => runPhase(button);
   figure.hidden = false;
   observer.observe(wave);
+  return syncPlayback;
 }
 
-showBenchmark();
+const syncReplay = showBenchmark();
+const launch = document.querySelector('[aria-controls="demo"]');
+launch.hidden = false;
+launch.onclick = () => {
+  demo.showModal();
+  syncReplay();
+};
+demo.onclose = syncReplay;
+// Keep links to the old inline example working.
+function openLinkedDemo() {
+  if (location.hash === "#demo" && !demo.open) launch.click();
+}
+window.addEventListener("hashchange", openLinkedDemo);
+openLinkedDemo();

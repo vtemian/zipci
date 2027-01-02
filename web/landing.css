@@ -21,8 +21,9 @@ button { cursor: pointer; border: 0; background: none; color: inherit; font: inh
 .button:where(:not([hidden])) { display: inline-flex; align-items: center; padding: 0 17px; height: 42px; border-radius: 8px; gap: 10px; }
 nav, footer, .actions, .snippet { display: flex; align-items: center; }
 nav { height: 92px; gap: 34px; font-size: 15px; }
-nav a { font-weight: 500; }
-body:has(#demo[hidden]) nav [href="#demo"] { display: none; }
+nav a, nav button { font-weight: 500; }
+nav button { min-height: 44px; }
+nav button:hover { text-decoration: underline; text-underline-offset: 4px; }
 .brand { color: var(--ink); font-size: 28px; letter-spacing: -.055em; font-weight: 730; }
 .brand svg { width: 32px; }
 nav .brand { margin-right: auto; }
@@ -103,7 +104,7 @@ h1 span { display: inline-block; }
   .steps li::before { transition: background-size .25s ease-out; }
   .steps span { transition: transform .16s ease-out; }
   .wave > g { animation: swell 4s ease-in-out; }
-  .workload:has(.paused) .wave > g { animation-play-state: paused; }
+  .workload.held .wave > g { animation-play-state: paused; }
   .wave path { transition: fill .13s ease-out, stroke .13s ease-out; }
   .wave use[href="#ran"] { transition: transform .18s ease-out, opacity .15s; }
   .wave .running use[href="#ran"] { transition: none; }
@@ -205,7 +206,7 @@ footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
   .frame { width: 90%; }
   .split:not([hidden]) { max-width: 570px; grid-template-columns: 100%; gap: 24px; padding-block: 48px; }
   nav { height: 70px; gap: 16px; font-size: 14px; }
-  nav > a:not(.brand, .button, [href="#demo"]) { display: none; }
+  nav > a:not(.brand, .button) { display: none; }
   .hero p br { display: none; }
   .hero p { max-width: 480px; margin-inline: auto; }
   footer { padding-block: 28px; gap: 16px; }
@@ -233,12 +234,14 @@ footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
 }
 
 /* Build playground */
-.build { overflow: hidden; border-radius: 14px; color: #f7f8f9; background: var(--ink); box-shadow: 0 12px 30px -14px #19191652; }
+.playground { width: min(680px, 96vw); max-width: 96vw; max-height: 94dvh; padding: 0; border: 0;
+  border-radius: 14px; color: #f7f8f9; background: var(--ink); box-shadow: 0 18px 56px #19191633; }
+.playground::backdrop { background: #19191666; }
+body:has(.playground[open]) { overflow: hidden; }
 .build :focus-visible { outline: 2px solid #ffad86; outline-offset: -2px; }
 .build-head, .branch, .run-bar, .build-head button { display: flex; align-items: center; gap: 10px; }
 .build-head { padding-inline: 20px; font: 13px var(--mono); min-height: 50px; }
 .build-head a { color: #bfc6ce; font-weight: 400; gap: 4px; }
-.build-head a::before { content: "/"; margin-right: 6px; color: #818690; }
 .build-head .edit-source { margin-left: auto; font: 500 13px/1.5 system-ui; padding-block: 10px; gap: 6px; }
 .build-head button:hover { color: #ff956b; }
 #source { height: 200px; padding-inline: 20px; background: #101215; }
@@ -246,7 +249,8 @@ footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
 #source [aria-pressed=true] { border-bottom: 2px solid var(--orange); color: white; }
 #source textarea { resize: none; width: 100%; height: 152px; font: 14px/1.6 var(--mono);
   background: transparent; padding: 10px 6px; color: #f7f8f9; border: 0; caret-color: var(--orange); }
-.build-head .reset { padding: 9px; color: #bdc3cc; }
+.build-head .reset, .build-head .dismiss { justify-content: center; width: 32px; height: 40px; color: #bdc3cc; }
+.build-head .dismiss { font-size: 17px; }
 .build:has(#preview[hidden]) .expand, .build:has(#preview:not([hidden])) .branch { display: none; }
 .build-head .expand { min-height: 40px; }
 .build iframe { display: block; width: 100%; height: 200px; border: 0; background: #101215; }
@@ -255,7 +259,6 @@ footer .brand + a { margin-right: auto; color: var(--text); font-weight: 400; }
 .build dialog::backdrop { background: #101215aa; }
 .build dialog button { margin-left: auto; padding: 10px; font-size: 16px; }
 .build dialog iframe { height: calc(100% - 50px); }
-body:has(.build dialog[open]) { overflow: hidden; }
 .graph[hidden] { display: none; }
 .graph { display: grid; grid-template-columns: max(128px, 25%) 1fr 25% 1fr 25%; grid-template-rows: 66px 66px; row-gap: 24px;
   align-items: center; padding: 22px; background: radial-gradient(circle, #282c32 1px, transparent 1px) center / 15px 15px #101215; }
@@ -295,7 +298,7 @@ body:has(.build dialog[open]) { overflow: hidden; }
 .view:hover { color: white; }
 .toggle { color: #ffb08d; }
 .build button:disabled { opacity: .65; cursor: wait; }
-@media (min-width: 801px) and (max-width: 1120px), (max-width: 500px) {
+@media (max-width: 540px) {
   .build-head, .log, .run-bar { padding-inline: 12px; font-size: 12px; }
   .graph { padding-inline: 12px; grid-template-columns: 29% 1fr 26% 1fr 26%; }
   [data-job] { padding-inline: 6px; }
@@ -318,7 +321,7 @@ body:has(.build dialog[open]) { overflow: hidden; }
   [data-job]:hover { transform: translateY(-2px); }
   [data-state=Running] span::before { animation: blink .6s infinite alternate; }
   .graph:has([data-job=test][data-state=Running]) .merge path { stroke-dasharray: 6 4; animation: flow .4s linear infinite; }
-  #preview, .view, .build dialog[open] { animation: reveal .25s ease-out; }
+  #preview, .view, dialog[open] { animation: reveal .25s ease-out; }
   @keyframes blink { to { opacity: .25; } }
   @keyframes flow { to { stroke-dashoffset: -20; } }
   .button svg, .reset svg, .actions summary svg { transition: transform .24s ease, rotate .24s ease; }
