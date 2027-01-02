@@ -23,7 +23,7 @@ HEAD = """  <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <meta property="og:url" content="https://tryzipci.com/">
   <meta property="og:type" content="website">
   <meta property="og:title" content="ZipCI · CI for coding agents">
-  <meta property="og:description" content="Your agent can install ZipCI and configure your pipeline. Run large test suites in parallel and reuse results across commits.">
+  <meta property="og:description" content="Verify faster with parallel tests and cached results. Your agent can install and configure ZipCI.">
   <meta property="og:image" content="https://tryzipci.com/console.png">
   <meta property="og:image:alt" content="ZipCI catches a missing translation placeholder in a sample build">
   <meta name="twitter:card" content="summary_large_image">
