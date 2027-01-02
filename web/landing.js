@@ -209,48 +209,108 @@ function showBenchmark() {
   const wave = figure.querySelector(".wave");
   const controls = figure.querySelector("fieldset");
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
+  const playback = figure.querySelector(".playback");
+  const phases = [...controls.querySelectorAll("input")];
   const cells = [];
-  for (let layer = 0; layer < 6; layer++) {
-    for (let column = 0; column < 40; column++) {
-      const tile = document.createElementNS(wave.namespaceURI, "use");
-      const ridge = 54 * Math.cos((column + 0.72 * layer - 6) * 0.218);
+  let paused = false;
+  let visible = false;
+
+  // Move whole columns together. A delayed half-cosine carries the crest across
+  // the graph while the smaller, stationary ridges keep each layer distinct.
+  for (let column = 0; column < 40; column++) {
+    const strip = document.createElementNS(wave.namespaceURI, "g");
+    const angle = (column - 4.2) * 0.218;
+    strip.style.setProperty("--phase", angle / (2 * Math.PI) - 2);
+    strip.style.setProperty("--still", -42 * Math.cos(angle) + "px");
+    wave.append(strip);
+    for (let layer = 0; layer < 6; layer++) {
+      const tile = document.createElementNS(wave.namespaceURI, "g");
+      const ridge = 12 * Math.cos((column + 0.72 * layer - 6) * 0.218);
       const ripple = 13 * Math.sin(column * 0.54 + layer * 0.6);
-      tile.setAttribute("x", 154 + column * 28 - 22 * layer);
-      tile.setAttribute("y", Math.round(101 + layer * 21 - ridge + ripple));
-      wave.append(tile);
+      const x = 154 + column * 28 - 22 * layer;
+      const y = Math.round(101 + layer * 21 - ridge + ripple);
+      tile.setAttribute("transform", `translate(${x} ${y})`);
+      tile.style.setProperty("--delay", (layer * 72 + Math.abs(22 - column) * 18) + "ms");
+      for (const shape of ["#cached", "#ran"]) {
+        const face = document.createElementNS(wave.namespaceURI, "use");
+        face.setAttribute("href", shape);
+        tile.append(face);
+      }
+      strip.append(tile);
       cells.push({tile, layer, column});
-      tile.onpointerenter = () => {
-        if (motion.matches && !tile.getAnimations().length) {
-          tile.animate({transform: ["none", "translateY(-13px)", "none"]}, {duration: 380, easing: "ease-out"});
-        }
-      };
     }
   }
+
+  // Follow the pointer, not the columns moving under a stationary cursor.
+  let hovered;
+  wave.onpointerleave = () => { hovered = null; };
+  wave.onpointermove = event => {
+    if (!motion.matches) return;
+    const tile = event.target.closest(".wave > g > g");
+    if (tile === hovered) return;
+    hovered = tile;
+    if (tile && !tile.getAnimations().length) {
+      tile.animate({translate: ["none", "0 -14px", "none"]}, {duration: 380, easing: "ease-out"});
+    }
+  };
 
   // Median wall times for the 901136d build, five trials on one worker (docs/lab.md).
   const times = {cold: "1.998 s", root: "279 ms", leaf: "73.9 ms", repeat: "39 ms"};
   function draw() {
     const phase = controls.querySelector(":checked").value;
-    for (const animation of wave.getAnimations({subtree: true})) animation.cancel();
     let ran = 0;
     for (const {tile, layer, column} of cells) {
       const runs = phase === "cold" ||
         (phase === "root" && column >= 22 - layer && column <= 22) ||
         (phase === "leaf" && layer === 5 && column === 22);
       if (runs) ran++;
-      tile.setAttribute("href", runs ? "#ran" : "#cached");
-      if (motion.matches) {
-        tile.animate({transform: ["translateY(12px)", "translateY(-6px)", "none"]},
-          {duration: 400, delay: column * 9 + layer * 22, easing: "ease-out", fill: "backwards"});
-      }
+      tile.classList.toggle("executed", runs);
     }
     figure.querySelector(".ran").textContent = ran + " ran";
     figure.querySelector(".cached").textContent = (cells.length - ran) + " cached";
     figure.querySelector(".median").textContent = times[phase] + " median";
   }
-  controls.onchange = draw;
-  figure.hidden = false;
+
+  function syncPlayback() {
+    const auto = !paused && motion.matches;
+    figure.classList.toggle("playing", auto && visible && !document.hidden);
+    figure.querySelector("output").setAttribute("aria-live", auto ? "off" : "polite");
+    playback.hidden = !motion.matches;
+    playback.setAttribute("aria-label", paused ? "Play benchmark" : "Pause benchmark");
+  }
+
+  // The progress ring is the clock. Pausing it also freezes the time left in this phase.
+  playback.onanimationiteration = () => {
+    if (!figure.classList.contains("playing")) return;
+    const index = phases.findIndex(input => input.checked);
+    phases[(index + 1) % phases.length].checked = true;
+    draw();
+  };
+  playback.onclick = () => {
+    paused = !paused;
+    syncPlayback();
+  };
+  function pause() {
+    paused = true;
+    syncPlayback();
+  }
+  controls.addEventListener("focusin", pause);
+  controls.onclick = pause;
+  controls.onchange = () => {
+    pause();
+    for (const ring of playback.querySelector(".progress").getAnimations()) ring.currentTime = 0;
+    draw();
+  };
+  motion.onchange = syncPlayback;
+  document.addEventListener("visibilitychange", syncPlayback);
+  new IntersectionObserver(([entry]) => {
+    visible = entry.isIntersecting;
+    syncPlayback();
+  }).observe(figure);
+
+  syncPlayback();
   draw();
+  figure.hidden = false;
 }
 
 showBenchmark();

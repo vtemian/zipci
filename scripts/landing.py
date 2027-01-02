@@ -1,6 +1,7 @@
 """Export the public ZipCI site into a new directory without the server console."""
 
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 
@@ -23,7 +24,7 @@ HEAD = """  <link rel="icon" href="/mark.svg" type="image/svg+xml">
   <meta property="og:url" content="https://tryzipci.com/">
   <meta property="og:type" content="website">
   <meta property="og:title" content="ZipCI · CI for coding agents">
-  <meta property="og:description" content="Your agent can install ZipCI and configure your pipeline. Run large test suites in parallel and reuse results across commits.">
+  <meta property="og:description" content="Verify faster with parallel tests and cached results. Your agent can install and configure ZipCI.">
   <meta property="og:image" content="https://tryzipci.com/console.png">
   <meta property="og:image:alt" content="ZipCI catches a missing translation placeholder in a sample build">
   <meta name="twitter:card" content="summary_large_image">
@@ -41,7 +42,11 @@ def export(destination):
     # Never deploy leftover files or the account-specific console in web/index.html.
     destination.mkdir()
     for asset in ASSETS:
-        shutil.copyfile(ROOT / asset, destination / Path(asset).name)
+        target = destination / Path(asset).name
+        shutil.copyfile(ROOT / asset, target)
+        if target.name in ("landing.js", "landing.css"):
+            version = hashlib.sha256(target.read_bytes()).hexdigest()[:12]
+            page = page.replace(f'"/{target.name}"', f'"/{target.name}?v={version}"')
     (destination / "index.html").write_text(page, encoding="utf-8")
 
 

@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ZipCI · CI for coding agents</title>
-  <meta name="description" content="Your agent can install ZipCI and configure your pipeline. Run large test suites in parallel and reuse results across commits.">
+  <meta name="description" content="Verify faster with parallel tests and cached results. Your agent can install and configure ZipCI.">
   <script type="module" src="/landing.js"></script>
   <link rel="stylesheet" href="/landing.css">
 </head>
@@ -21,7 +21,7 @@
   <main>
     <section class="frame hero">
       <h1>CI for <span>coding agents.</span></h1>
-      <p>Your agent can install ZipCI and configure your pipeline.<br> Run large test suites in parallel and reuse results across commits.</p>
+      <p>Verify faster with parallel tests and cached results.<br> Your agent can install and configure ZipCI.</p>
       <div class="actions">
         <button id="copy-prompt" class="button" aria-label="Copy setup prompt" hidden>
           <svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="13" rx="2"/><path d="M5 16H4q-1 0-1-2V5q0-2 2-2h9q2 0 2 2v1"/></svg>
@@ -50,12 +50,20 @@
         </defs>
       </svg>
       <figcaption>
+        <button class="playback" aria-label="Pause benchmark" hidden>
+          <svg aria-hidden="true" viewBox="0 0 32 32">
+            <circle cx="16" cy="16" r="14"/>
+            <circle class="progress" cx="16" cy="16" r="14" pathLength="100" transform="rotate(-90 16 16)"/>
+            <path class="pause" d="M13 11.5v9m6-9v9" stroke-width="3"/>
+            <path class="play" d="m13 10 9 6-9 6z" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
         <fieldset>
           <legend class="hidden">Change in a 240-job benchmark</legend>
           <label><input class="hidden" name="phase" type="radio" value="cold">First run</label>
-          <label><input class="hidden" name="phase" type="radio" value="root" checked>Shared file<span> changed</span></label>
-          <label><input class="hidden" name="phase" type="radio" value="leaf">Single job<span> changed</span></label>
-          <label><input class="hidden" name="phase" type="radio" value="repeat">Run again</label>
+          <label><input class="hidden" name="phase" type="radio" value="root" checked>Shared file</label>
+          <label><input class="hidden" name="phase" type="radio" value="leaf">Single job</label>
+          <label><input class="hidden" name="phase" type="radio" value="repeat">No changes</label>
         </fieldset>
         <div class="readout">
           <output aria-atomic="true"><span class="ran"></span> <span class="cached"></span> <span class="median"></span></output>
@@ -65,8 +73,8 @@
     </figure>
     <section class="frame split playground" id="demo" hidden>
       <div>
-        <h2>One more commit</h2>
-        <p>Your agent rewrites thousands of lines. The next commit changes one file. ZipCI reuses passing jobs when their inputs match.</p>
+        <h2>What runs again?</h2>
+        <p>Change the CSS and the HTML build stays cached.</p>
         <a href="https://github.com/vtemian/zipci/blob/main/docs/caching.md">How caching works ↗</a>
       </div>
       <div>
@@ -137,7 +145,7 @@ All services are operational.</textarea>
     <section class="frame split" id="get-started">
       <div>
         <h2>Self-host ZipCI</h2>
-        <p>Preview a trusted repo offline. To run builds, connect your own x86-64 Ubuntu worker with KVM.</p>
+        <p>Run builds on an x86-64 Ubuntu worker with KVM.</p>
         <a href="https://github.com/vtemian/zipci/blob/main/docs/install.md">Installation guide <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M5 19 19 5M5 5h14v14"/></svg></a>
       </div>
       <div class="terminal">
@@ -148,7 +156,7 @@ All services are operational.</textarea>
           <label><input class="hidden" name="step" type="radio" id="connect">Connect</label>
         </fieldset>
         <div class="local">
-          <p>With Homebrew, from the root of your Git repo</p>
+          <p>From your Git repo, with Homebrew</p>
           <div class="snippet"><code>brew install vtemian/tap/zipci
 zipci client onboard --dry-run</code></div>
         </div>
@@ -160,7 +168,7 @@ sudo apt-get install -y zipci
 zipci server setup</code></div>
         </div>
         <div class="connect">
-          <p>Back in your repo, replace ci with your SSH alias</p>
+          <p>Replace ci with your SSH alias</p>
           <div class="snippet"><code>zipci client onboard --host ci --verify</code></div>
         </div>
       </div>
