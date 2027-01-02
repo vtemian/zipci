@@ -32,15 +32,22 @@ try {
     }
   }
   const action = phase => $('#benchmark button[value="' + phase + '"]');
-  action("root").click();
-  if (!action("root").disabled || $(".executed") || !action("cold").classList.contains("next")) {
-    throw Error("The demo must start with an empty cache");
+  const deadline = performance.now() + 2500;
+  while (!$("#benchmark").dataset.phase && performance.now() < deadline) {
+    await new Promise(requestAnimationFrame);
   }
+  if ($("#benchmark").dataset.phase !== "cold") throw Error("First run did not start in view");
   const tile = $(".wave > g > g");
   const move = () => tile.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
   move();
   const animate = matchMedia("(prefers-reduced-motion: no-preference)").matches;
   if (animate) {
+    const [automatic] = action("cold").getAnimations();
+    if (!automatic || !action("root").disabled || $(".cached").textContent !== "0 cached") {
+      throw Error("Expected an automatic first run with an empty cache");
+    }
+    automatic.finish();
+    await new Promise(resolve => automatic.addEventListener("finish", resolve, {once: true}));
     const [lift] = tile.getAnimations();
     if (!lift) throw Error("Missing tile lift");
     lift.cancel();
@@ -52,6 +59,9 @@ try {
   } else if (tile.getAnimations().length) {
     throw Error("Unexpected tile lift with reduced motion");
   }
+  checkPhase(240, "1.998 s");
+  if (action("root").disabled || !action("root").classList.contains("next")) throw Error("Missing shared edit");
+  // Manual replay and the three edits must remain available after the automatic run.
   for (const [phase, ran, median, next] of [
     ["cold", 240, "1.998 s", "root"], ["root", 21, "279 ms", "leaf"],
     ["leaf", 1, "73.9 ms", "repeat"], ["repeat", 0, "39 ms", "cold"],

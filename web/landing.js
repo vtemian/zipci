@@ -276,6 +276,8 @@ function showBenchmark() {
   const durations = {cold: 4500, root: 2600, leaf: 1000, repeat: 750};
 
   function runPhase(button) {
+    observer.disconnect();
+    document.removeEventListener("visibilitychange", startFirstRun);
     let clock, frame;
     const phase = button.value;
     const queue = batches(phase);
@@ -358,8 +360,19 @@ function showBenchmark() {
     tick();
   }
 
+  // Don't spend the first run below the fold or in a background tab.
+  let inView = false;
+  function startFirstRun() {
+    if (inView && !document.hidden && !figure.dataset.phase) runPhase(actions[0]);
+  }
+  const observer = new IntersectionObserver(([entry]) => {
+    inView = entry.intersectionRatio >= 0.5;
+    startFirstRun();
+  }, {threshold: 0.5});
+  document.addEventListener("visibilitychange", startFirstRun);
   for (const button of actions) button.onclick = () => runPhase(button);
   figure.hidden = false;
+  observer.observe(wave);
 }
 
 showBenchmark();
