@@ -42,6 +42,14 @@ try {
   const wave = $(".wave");
   const arrow = key => wave.dispatchEvent(new KeyboardEvent("keydown", {key, bubbles: true}));
   const move = (target = tile) => target.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
+  const at = (column, layer) => $(".wave > g:nth-of-type(" + (column + 1) + ") > g:nth-child(" + (layer + 1) + ")");
+  function checkPath(upstream, downstream) {
+    if (wave.querySelectorAll(".upstream").length !== upstream ||
+        wave.querySelectorAll(".downstream").length !== downstream ||
+        wave.querySelector(".upstream.downstream, .inspected:is(.upstream, .downstream)")) {
+      throw Error("Unexpected dependency path for " + tip.querySelector("strong").textContent);
+    }
+  }
   function checkTip(job, result, file, reason) {
     if (tip.hidden || tip.querySelector("strong").textContent !== job || tip.dataset.result !== result ||
         tip.querySelector("code").textContent !== file || !tip.querySelector("p").textContent.includes(reason)) {
@@ -73,6 +81,10 @@ try {
   }
   checkPhase(240, "1.998 s");
   checkTip("Build payments", "Ran", "", "cache was empty");
+  checkPath(0, 20);
+  if (!at(35, 5).matches(".downstream") || at(34, 5).matches(".downstream")) {
+    throw Error("Dependencies did not wrap across the edge of the graph");
+  }
   if (action("root").disabled || !action("root").classList.contains("next")) throw Error("Missing shared edit");
   // Manual replay and the three edits must remain available after the automatic run.
   for (const [phase, ran, median, next] of [
@@ -106,6 +118,7 @@ try {
         wave.focus();
         arrow("ArrowDown");
         checkTip("Check views", "Queued", "views.py changed", "Depends on “Build views”.");
+        checkPath(2, 14);
         if (tip.ariaLive !== "polite" || tip.ariaAtomic !== "true" || tip.closest("[aria-busy=true]")) {
           throw Error("Inspector announcements blocked during a run");
         }
@@ -117,18 +130,30 @@ try {
     if ($(".wave .running, .wave .queued, #benchmark [aria-busy=true]")) throw Error("Run stayed busy");
     checkPhase(ran, median);
     if (phase === "root") {
-      move($(".wave > g:nth-of-type(23) > g:first-child"));
+      move(at(22, 0));
       checkTip("Build views", "Ran", "views.py changed", "reads the changed file");
-      move($(".wave > g:nth-of-type(22) > g:nth-child(2)"));
+      checkPath(0, 20);
+      if (wave.querySelector(".executed:not(.inspected, .downstream)")) throw Error("Missing affected jobs");
+      move(at(21, 1));
       checkTip("Check urls", "Ran", "views.py changed", "Depends on “Build views”.");
-      move($(".wave > g:nth-of-type(22) > g:nth-child(3)"));
+      if (!at(21, 0).matches(".upstream:not(.executed)") || !at(22, 0).matches(".upstream.executed") ||
+          getComputedStyle(at(21, 0).lastElementChild).pointerEvents === "none") {
+        throw Error("Expected both the cached and rerun inputs to be inspectable");
+      }
+      move(at(21, 2));
       checkTip("Unit test urls", "Ran", "views.py changed", "Depends on “Check urls” and “Check views”.");
+      checkPath(5, 9);
+      if (!at(23, 0).matches(".upstream") || !at(18, 5).matches(".downstream") ||
+          at(22, 2).matches(".upstream, .downstream") || !getComputedStyle(at(22, 2)).getPropertyValue("--front")) {
+        throw Error("Expected a complete path with the neighboring job dimmed");
+      }
       move(tile);
       checkTip("Build payments", "Cached", "views.py changed", "inputs are unchanged");
     } else if (phase === "leaf") {
       checkTip("Build payments", "Cached", "test_views.py changed", "inputs are unchanged");
-      move($(".wave > g:nth-of-type(23) > g:last-child"));
+      move(at(22, 5));
       checkTip("Test views", "Ran", "test_views.py changed", "reads the changed file");
+      checkPath(20, 0);
     } else if (phase === "repeat") {
       checkTip("Test views", "Cached", "", "No changes");
     }
@@ -138,18 +163,24 @@ try {
     }
   }
   wave.dispatchEvent(new PointerEvent("pointerleave"));
+  checkPath(0, 0);
+  if (getComputedStyle(tile).getPropertyValue("--front")) throw Error("Graph stayed dimmed after leaving");
   const tap = () => tile.firstChild.dispatchEvent(new PointerEvent("pointerup", {pointerType: "touch", bubbles: true}));
   tap();
   wave.dispatchEvent(new PointerEvent("pointerleave", {pointerType: "touch"}));
   checkTip("Build payments", "Cached", "", "No changes");
+  checkPath(0, 20);
   tap();
+  checkPath(0, 0);
   if (!tip.hidden) throw Error("Second tap did not dismiss the inspector");
   wave.focus();
   arrow("ArrowDown");
   arrow("ArrowLeft");
   checkTip("Check urls", "Cached", "", "No changes");
+  checkPath(2, 14);
   if (wave.getAttribute("aria-describedby") !== tip.id) throw Error("Missing job description");
   arrow("Escape");
+  checkPath(0, 0);
   if (!tip.hidden || wave.hasAttribute("aria-describedby")) throw Error("Escape left a stale inspector");
   wave.blur();
   await build(".run", "Passed Passed Passed Passed");
