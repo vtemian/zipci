@@ -61,6 +61,7 @@ h1 span { display: inline-block; }
   background: var(--ink); pointer-events: none; }
 [data-phase="root"]:has(.running:first-child)::after { height: 9%; }
 .wave { display: block; width: 100%; height: auto; overflow: visible; stroke: #291b10; stroke-width: 1.2; }
+.wave use { cursor: help; }
 .wave > g { transform: translateY(var(--still)); }
 .wave .queued { --top: #ffcdac; }
 .wave use[href="#ran"] { opacity: 0; pointer-events: none; transform: translateY(36px); }

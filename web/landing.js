@@ -217,7 +217,7 @@ function inspectJobs(figure, layers, motion) {
   layers.forEach((row, layer) => row.forEach((tile, column) => {
     const module = modules[(column + row.length - 22) % row.length];
     const parents = layer ? [layers[layer - 1][column], layers[layer - 1][(column + 1) % row.length]] : [];
-    jobs.set(tile, {name: stages[layer] + " " + module, parents});
+    jobs.set(tile, {name: stages[layer] + " " + module, parents, layer, column});
   }));
 
   const wave = figure.querySelector(".wave");
@@ -259,6 +259,7 @@ function inspectJobs(figure, layers, motion) {
     cancelAnimationFrame(frame);
     const face = selected.matches(".running, .executed") ? selected.lastElementChild : selected.firstElementChild;
     const box = face.getBoundingClientRect();
+    if (box.bottom < 0 || box.top >= innerHeight) return select(null);
     const bounds = figure.getBoundingClientRect();
     const center = box.left + box.width / 2 - bounds.left;
     const left = Math.max(0, Math.min(center - tip.offsetWidth / 2, bounds.width - tip.offsetWidth));
@@ -279,7 +280,11 @@ function inspectJobs(figure, layers, motion) {
     selected = tile;
     lastResult = null;
     tip.hidden = !tile;
-    if (!tile) return;
+    if (!tile) {
+      wave.removeAttribute("aria-describedby");
+      return;
+    }
+    wave.setAttribute("aria-describedby", tip.id);
     tile.classList.add("inspected");
     if (motion.matches && !tile.getAnimations().length) {
       tile.animate({translate: ["none", "0 -14px", "none"]}, {duration: 380, easing: "ease-out"});
@@ -288,8 +293,42 @@ function inspectJobs(figure, layers, motion) {
   }
   window.addEventListener("resize", position);
   window.addEventListener("scroll", position, {passive: true});
-  wave.onpointermove = event => select(event.target.closest(".wave > g > g"));
-  wave.onpointerleave = () => select(null);
+  const target = event => event.target.closest(".wave > g > g");
+  wave.onpointermove = event => {
+    if (event.pointerType !== "touch") select(target(event));
+  };
+  wave.onpointerleave = event => {
+    if (event.pointerType !== "touch") select(null);
+  };
+  wave.onpointerup = event => {
+    if (event.pointerType === "touch") {
+      const tile = target(event);
+      select(tile === selected ? null : tile);
+    }
+  };
+  document.addEventListener("pointerdown", event => {
+    if (!wave.contains(event.target)) select(null);
+  });
+  document.addEventListener("keydown", event => {
+    if (event.key === "Escape") select(null);
+  });
+
+  // Keep the entire graph one Tab stop. Start with the file used in the example.
+  const start = () => layers[figure.dataset.phase === "leaf" ? layers.length - 1 : 0][22];
+  wave.onfocus = () => {
+    if (wave.matches(":focus-visible")) select(start());
+  };
+  wave.onblur = () => select(null);
+  wave.onkeydown = event => {
+    const {layer, column} = jobs.get(selected || start());
+    const neighbor = {
+      ArrowLeft: layers[layer][column - 1], ArrowRight: layers[layer][column + 1],
+      ArrowUp: layers[layer - 1]?.[column], ArrowDown: layers[layer + 1]?.[column],
+    };
+    if (!Object.hasOwn(neighbor, event.key)) return;
+    event.preventDefault();
+    select(neighbor[event.key] || selected || start());
+  };
   return describe;
 }
 

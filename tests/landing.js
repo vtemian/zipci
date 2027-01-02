@@ -125,6 +125,23 @@ try {
       throw Error("Wrong next run after " + phase);
     }
   }
+  const wave = $(".wave");
+  wave.dispatchEvent(new PointerEvent("pointerleave"));
+  const tap = () => tile.firstChild.dispatchEvent(new PointerEvent("pointerup", {pointerType: "touch", bubbles: true}));
+  tap();
+  wave.dispatchEvent(new PointerEvent("pointerleave", {pointerType: "touch"}));
+  checkTip("Build payments", "Cached", "", "No changes");
+  tap();
+  if (!tip.hidden) throw Error("Second tap did not dismiss the inspector");
+  wave.focus();
+  const arrow = key => wave.dispatchEvent(new KeyboardEvent("keydown", {key, bubbles: true}));
+  arrow("ArrowDown");
+  arrow("ArrowLeft");
+  checkTip("Check urls", "Cached", "", "No changes");
+  if (wave.getAttribute("aria-describedby") !== tip.id) throw Error("Missing job description");
+  arrow("Escape");
+  if (!tip.hidden || wave.hasAttribute("aria-describedby")) throw Error("Escape left a stale inspector");
+  wave.blur();
   await build(".run", "Passed Passed Passed Passed");
   checkPreview("Orbit");
   $(".expand").click();
