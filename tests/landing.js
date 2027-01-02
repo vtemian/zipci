@@ -32,26 +32,49 @@ try {
     }
   }
   const action = phase => $('#benchmark button[value="' + phase + '"]');
-  action("root").click();
-  if (!action("root").disabled || $(".executed") || !action("cold").classList.contains("next")) {
-    throw Error("The demo must start with an empty cache");
+  const deadline = performance.now() + 2500;
+  while (!$("#benchmark").dataset.phase && performance.now() < deadline) {
+    await new Promise(requestAnimationFrame);
   }
+  if ($("#benchmark").dataset.phase !== "cold") throw Error("First run did not start in view");
   const tile = $(".wave > g > g");
-  const move = () => tile.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
+  const tip = $(".job-tip");
+  const wave = $(".wave");
+  const arrow = key => wave.dispatchEvent(new KeyboardEvent("keydown", {key, bubbles: true}));
+  const move = (target = tile) => target.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
+  function checkTip(job, result, file, reason) {
+    if (tip.hidden || tip.querySelector("strong").textContent !== job || tip.dataset.result !== result ||
+        tip.querySelector("code").textContent !== file || !tip.querySelector("p").textContent.includes(reason)) {
+      throw Error("Unexpected inspector for " + job + " " + tip.textContent);
+    }
+    const box = tip.getBoundingClientRect();
+    if (box.left < 0 || box.right > innerWidth) throw Error("Inspector clipped at " + job);
+  }
   move();
   const animate = matchMedia("(prefers-reduced-motion: no-preference)").matches;
   if (animate) {
+    const [automatic] = action("cold").getAnimations();
+    if (!automatic || !action("root").disabled || $(".cached").textContent !== "0 cached") {
+      throw Error("Expected an automatic first run with an empty cache");
+    }
+    automatic.finish();
+    await new Promise(resolve => automatic.addEventListener("finish", resolve, {once: true}));
     const [lift] = tile.getAnimations();
     if (!lift) throw Error("Missing tile lift");
     lift.cancel();
     move();
     if (tile.getAnimations().length) throw Error("Movement inside one tile repeated its lift");
     $(".wave").dispatchEvent(new PointerEvent("pointerleave"));
+    if (!tip.hidden || $(".inspected")) throw Error("Inspector remained open");
     move();
     if (!tile.getAnimations().length) throw Error("Returning to the tile did not lift it");
   } else if (tile.getAnimations().length) {
     throw Error("Unexpected tile lift with reduced motion");
   }
+  checkPhase(240, "1.998 s");
+  checkTip("Build payments", "Ran", "", "cache was empty");
+  if (action("root").disabled || !action("root").classList.contains("next")) throw Error("Missing shared edit");
+  // Manual replay and the three edits must remain available after the automatic run.
   for (const [phase, ran, median, next] of [
     ["cold", 240, "1.998 s", "root"], ["root", 21, "279 ms", "leaf"],
     ["leaf", 1, "73.9 ms", "repeat"], ["repeat", 0, "39 ms", "cold"],
@@ -66,6 +89,9 @@ try {
         throw Error("Unexpected initial batch for " + phase);
       }
       if (phase === "cold") {
+        checkTip("Build payments", "Running", "", "cache was empty");
+        move($(".wave > g:last-child > g:last-child"));
+        checkTip("Test cart", "Queued", "", "cache was empty");
         button.click();
         if (clock.playState !== "paused") throw Error("Cannot pause a run");
         button.click();
@@ -75,16 +101,57 @@ try {
       }
       if (phase === "root" && (!$(".wave > g:nth-of-type(23) > g:first-child.running") ||
           $(".cached").textContent !== "219 cached")) throw Error("Shared file did not invalidate its dependents");
+      if (phase === "root") {
+        wave.dispatchEvent(new PointerEvent("pointerleave"));
+        wave.focus();
+        arrow("ArrowDown");
+        checkTip("Check views", "Queued", "views.py changed", "Depends on “Build views”.");
+        if (tip.ariaLive !== "polite" || tip.ariaAtomic !== "true" || tip.closest("[aria-busy=true]")) {
+          throw Error("Inspector announcements blocked during a run");
+        }
+        wave.blur();
+      }
       clock.finish();
       await new Promise(resolve => clock.addEventListener("finish", resolve, {once: true}));
     }
-    if ($(".wave .running, .wave .queued, #benchmark[aria-busy=true]")) throw Error("Run stayed busy");
+    if ($(".wave .running, .wave .queued, #benchmark [aria-busy=true]")) throw Error("Run stayed busy");
     checkPhase(ran, median);
+    if (phase === "root") {
+      move($(".wave > g:nth-of-type(23) > g:first-child"));
+      checkTip("Build views", "Ran", "views.py changed", "reads the changed file");
+      move($(".wave > g:nth-of-type(22) > g:nth-child(2)"));
+      checkTip("Check urls", "Ran", "views.py changed", "Depends on “Build views”.");
+      move($(".wave > g:nth-of-type(22) > g:nth-child(3)"));
+      checkTip("Unit test urls", "Ran", "views.py changed", "Depends on “Check urls” and “Check views”.");
+      move(tile);
+      checkTip("Build payments", "Cached", "views.py changed", "inputs are unchanged");
+    } else if (phase === "leaf") {
+      checkTip("Build payments", "Cached", "test_views.py changed", "inputs are unchanged");
+      move($(".wave > g:nth-of-type(23) > g:last-child"));
+      checkTip("Test views", "Ran", "test_views.py changed", "reads the changed file");
+    } else if (phase === "repeat") {
+      checkTip("Test views", "Cached", "", "No changes");
+    }
     if (Boolean($(".changed-file").offsetWidth) !== (phase === "root")) throw Error("Wrong shared-file marker");
     if (!action(next).classList.contains("next") || action(phase).ariaCurrent !== "step") {
       throw Error("Wrong next run after " + phase);
     }
   }
+  wave.dispatchEvent(new PointerEvent("pointerleave"));
+  const tap = () => tile.firstChild.dispatchEvent(new PointerEvent("pointerup", {pointerType: "touch", bubbles: true}));
+  tap();
+  wave.dispatchEvent(new PointerEvent("pointerleave", {pointerType: "touch"}));
+  checkTip("Build payments", "Cached", "", "No changes");
+  tap();
+  if (!tip.hidden) throw Error("Second tap did not dismiss the inspector");
+  wave.focus();
+  arrow("ArrowDown");
+  arrow("ArrowLeft");
+  checkTip("Check urls", "Cached", "", "No changes");
+  if (wave.getAttribute("aria-describedby") !== tip.id) throw Error("Missing job description");
+  arrow("Escape");
+  if (!tip.hidden || wave.hasAttribute("aria-describedby")) throw Error("Escape left a stale inspector");
+  wave.blur();
   await build(".run", "Passed Passed Passed Passed");
   checkPreview("Orbit");
   $(".expand").click();

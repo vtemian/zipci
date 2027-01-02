@@ -34,7 +34,8 @@
       </div>
     </section>
     <figure class="frame workload" id="benchmark" hidden>
-      <svg class="wave" aria-hidden="true" viewBox="22 -20 1256 355" preserveAspectRatio="none">
+      <svg class="wave" role="group" tabindex="0" aria-label="Pipeline jobs. Use the arrow keys to inspect a job."
+           viewBox="22 -20 1256 355" preserveAspectRatio="none">
         <defs>
           <g id="cached">
             <path fill="#fc5012" d="M0 0h24L5 18v35h-24V18Z"/>
@@ -51,6 +52,11 @@
         </defs>
       </svg>
       <span class="changed-file" aria-hidden="true">views.py</span>
+      <div class="job-tip" id="job-tip" role="tooltip" aria-live="polite" aria-atomic="true" hidden>
+        <div><strong></strong><span></span></div>
+        <code></code>
+        <p></p>
+      </div>
       <figcaption>
         <fieldset>
           <legend class="hidden">Run the 240-job demo</legend>
