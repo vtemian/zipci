@@ -202,6 +202,97 @@ for (const snippet of document.querySelectorAll(".snippet")) {
   snippet.append(button);
 }
 
+// Give the synthetic graph a Python project’s filenames and job names. As in
+// perf-lab.py, each job reads its file and the two parents in the preceding layer.
+function inspectJobs(figure, layers, motion) {
+  const modules = [
+    "views", "models", "admin", "auth", "sessions", "tokens", "users", "groups",
+    "roles", "permissions", "search", "tags", "posts", "comments", "media", "uploads",
+    "orders", "cart", "payments", "invoices", "reports", "metrics", "events", "tasks",
+    "mail", "alerts", "webhooks", "exports", "imports", "storage", "cache", "settings",
+    "logging", "locale", "timezone", "profiles", "accounts", "forms", "templates", "urls",
+  ];
+  const stages = ["Build", "Check", "Unit test", "Bundle", "Package", "Test"];
+  const jobs = new Map();
+  layers.forEach((row, layer) => row.forEach((tile, column) => {
+    const module = modules[(column + row.length - 22) % row.length];
+    const parents = layer ? [layers[layer - 1][column], layers[layer - 1][(column + 1) % row.length]] : [];
+    jobs.set(tile, {name: stages[layer] + " " + module, parents});
+  }));
+
+  const wave = figure.querySelector(".wave");
+  const tip = figure.querySelector(".job-tip");
+  let selected, frame, lastPhase, lastResult;
+
+  function describe() {
+    if (!selected) return;
+    const {name, parents} = jobs.get(selected);
+    const phase = figure.dataset.phase;
+    const result = selected.matches(".running") ? "Running" : selected.matches(".queued") ? "Queued"
+      : selected.matches(".executed") ? "Ran" : phase ? "Cached" : "Ready";
+    if (phase === lastPhase && result === lastResult) return;
+    lastPhase = phase;
+    lastResult = result;
+    const file = {root: "views.py", leaf: "test_views.py"}[phase];
+    let reason;
+    if (!phase) reason = "Waiting for the first run.";
+    else if (phase === "cold") reason = "First run. The cache was empty.";
+    else if (!file) reason = "No changes. All inputs match the last run.";
+    else if (result === "Cached") reason = "This job’s inputs are unchanged.";
+    else {
+      const changed = parents.filter(tile => tile.matches(".queued, .executed"));
+      reason = changed.length ? "Depends on " + changed.map(tile => "“" + jobs.get(tile).name + "”").join(" and ") + "."
+        : "This job reads the changed file.";
+    }
+    tip.dataset.result = result;
+    tip.querySelector("strong").textContent = name;
+    tip.querySelector("span").textContent = result;
+    tip.querySelector("code").textContent = file ? file + " changed" : "";
+    tip.querySelector("p").textContent = reason;
+    position();
+  }
+
+  // The visible face moves as the wave settles and jobs rise. Track just the
+  // inspected block and keep the pointer aligned even at the edges of the graph.
+  function position() {
+    if (!selected) return;
+    cancelAnimationFrame(frame);
+    const face = selected.matches(".running, .executed") ? selected.lastElementChild : selected.firstElementChild;
+    const box = face.getBoundingClientRect();
+    const bounds = figure.getBoundingClientRect();
+    const center = box.left + box.width / 2 - bounds.left;
+    const left = Math.max(0, Math.min(center - tip.offsetWidth / 2, bounds.width - tip.offsetWidth));
+    const below = box.top < tip.offsetHeight + 18;
+    const top = (below ? Math.max(box.top + 26, 8) : box.top - tip.offsetHeight - 10) - bounds.top;
+    tip.classList.toggle("below", below);
+    tip.style.setProperty("--anchor", (center - left) + "px");
+    tip.style.transform = "translate(" + left + "px," + top + "px)";
+    if ([selected.parentNode, selected, face].some(node => node.getAnimations().some(a => a.playState === "running"))) {
+      frame = requestAnimationFrame(position);
+    }
+  }
+
+  function select(tile) {
+    if (selected === tile) return;
+    cancelAnimationFrame(frame);
+    selected?.classList.remove("inspected");
+    selected = tile;
+    lastResult = null;
+    tip.hidden = !tile;
+    if (!tile) return;
+    tile.classList.add("inspected");
+    if (motion.matches && !tile.getAnimations().length) {
+      tile.animate({translate: ["none", "0 -14px", "none"]}, {duration: 380, easing: "ease-out"});
+    }
+    describe();
+  }
+  window.addEventListener("resize", position);
+  window.addEventListener("scroll", position, {passive: true});
+  wave.onpointermove = event => select(event.target.closest(".wave > g > g"));
+  wave.onpointerleave = () => select(null);
+  return describe;
+}
+
 // The graph workload in scripts/perf-lab.py, rotated so column zero is near the center.
 // Each job uses the two inputs directly above it, so a root edit fans out by one per layer.
 function showBenchmark() {
@@ -240,18 +331,7 @@ function showBenchmark() {
     }
   }
 
-  // Follow the pointer, not the columns moving under a stationary cursor.
-  let hovered;
-  wave.onpointerleave = () => { hovered = null; };
-  wave.onpointermove = event => {
-    if (!motion.matches) return;
-    const tile = event.target.closest(".wave > g > g");
-    if (tile === hovered) return;
-    hovered = tile;
-    if (tile && !tile.getAnimations().length) {
-      tile.animate({translate: ["none", "0 -14px", "none"]}, {duration: 380, easing: "ease-out"});
-    }
-  };
+  const refreshInspector = inspectJobs(figure, layers, motion);
 
   // The measured graph uses four slots. Spread the cold run across four
   // fronts and finish each layer before starting jobs that depend on it.
@@ -313,6 +393,7 @@ function showBenchmark() {
       } else if (!queue.length) {
         status.textContent = "Checking cache";
       }
+      refreshInspector();
     }
 
     function finish() {
