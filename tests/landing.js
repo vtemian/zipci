@@ -23,12 +23,20 @@ function checkCleared() {
 
 try {
   if ($("h1").textContent !== "CI for coding agents.") throw Error("Missing agent headline");
-  function checkPhase(ran, median) {
+  const steps = [...document.querySelectorAll("#benchmark ol > li > button")];
+  if (steps.map(step => step.value).join(" ") !== "cold root leaf repeat" ||
+      $("#benchmark figcaption a, #benchmark output")) throw Error("Unexpected replay controls");
+  function checkCurrent(phase) {
+    const current = steps.filter(step => step.ariaCurrent === "step");
+    if (current.length !== 1 || current[0].value !== phase) throw Error("Wrong current step for " + phase);
+  }
+  function checkPhase(phase, ran) {
+    checkCurrent(phase);
     const jobs = document.querySelectorAll(".wave > g > g");
     if (!$(".wave").getBoundingClientRect().width) throw Error("Missing job diagram");
     if (jobs.length !== 240 || document.querySelectorAll(".wave .executed").length !== ran ||
-        $(".readout output").textContent !== ran + " ran " + (240 - ran) + " cached " + median + " median") {
-      throw Error("Unexpected graph result for " + ran + " jobs: " + $(".readout output").textContent);
+        $(".wave .running, .wave .queued, .steps .active, .steps button:disabled")) {
+      throw Error("Unexpected graph result for " + phase);
     }
   }
   const action = phase => $('#benchmark button[value="' + phase + '"]');
@@ -62,7 +70,8 @@ try {
   const animate = matchMedia("(prefers-reduced-motion: no-preference)").matches;
   if (animate) {
     const [automatic] = action("cold").getAnimations();
-    if (!automatic || !action("root").disabled || $(".cached").textContent !== "0 cached") {
+    checkCurrent("cold");
+    if (!automatic || !action("root").disabled || $(".wave > g > g:not(.queued, .executed)")) {
       throw Error("Expected an automatic first run with an empty cache");
     }
     automatic.finish();
@@ -79,24 +88,26 @@ try {
   } else if (tile.getAnimations().length) {
     throw Error("Unexpected tile lift with reduced motion");
   }
-  checkPhase(240, "1.998 s");
+  checkPhase("cold", 240);
   checkTip("Build payments", "Ran", "", "cache was empty");
   checkPath(0, 20);
   if (!at(35, 5).matches(".downstream") || at(34, 5).matches(".downstream")) {
     throw Error("Dependencies did not wrap across the edge of the graph");
   }
-  if (action("root").disabled || !action("root").classList.contains("next")) throw Error("Missing shared edit");
-  // Manual replay and the three edits must remain available after the automatic run.
-  for (const [phase, ran, median, next] of [
-    ["cold", 240, "1.998 s", "root"], ["root", 21, "279 ms", "leaf"],
-    ["leaf", 1, "73.9 ms", "repeat"], ["repeat", 0, "39 ms", "cold"],
+  // Skip ahead, restart, then rewind a finished sequence and skip just the test edit.
+  for (const [phase, ran, completed] of [
+    ["repeat", 0, "cold repeat"], ["cold", 240, "cold"], ["root", 21, "cold root"],
+    ["leaf", 1, "cold root leaf"], ["repeat", 0, "cold root leaf repeat"],
+    ["root", 21, "cold root"], ["repeat", 0, "cold root repeat"],
   ]) {
     const button = action(phase);
     button.click();
+    checkCurrent(phase);
     if (animate) {
       const [clock] = button.getAnimations();
       const count = selector => document.querySelectorAll(".wave " + selector).length;
-      if (!clock || !action(next).disabled || count(".queued") !== ran ||
+      if (!clock || button.disabled || steps.some(other => other !== button && !other.disabled) ||
+          button.ariaLabel !== "Pause " + button.textContent || count(".queued") !== ran ||
           count(".running") !== (phase === "cold" ? 4 : Math.min(ran, 1))) {
         throw Error("Unexpected initial batch for " + phase);
       }
@@ -105,15 +116,17 @@ try {
         move($(".wave > g:last-child > g:last-child"));
         checkTip("Test cart", "Queued", "", "cache was empty");
         button.click();
-        if (clock.playState !== "paused") throw Error("Cannot pause a run");
+        if (clock.playState !== "paused" || button.ariaLabel !== "Resume First run") throw Error("Cannot pause a run");
         button.click();
+        if (button.ariaLabel !== "Pause First run") throw Error("Cannot resume a run");
         clock.currentTime = clock.effect.getTiming().duration / 2;
         await new Promise(requestAnimationFrame);
         if (count(".executed") < 120 || count(".running") !== 4) throw Error("Missing parallel jobs");
       }
-      if (phase === "root" && (!$(".wave > g:nth-of-type(23) > g:first-child.running") ||
-          $(".cached").textContent !== "219 cached")) throw Error("Shared file did not invalidate its dependents");
       if (phase === "root") {
+        if (!at(22, 0).matches(".running") || count("> g > g:not(.queued, .executed)") !== 219) {
+          throw Error("Shared file did not invalidate its dependents");
+        }
         wave.dispatchEvent(new PointerEvent("pointerleave"));
         wave.focus();
         arrow("ArrowDown");
@@ -127,8 +140,10 @@ try {
       clock.finish();
       await new Promise(resolve => clock.addEventListener("finish", resolve, {once: true}));
     }
-    if ($(".wave .running, .wave .queued, #benchmark [aria-busy=true]")) throw Error("Run stayed busy");
-    checkPhase(ran, median);
+    checkPhase(phase, ran);
+    if (steps.filter(step => step.classList.contains("complete")).map(step => step.value).join(" ") !== completed) {
+      throw Error("Incorrect progress after " + phase);
+    }
     if (phase === "root") {
       move(at(22, 0));
       checkTip("Build views", "Ran", "views.py changed", "reads the changed file");
@@ -155,12 +170,9 @@ try {
       checkTip("Test views", "Ran", "test_views.py changed", "reads the changed file");
       checkPath(20, 0);
     } else if (phase === "repeat") {
-      checkTip("Test views", "Cached", "", "No changes");
+      checkTip(completed.includes("leaf") ? "Test views" : "Build payments", "Cached", "", "No changes");
     }
     if (Boolean($(".changed-file").offsetWidth) !== (phase === "root")) throw Error("Wrong shared-file marker");
-    if (!action(next).classList.contains("next") || action(phase).ariaCurrent !== "step") {
-      throw Error("Wrong next run after " + phase);
-    }
   }
   wave.dispatchEvent(new PointerEvent("pointerleave"));
   checkPath(0, 0);
@@ -223,7 +235,7 @@ try {
   checkPreview("<img src=x> & Orbit");
   if (frame.contentDocument.querySelector("img")) throw Error("Source became markup");
   $(".reset").click();
-  checkPhase(0, "39 ms");
+  checkPhase("repeat", 0);
   checkCleared();
   if ($("[data-state]")) throw Error("Reset did not clear the build");
   for (const step of ["worker", "connect", "local"]) {

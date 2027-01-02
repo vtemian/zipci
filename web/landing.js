@@ -364,14 +364,9 @@ function inspectJobs(figure, layers, motion) {
 function showBenchmark() {
   const figure = document.querySelector("#benchmark");
   const wave = figure.querySelector(".wave");
-  const controls = figure.querySelector("fieldset");
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
-  const actions = [...controls.querySelectorAll("button")];
+  const actions = [...figure.querySelectorAll(".steps button")];
   const layers = Array.from({length: 6}, () => []);
-  const output = figure.querySelector("output");
-  const ran = figure.querySelector(".ran");
-  const cached = figure.querySelector(".cached");
-  const status = figure.querySelector(".median");
 
   // A short swell on arrival leaves the graph still while jobs are running.
   for (let column = 0; column < 40; column++) {
@@ -418,8 +413,6 @@ function showBenchmark() {
     return queue;
   }
 
-  // Show measured medians (901136d, docs/lab.md) only after the illustrative replay.
-  const times = {cold: "1.998 s", root: "279 ms", leaf: "73.9 ms", repeat: "39 ms"};
   const durations = {cold: 4500, root: 2600, leaf: 1000, repeat: 750};
 
   function runPhase(button) {
@@ -429,37 +422,29 @@ function showBenchmark() {
     const phase = button.value;
     const queue = batches(phase);
     figure.dataset.phase = phase;
-    // Let the inspector announce selected jobs while the totals are changing.
-    output.setAttribute("aria-busy", "true");
     for (const action of actions) {
       action.disabled = action !== button;
-      action.classList.remove("next");
       action.removeAttribute("aria-current");
     }
+    button.setAttribute("aria-current", "step");
+    // Replaying an earlier step resets progress from that point onward.
+    for (const action of actions.slice(actions.indexOf(button))) action.classList.remove("complete");
     for (const tiles of layers) {
       for (const tile of tiles) tile.classList.remove("executed");
     }
-    const jobs = queue.flat();
-    for (const tile of jobs) tile.classList.add("queued");
-    cached.textContent = (240 - jobs.length) + " cached";
+    for (const tile of queue.flat()) tile.classList.add("queued");
     let step = 0;
-    let done = 0;
 
     function advance(target) {
       while (step < target) {
         for (const tile of queue[step]) {
           tile.classList.remove("queued", "running");
           tile.classList.add("executed");
-          done++;
         }
         step++;
       }
-      ran.textContent = done + " ran";
       if (step < queue.length) {
         for (const tile of queue[step]) tile.classList.add("running");
-        status.textContent = queue[step].length + " running";
-      } else if (!queue.length) {
-        status.textContent = "Checking cache";
       }
       refreshInspector();
     }
@@ -469,20 +454,17 @@ function showBenchmark() {
       clock?.cancel();
       motion.onchange = null;
       advance(queue.length);
-      status.textContent = times[phase] + " median";
       button.onclick = () => runPhase(button);
-      output.removeAttribute("aria-busy");
       button.removeAttribute("aria-label");
       button.classList.remove("active", "paused");
-      button.setAttribute("aria-current", "step");
+      button.classList.add("complete");
       for (const action of actions) action.disabled = false;
-      actions[(actions.indexOf(button) + 1) % actions.length].classList.add("next");
     }
     if (!motion.matches) return finish();
 
     const duration = durations[phase];
     button.classList.add("active");
-    clock = button.animate({backgroundSize: ["0% 3px", "100% 3px"]}, {duration, fill: "forwards"});
+    clock = button.animate({"--progress": ["0%", "100%"]}, {duration, fill: "forwards"});
     function tick() {
       if (clock.playState === "finished") return;
       const target = Math.floor(clock.currentTime / duration * queue.length);
