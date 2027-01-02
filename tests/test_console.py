@@ -1,4 +1,5 @@
 """Offline DOM checks in an isolated Chromium profile. Run with python3 tests/test_console.py."""
+import hashlib
 import http.server
 import os
 from pathlib import Path
@@ -138,6 +139,9 @@ class Console(unittest.TestCase):
                 "_headers", "_redirects",
             })
             page = (site / "index.html").read_text(encoding="utf-8")
+            for asset in ("landing.js", "landing.css"):
+                version = hashlib.sha256((site / asset).read_bytes()).hexdigest()[:12]
+                self.assertIn(f'"/{asset}?v={version}"', page)
             self.assertIn("<title>ZipCI · CI for coding agents</title>", page)
             self.assertIn('property="og:title" content="ZipCI · CI for coding agents"', page)
             self.assertNotIn("signin", page)

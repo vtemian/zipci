@@ -1,6 +1,7 @@
 """Export the public ZipCI site into a new directory without the server console."""
 
 import argparse
+import hashlib
 from pathlib import Path
 import shutil
 
@@ -41,7 +42,11 @@ def export(destination):
     # Never deploy leftover files or the account-specific console in web/index.html.
     destination.mkdir()
     for asset in ASSETS:
-        shutil.copyfile(ROOT / asset, destination / Path(asset).name)
+        target = destination / Path(asset).name
+        shutil.copyfile(ROOT / asset, target)
+        if target.name in ("landing.js", "landing.css"):
+            version = hashlib.sha256(target.read_bytes()).hexdigest()[:12]
+            page = page.replace(f'"/{target.name}"', f'"/{target.name}?v={version}"')
     (destination / "index.html").write_text(page, encoding="utf-8")
 
 
