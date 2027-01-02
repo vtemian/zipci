@@ -50,6 +50,14 @@
         </defs>
       </svg>
       <figcaption>
+        <button class="playback" aria-label="Pause benchmark" hidden>
+          <svg aria-hidden="true" viewBox="0 0 32 32">
+            <circle cx="16" cy="16" r="14"/>
+            <circle class="progress" cx="16" cy="16" r="14" pathLength="100" transform="rotate(-90 16 16)"/>
+            <path class="pause" d="M13 11.5v9m6-9v9" stroke-width="3"/>
+            <path class="play" d="m13 10 9 6-9 6z" fill="currentColor" stroke="none"/>
+          </svg>
+        </button>
         <fieldset>
           <legend class="hidden">Change in a 240-job benchmark</legend>
           <label><input class="hidden" name="phase" type="radio" value="cold">First run</label>

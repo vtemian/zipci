@@ -24,14 +24,37 @@ function checkCleared() {
 try {
   if ($("h1").textContent !== "CI for coding agents.") throw Error("Missing agent headline");
   function checkPhase(ran, median) {
-    const count = id => document.querySelectorAll('.wave use[href="#' + id + '"]').length;
+    const jobs = document.querySelectorAll(".wave > g > g");
     if (!$(".wave").getBoundingClientRect().width) throw Error("Missing job diagram");
-    if (count("ran") !== ran || count("cached") !== 240 - ran ||
+    if (jobs.length !== 240 || document.querySelectorAll(".wave .executed").length !== ran ||
         $(".readout output").textContent !== ran + " ran " + (240 - ran) + " cached " + median + " median") {
       throw Error("Benchmark differs from the graph workload in docs/lab.md");
     }
   }
   checkPhase(21, "279 ms");
+  const playback = $(".playback");
+  if (matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+    if (playback.hidden || $(".readout output").getAttribute("aria-live") !== "off") throw Error("Missing playback controls");
+    // Let the viewport observer start playback, then skip to the next tick.
+    const deadline = performance.now() + 1500;
+    while (!$("#benchmark").classList.contains("playing") && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    const [clock] = $(".progress").getAnimations();
+    clock.currentTime = clock.effect.getTiming().duration - 50;
+    while (!$('input[value="leaf"]').checked && performance.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    checkPhase(1, "73.9 ms");
+    playback.click();
+    if (playback.ariaLabel !== "Play benchmark" || $("#benchmark").classList.contains("playing")) throw Error("Pause failed");
+    playback.click();
+    if (playback.ariaLabel !== "Pause benchmark") throw Error("Resume failed");
+    $('input[value="leaf"]').click();
+    if (playback.ariaLabel !== "Play benchmark") throw Error("Reselecting a run did not stop playback");
+  } else if (!playback.hidden || $("#benchmark").classList.contains("playing")) {
+    throw Error("Unexpected playback with reduced motion");
+  }
   for (const [phase, ran, median] of [
     ["cold", 240, "1.998 s"], ["leaf", 1, "73.9 ms"], ["repeat", 0, "39 ms"], ["root", 21, "279 ms"],
   ]) {
@@ -78,6 +101,7 @@ try {
   checkPreview("<img src=x> & Orbit");
   if (frame.contentDocument.querySelector("img")) throw Error("Source became markup");
   $(".reset").click();
+  checkPhase(21, "279 ms");
   checkCleared();
   if ($("[data-state]")) throw Error("Reset did not clear the build");
   for (const step of ["worker", "connect", "local"]) {
