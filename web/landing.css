@@ -103,7 +103,7 @@ h1 span { display: inline-block; }
   .steps li::before { transition: background-size .25s ease-out; }
   .steps span { transition: transform .16s ease-out; }
   .wave > g { animation: swell 4s ease-in-out; }
-  .workload:has(.paused) .wave > g { animation-play-state: paused; }
+  .workload.held .wave > g { animation-play-state: paused; }
   .wave path { transition: fill .13s ease-out, stroke .13s ease-out; }
   .wave use[href="#ran"] { transition: transform .18s ease-out, opacity .15s; }
   .wave .running use[href="#ran"] { transition: none; }

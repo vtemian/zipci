@@ -50,6 +50,12 @@ try {
   const wave = $(".wave");
   const arrow = key => wave.dispatchEvent(new KeyboardEvent("keydown", {key, bubbles: true}));
   const move = (target = tile) => target.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
+  const leave = () => wave.dispatchEvent(new PointerEvent("pointerleave"));
+  const gap = () => $("#benchmark").getAnimations()[0];
+  async function finish(clock) {
+    clock.finish();
+    await new Promise(resolve => clock.addEventListener("finish", resolve, {once: true}));
+  }
   const at = (column, layer) => $(".wave > g:nth-of-type(" + (column + 1) + ") > g:nth-child(" + (layer + 1) + ")");
   function checkPath(upstream, downstream) {
     if (wave.querySelectorAll(".upstream").length !== upstream ||
@@ -74,14 +80,17 @@ try {
     if (!automatic || !action("root").disabled || $(".wave > g > g:not(.queued, .executed)")) {
       throw Error("Expected an automatic first run with an empty cache");
     }
-    automatic.finish();
-    await new Promise(resolve => automatic.addEventListener("finish", resolve, {once: true}));
+    if (automatic.playState !== "paused") throw Error("Inspection did not pause playback");
+    leave();
+    if (automatic.playState !== "running") throw Error("Leaving a job did not resume playback");
+    move();
+    await finish(automatic);
     const [lift] = tile.getAnimations();
     if (!lift) throw Error("Missing tile lift");
     lift.cancel();
     move();
     if (tile.getAnimations().length) throw Error("Movement inside one tile repeated its lift");
-    $(".wave").dispatchEvent(new PointerEvent("pointerleave"));
+    leave();
     if (!tip.hidden || $(".inspected")) throw Error("Inspector remained open");
     move();
     if (!tile.getAnimations().length) throw Error("Returning to the tile did not lift it");
@@ -94,6 +103,25 @@ try {
   if (!at(35, 5).matches(".downstream") || at(34, 5).matches(".downstream")) {
     throw Error("Dependencies did not wrap across the edge of the graph");
   }
+  if (animate) {
+    if (gap()?.playState !== "paused") throw Error("Inspection did not hold the next step");
+    leave();
+    for (const [phase, ran] of [["root", 21], ["leaf", 1], ["repeat", 0]]) {
+      const delay = gap();
+      if (delay?.playState !== "running" || delay.effect.getTiming().duration < 500) throw Error("Missing step pause");
+      await finish(delay);
+      checkCurrent(phase);
+      const [clock] = action(phase).getAnimations();
+      if (clock.playState !== "running") throw Error("Autoplay stalled at " + phase);
+      await finish(clock);
+      checkPhase(phase, ran);
+    }
+    if (gap()) throw Error("Autoplay looped after the last step");
+    action("cold").click();
+    await finish(action("cold").getAnimations()[0]);
+    move();
+  } else if (gap()) throw Error("Unexpected autoplay with reduced motion");
+
   // Skip ahead, restart, then rewind a finished sequence and skip just the test edit.
   for (const [phase, ran, completed] of [
     ["repeat", 0, "cold repeat"], ["cold", 240, "cold"], ["root", 21, "cold root"],
@@ -103,6 +131,7 @@ try {
     const button = action(phase);
     button.click();
     checkCurrent(phase);
+    if (gap()) throw Error("Manual playback left an automatic step pending");
     if (animate) {
       const [clock] = button.getAnimations();
       const count = selector => document.querySelectorAll(".wave " + selector).length;
@@ -116,6 +145,7 @@ try {
         move($(".wave > g:last-child > g:last-child"));
         checkTip("Test cart", "Queued", "", "cache was empty");
         button.click();
+        leave();
         if (clock.playState !== "paused" || button.ariaLabel !== "Resume First run") throw Error("Cannot pause a run");
         button.click();
         if (button.ariaLabel !== "Pause First run") throw Error("Cannot resume a run");
@@ -127,18 +157,19 @@ try {
         if (!at(22, 0).matches(".running") || count("> g > g:not(.queued, .executed)") !== 219) {
           throw Error("Shared file did not invalidate its dependents");
         }
-        wave.dispatchEvent(new PointerEvent("pointerleave"));
+        leave();
         wave.focus();
         arrow("ArrowDown");
         checkTip("Check views", "Queued", "views.py changed", "Depends on “Build views”.");
         checkPath(2, 14);
+        if (clock.playState !== "paused") throw Error("Keyboard inspection did not pause playback");
         if (tip.ariaLive !== "polite" || tip.ariaAtomic !== "true" || tip.closest("[aria-busy=true]")) {
           throw Error("Inspector announcements blocked during a run");
         }
         wave.blur();
+        if (clock.playState !== "running") throw Error("Playback did not resume on blur");
       }
-      clock.finish();
-      await new Promise(resolve => clock.addEventListener("finish", resolve, {once: true}));
+      await finish(clock);
     }
     checkPhase(phase, ran);
     if (steps.filter(step => step.classList.contains("complete")).map(step => step.value).join(" ") !== completed) {
@@ -174,7 +205,7 @@ try {
     }
     if (Boolean($(".changed-file").offsetWidth) !== (phase === "root")) throw Error("Wrong shared-file marker");
   }
-  wave.dispatchEvent(new PointerEvent("pointerleave"));
+  leave();
   checkPath(0, 0);
   if (getComputedStyle(tile).getPropertyValue("--front")) throw Error("Graph stayed dimmed after leaving");
   const tap = () => tile.firstChild.dispatchEvent(new PointerEvent("pointerup", {pointerType: "touch", bubbles: true}));
