@@ -240,7 +240,7 @@ function inspectJobs(figure, layers, motion) {
     else if (!file) reason = "No changes. All inputs match the last run.";
     else if (result === "Cached") reason = "This job’s inputs are unchanged.";
     else {
-      const changed = parents.filter(tile => tile.matches(".queued, .executed"));
+      const changed = parents.filter(tile => tile.matches(".queued, .running, .executed"));
       reason = changed.length ? "Depends on " + changed.map(tile => "“" + jobs.get(tile).name + "”").join(" and ") + "."
         : "This job reads the changed file.";
     }
@@ -341,6 +341,7 @@ function showBenchmark() {
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
   const actions = [...controls.querySelectorAll("button")];
   const layers = Array.from({length: 6}, () => []);
+  const output = figure.querySelector("output");
   const ran = figure.querySelector(".ran");
   const cached = figure.querySelector(".cached");
   const status = figure.querySelector(".median");
@@ -401,7 +402,8 @@ function showBenchmark() {
     const phase = button.value;
     const queue = batches(phase);
     figure.dataset.phase = phase;
-    figure.setAttribute("aria-busy", "true");
+    // Let the inspector announce selected jobs while the totals are changing.
+    output.setAttribute("aria-busy", "true");
     for (const action of actions) {
       action.disabled = action !== button;
       action.classList.remove("next");
@@ -442,7 +444,7 @@ function showBenchmark() {
       advance(queue.length);
       status.textContent = times[phase] + " median";
       button.onclick = () => runPhase(button);
-      figure.removeAttribute("aria-busy");
+      output.removeAttribute("aria-busy");
       button.removeAttribute("aria-label");
       button.classList.remove("active", "paused");
       button.setAttribute("aria-current", "step");

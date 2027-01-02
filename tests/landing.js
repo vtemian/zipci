@@ -39,6 +39,8 @@ try {
   if ($("#benchmark").dataset.phase !== "cold") throw Error("First run did not start in view");
   const tile = $(".wave > g > g");
   const tip = $(".job-tip");
+  const wave = $(".wave");
+  const arrow = key => wave.dispatchEvent(new KeyboardEvent("keydown", {key, bubbles: true}));
   const move = (target = tile) => target.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
   function checkTip(job, result, file, reason) {
     if (tip.hidden || tip.querySelector("strong").textContent !== job || tip.dataset.result !== result ||
@@ -99,10 +101,20 @@ try {
       }
       if (phase === "root" && (!$(".wave > g:nth-of-type(23) > g:first-child.running") ||
           $(".cached").textContent !== "219 cached")) throw Error("Shared file did not invalidate its dependents");
+      if (phase === "root") {
+        wave.dispatchEvent(new PointerEvent("pointerleave"));
+        wave.focus();
+        arrow("ArrowDown");
+        checkTip("Check views", "Queued", "views.py changed", "Depends on “Build views”.");
+        if (tip.ariaLive !== "polite" || tip.ariaAtomic !== "true" || tip.closest("[aria-busy=true]")) {
+          throw Error("Inspector announcements blocked during a run");
+        }
+        wave.blur();
+      }
       clock.finish();
       await new Promise(resolve => clock.addEventListener("finish", resolve, {once: true}));
     }
-    if ($(".wave .running, .wave .queued, #benchmark[aria-busy=true]")) throw Error("Run stayed busy");
+    if ($(".wave .running, .wave .queued, #benchmark [aria-busy=true]")) throw Error("Run stayed busy");
     checkPhase(ran, median);
     if (phase === "root") {
       move($(".wave > g:nth-of-type(23) > g:first-child"));
@@ -125,7 +137,6 @@ try {
       throw Error("Wrong next run after " + phase);
     }
   }
-  const wave = $(".wave");
   wave.dispatchEvent(new PointerEvent("pointerleave"));
   const tap = () => tile.firstChild.dispatchEvent(new PointerEvent("pointerup", {pointerType: "touch", bubbles: true}));
   tap();
@@ -134,7 +145,6 @@ try {
   tap();
   if (!tip.hidden) throw Error("Second tap did not dismiss the inspector");
   wave.focus();
-  const arrow = key => wave.dispatchEvent(new KeyboardEvent("keydown", {key, bubbles: true}));
   arrow("ArrowDown");
   arrow("ArrowLeft");
   checkTip("Check urls", "Cached", "", "No changes");
