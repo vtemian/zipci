@@ -49,23 +49,20 @@ h1 span { display: inline-block; }
 .hero:has(+ .workload:not([hidden])) { padding-bottom: 0; }
 .workload { margin-block: 18px 62px; }
 .wave { display: block; width: 100%; height: auto; overflow: visible; stroke: #291b10; stroke-width: 1.2; }
-.wave :not(.executed) > use[href="#ran"] { pointer-events: none; }
-.wave use[href="#ran"] { opacity: 0; transform-box: fill-box; transform-origin: center bottom; transform: scaleY(.54); }
-.wave .executed use[href="#ran"] { opacity: 1; transform: none; }
+.wave > g { transform: translateY(var(--still)); }
+.wave .queued { --top: #ffcdac; }
+.wave use[href="#ran"] { opacity: 0; pointer-events: none; transform: translateY(36px); }
+.wave .executed use[href="#ran"] { opacity: 1; pointer-events: auto; transform: none; }
+.wave .running use[href="#ran"] { opacity: 1; transform: translateY(-30px); --cap: #fff; --tick: none; --dial: #191916; }
 .workload figcaption, .workload fieldset, .readout, .readout output { display: flex; align-items: center; }
 .workload figcaption { margin-top: 20px; gap: 12px; }
 @media (prefers-reduced-motion: no-preference) {
-  .wave > g {
-    animation: swell 16s cubic-bezier(.37, 0, .63, 1) calc(16s * var(--phase)) infinite paused;
-  }
-  .playing .wave > g { animation-play-state: running; }
-  .wave use[href="#ran"] {
-    transition: opacity .24s var(--delay), transform .48s cubic-bezier(.2, .75, .3, 1.18) var(--delay);
-  }
-  @keyframes swell { 0%, 100% { transform: translateY(-42px); } 50% { transform: translateY(42px); } }
-}
-@media (prefers-reduced-motion: reduce) {
-  .wave > g { transform: translateY(var(--still)); }
+  .wave > g { animation: swell 4s ease-in-out; }
+  .workload[data-phase] .wave > g { animation: none; }
+  .wave use[href="#ran"] { transition: transform .18s ease-out, opacity .15s; }
+  .wave .running use[href="#ran"] { transition: none; }
+  [data-phase="repeat"] .wave use[href="#ran"] { transition-delay: var(--sweep); }
+  @keyframes swell { from { transform: translateY(var(--start)); } }
 }
 .workload fieldset { padding: 0; border: 0; min-width: 0; gap: 5px; }
 .workload button { display: flex; align-items: center; justify-content: center; gap: 8px; border-radius: 8px;
@@ -78,6 +75,9 @@ h1 span { display: inline-block; }
 .workload button[aria-current]::before { clip-path: polygon(0 52%, 15% 40%, 39% 63%, 88% 15%, 100% 28%, 39% 87%); }
 .workload button.next { color: white; background: var(--ink); }
 .workload .next:hover:enabled { background: #383832; }
+.workload button.active:enabled {
+  background: linear-gradient(var(--orange), var(--orange)) left bottom no-repeat #ebeae4; }
+.workload .active:not(.paused)::before { clip-path: polygon(0 0, 35% 0, 35% 100%, 0 100%, 0 0, 65% 0, 100% 0, 100% 100%, 65% 100%, 65% 0); }
 .readout { gap: 22px; margin-left: auto; font-size: 14px; }
 .readout a { color: var(--text); font-weight: 450; }
 .readout output { font: 13px/1.5 var(--mono); gap: 18px; }

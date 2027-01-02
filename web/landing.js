@@ -210,31 +210,33 @@ function showBenchmark() {
   const controls = figure.querySelector("fieldset");
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
   const actions = [...controls.querySelectorAll("button")];
-  const cells = [];
+  const layers = Array.from({length: 6}, () => []);
+  const ran = figure.querySelector(".ran");
+  const cached = figure.querySelector(".cached");
+  const status = figure.querySelector(".median");
 
-  // Move whole columns together. A delayed half-cosine carries the crest across
-  // the graph while the smaller, stationary ridges keep each layer distinct.
+  // A short swell on arrival leaves the graph still while jobs are running.
   for (let column = 0; column < 40; column++) {
     const strip = document.createElementNS(wave.namespaceURI, "g");
     const angle = (column - 4.2) * 0.218;
-    strip.style.setProperty("--phase", angle / (2 * Math.PI) - 2);
+    strip.style.setProperty("--start", 42 * Math.sin(angle) + "px");
     strip.style.setProperty("--still", -42 * Math.cos(angle) + "px");
     wave.append(strip);
-    for (let layer = 0; layer < 6; layer++) {
+    for (let layer = 0; layer < layers.length; layer++) {
       const tile = document.createElementNS(wave.namespaceURI, "g");
       const ridge = 12 * Math.cos((column + 0.72 * layer - 6) * 0.218);
       const ripple = 13 * Math.sin(column * 0.54 + layer * 0.6);
       const x = 154 + column * 28 - 22 * layer;
       const y = Math.round(101 + layer * 21 - ridge + ripple);
       tile.setAttribute("transform", `translate(${x} ${y})`);
-      tile.style.setProperty("--delay", (layer * 72 + Math.abs(22 - column) * 18) + "ms");
+      tile.style.setProperty("--sweep", (column * 10 + layer * 24) + "ms");
       for (const shape of ["#cached", "#ran"]) {
         const face = document.createElementNS(wave.namespaceURI, "use");
         face.setAttribute("href", shape);
         tile.append(face);
       }
       strip.append(tile);
-      cells.push({tile, layer, column});
+      layers[layer].push(tile);
     }
   }
 
@@ -251,38 +253,112 @@ function showBenchmark() {
     }
   };
 
-  // Median wall times for the 901136d build, five trials on one worker (docs/lab.md).
-  const times = {cold: "1.998 s", root: "279 ms", leaf: "73.9 ms", repeat: "39 ms"};
-  function runPhase(button) {
-    const phase = button.value;
-    figure.dataset.phase = phase;
-    let ran = 0;
-    for (const {tile, layer, column} of cells) {
-      const runs = phase === "cold" ||
-        (phase === "root" && column >= 22 - layer && column <= 22) ||
-        (phase === "leaf" && layer === 5 && column === 22);
-      if (runs) ran++;
-      tile.classList.toggle("executed", runs);
+  // The measured graph uses four slots. Spread the cold run across four
+  // fronts and finish each layer before starting jobs that depend on it.
+  function batches(phase) {
+    const queue = [];
+    for (const [layer, tiles] of layers.entries()) {
+      if (phase === "cold") {
+        for (let i = 0; i < 10; i++) queue.push([tiles[i], tiles[i + 10], tiles[i + 20], tiles[i + 30]]);
+      } else if (phase === "root") {
+        // views.py illustrates one shared input. Its fan-out grows by one per layer.
+        const affected = tiles.slice(22 - layer, 23);
+        while (affected.length) queue.push(affected.splice(0, 4));
+      } else if (phase === "leaf" && layer === layers.length - 1) {
+        queue.push([tiles[22]]);
+      }
     }
-    figure.querySelector(".ran").textContent = ran + " ran";
-    figure.querySelector(".cached").textContent = (cells.length - ran) + " cached";
-    figure.querySelector(".median").textContent = times[phase] + " median";
+    return queue;
+  }
 
-    // After the first run, all edits are available. Highlight the next example.
-    const next = (actions.indexOf(button) + 1) % actions.length;
+  // Show measured medians (901136d, docs/lab.md) only after the illustrative replay.
+  const times = {cold: "1.998 s", root: "279 ms", leaf: "73.9 ms", repeat: "39 ms"};
+  const durations = {cold: 4500, root: 2600, leaf: 1000, repeat: 750};
+
+  function runPhase(button) {
+    let clock, frame;
+    const phase = button.value;
+    const queue = batches(phase);
+    figure.dataset.phase = phase;
+    figure.setAttribute("aria-busy", "true");
     for (const action of actions) {
-      action.disabled = false;
-      action.classList.toggle("next", action === actions[next]);
-      if (action === button) action.setAttribute("aria-current", "step");
-      else action.removeAttribute("aria-current");
+      action.disabled = action !== button;
+      action.classList.remove("next");
+      action.removeAttribute("aria-current");
     }
+    for (const tiles of layers) {
+      for (const tile of tiles) tile.classList.remove("executed");
+    }
+    const jobs = queue.flat();
+    for (const tile of jobs) tile.classList.add("queued");
+    cached.textContent = (240 - jobs.length) + " cached";
+    let step = 0;
+    let done = 0;
+
+    function advance(target) {
+      while (step < target) {
+        for (const tile of queue[step]) {
+          tile.classList.remove("queued", "running");
+          tile.classList.add("executed");
+          done++;
+        }
+        step++;
+      }
+      ran.textContent = done + " ran";
+      if (step < queue.length) {
+        for (const tile of queue[step]) tile.classList.add("running");
+        status.textContent = queue[step].length + " running";
+      } else if (!queue.length) {
+        status.textContent = "Checking cache";
+      }
+    }
+
+    function finish() {
+      cancelAnimationFrame(frame);
+      clock?.cancel();
+      motion.onchange = null;
+      advance(queue.length);
+      status.textContent = times[phase] + " median";
+      button.onclick = () => runPhase(button);
+      figure.removeAttribute("aria-busy");
+      button.removeAttribute("aria-label");
+      button.classList.remove("active", "paused");
+      button.setAttribute("aria-current", "step");
+      for (const action of actions) action.disabled = false;
+      actions[(actions.indexOf(button) + 1) % actions.length].classList.add("next");
+    }
+    if (!motion.matches) return finish();
+
+    const duration = durations[phase];
+    button.classList.add("active");
+    clock = button.animate({backgroundSize: ["0% 3px", "100% 3px"]}, {duration, fill: "forwards"});
+    function tick() {
+      if (clock.playState === "finished") return;
+      const target = Math.floor(clock.currentTime / duration * queue.length);
+      if (step !== target) advance(target);
+      frame = requestAnimationFrame(tick);
+    }
+    clock.onfinish = finish;
+    motion.onchange = () => { if (!motion.matches) clock.finish(); };
+    button.setAttribute("aria-label", "Pause " + button.textContent);
+    button.onclick = () => {
+      if (clock.playState === "finished") return;
+      const pause = clock.playState !== "paused";
+      if (pause) {
+        clock.pause();
+        cancelAnimationFrame(frame);
+      } else {
+        clock.play();
+        tick();
+      }
+      button.classList.toggle("paused", pause);
+      button.setAttribute("aria-label", (pause ? "Resume " : "Pause ") + button.textContent);
+    };
+    advance(0);
+    tick();
   }
 
   for (const button of actions) button.onclick = () => runPhase(button);
-  new IntersectionObserver(([entry]) => {
-    figure.classList.toggle("playing", entry.isIntersecting);
-  }).observe(figure);
-
   figure.hidden = false;
 }
 

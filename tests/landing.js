@@ -39,7 +39,8 @@ try {
   const tile = $(".wave > g > g");
   const move = () => tile.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
   move();
-  if (matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+  const animate = matchMedia("(prefers-reduced-motion: no-preference)").matches;
+  if (animate) {
     const [lift] = tile.getAnimations();
     if (!lift) throw Error("Missing tile lift");
     lift.cancel();
@@ -55,7 +56,29 @@ try {
     ["cold", 240, "1.998 s", "root"], ["root", 21, "279 ms", "leaf"],
     ["leaf", 1, "73.9 ms", "repeat"], ["repeat", 0, "39 ms", "cold"],
   ]) {
-    action(phase).click();
+    const button = action(phase);
+    button.click();
+    if (animate) {
+      const [clock] = button.getAnimations();
+      const count = selector => document.querySelectorAll(".wave " + selector).length;
+      if (!clock || !action(next).disabled || count(".queued") !== ran ||
+          count(".running") !== (phase === "cold" ? 4 : Math.min(ran, 1))) {
+        throw Error("Unexpected initial batch for " + phase);
+      }
+      if (phase === "cold") {
+        button.click();
+        if (clock.playState !== "paused") throw Error("Cannot pause a run");
+        button.click();
+        clock.currentTime = clock.effect.getTiming().duration / 2;
+        await new Promise(requestAnimationFrame);
+        if (count(".executed") < 120 || count(".running") !== 4) throw Error("Missing parallel jobs");
+      }
+      if (phase === "root" && (!$(".wave > g:nth-of-type(23) > g:first-child.running") ||
+          $(".cached").textContent !== "219 cached")) throw Error("Shared file did not invalidate its dependents");
+      clock.finish();
+      await new Promise(resolve => clock.addEventListener("finish", resolve, {once: true}));
+    }
+    if ($(".wave .running, .wave .queued, #benchmark[aria-busy=true]")) throw Error("Run stayed busy");
     checkPhase(ran, median);
     if (!action(next).classList.contains("next") || action(phase).ariaCurrent !== "step") {
       throw Error("Wrong next run after " + phase);
