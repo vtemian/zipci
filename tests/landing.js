@@ -28,15 +28,19 @@ try {
     if (!$(".wave").getBoundingClientRect().width) throw Error("Missing job diagram");
     if (jobs.length !== 240 || document.querySelectorAll(".wave .executed").length !== ran ||
         $(".readout output").textContent !== ran + " ran " + (240 - ran) + " cached " + median + " median") {
-      throw Error("Benchmark differs from the graph workload in docs/lab.md");
+      throw Error("Unexpected graph result for " + ran + " jobs: " + $(".readout output").textContent);
     }
   }
-  checkPhase(21, "279 ms");
-  const playback = $(".playback");
+  const action = phase => $('#benchmark button[value="' + phase + '"]');
+  action("root").click();
+  if (!action("root").disabled || $(".executed") || !action("cold").classList.contains("next")) {
+    throw Error("The demo must start with an empty cache");
+  }
   const tile = $(".wave > g > g");
   const move = () => tile.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
   move();
-  if (matchMedia("(prefers-reduced-motion: no-preference)").matches) {
+  const animate = matchMedia("(prefers-reduced-motion: no-preference)").matches;
+  if (animate) {
     const [lift] = tile.getAnimations();
     if (!lift) throw Error("Missing tile lift");
     lift.cancel();
@@ -45,32 +49,41 @@ try {
     $(".wave").dispatchEvent(new PointerEvent("pointerleave"));
     move();
     if (!tile.getAnimations().length) throw Error("Returning to the tile did not lift it");
-    if (playback.hidden || $(".readout output").getAttribute("aria-live") !== "off") throw Error("Missing playback controls");
-    // Let the viewport observer start playback, then skip to the next tick.
-    const deadline = performance.now() + 1500;
-    while (!$("#benchmark").classList.contains("playing") && performance.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    const [clock] = $(".progress").getAnimations();
-    clock.currentTime = clock.effect.getTiming().duration - 50;
-    while (!$('input[value="leaf"]').checked && performance.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    checkPhase(1, "73.9 ms");
-    playback.click();
-    if (playback.ariaLabel !== "Play benchmark" || $("#benchmark").classList.contains("playing")) throw Error("Pause failed");
-    playback.click();
-    if (playback.ariaLabel !== "Pause benchmark") throw Error("Resume failed");
-    $('input[value="leaf"]').click();
-    if (playback.ariaLabel !== "Play benchmark") throw Error("Reselecting a run did not stop playback");
-  } else if (tile.getAnimations().length || !playback.hidden || $("#benchmark").classList.contains("playing")) {
-    throw Error("Unexpected playback with reduced motion");
+  } else if (tile.getAnimations().length) {
+    throw Error("Unexpected tile lift with reduced motion");
   }
-  for (const [phase, ran, median] of [
-    ["cold", 240, "1.998 s"], ["leaf", 1, "73.9 ms"], ["repeat", 0, "39 ms"], ["root", 21, "279 ms"],
+  for (const [phase, ran, median, next] of [
+    ["cold", 240, "1.998 s", "root"], ["root", 21, "279 ms", "leaf"],
+    ["leaf", 1, "73.9 ms", "repeat"], ["repeat", 0, "39 ms", "cold"],
   ]) {
-    $('input[name="phase"][value="' + phase + '"]').click();
+    const button = action(phase);
+    button.click();
+    if (animate) {
+      const [clock] = button.getAnimations();
+      const count = selector => document.querySelectorAll(".wave " + selector).length;
+      if (!clock || !action(next).disabled || count(".queued") !== ran ||
+          count(".running") !== (phase === "cold" ? 4 : Math.min(ran, 1))) {
+        throw Error("Unexpected initial batch for " + phase);
+      }
+      if (phase === "cold") {
+        button.click();
+        if (clock.playState !== "paused") throw Error("Cannot pause a run");
+        button.click();
+        clock.currentTime = clock.effect.getTiming().duration / 2;
+        await new Promise(requestAnimationFrame);
+        if (count(".executed") < 120 || count(".running") !== 4) throw Error("Missing parallel jobs");
+      }
+      if (phase === "root" && (!$(".wave > g:nth-of-type(23) > g:first-child.running") ||
+          $(".cached").textContent !== "219 cached")) throw Error("Shared file did not invalidate its dependents");
+      clock.finish();
+      await new Promise(resolve => clock.addEventListener("finish", resolve, {once: true}));
+    }
+    if ($(".wave .running, .wave .queued, #benchmark[aria-busy=true]")) throw Error("Run stayed busy");
     checkPhase(ran, median);
+    if (Boolean($(".changed-file").offsetWidth) !== (phase === "root")) throw Error("Wrong shared-file marker");
+    if (!action(next).classList.contains("next") || action(phase).ariaCurrent !== "step") {
+      throw Error("Wrong next run after " + phase);
+    }
   }
   await build(".run", "Passed Passed Passed Passed");
   checkPreview("Orbit");
@@ -112,7 +125,7 @@ try {
   checkPreview("<img src=x> & Orbit");
   if (frame.contentDocument.querySelector("img")) throw Error("Source became markup");
   $(".reset").click();
-  checkPhase(21, "279 ms");
+  checkPhase(0, "39 ms");
   checkCleared();
   if ($("[data-state]")) throw Error("Reset did not clear the build");
   for (const step of ["worker", "connect", "local"]) {
