@@ -58,17 +58,12 @@
         <p></p>
       </div>
       <figcaption>
-        <fieldset>
-          <legend class="hidden">Run the 240-job demo</legend>
-          <button value="cold" class="next">First run</button>
-          <button value="root" disabled>Change views.py</button>
-          <button value="leaf" disabled>Edit one test</button>
-          <button value="repeat" disabled>Run again</button>
-        </fieldset>
-        <div class="readout">
-          <output aria-atomic="true"><span class="ran">240 jobs</span> <span class="cached">4 in parallel</span> <span class="median"></span></output>
-          <a href="https://github.com/vtemian/zipci/blob/main/docs/lab.md#measured-on-2026-12-24">240-job benchmark ↗</a>
-        </div>
+        <ol class="steps" role="list" aria-label="Pipeline demo">
+          <li><button value="cold" aria-current="step"><span aria-hidden="true"></span>First run</button></li>
+          <li><button value="root" disabled><span aria-hidden="true"></span>Change views.py</button></li>
+          <li><button value="leaf" disabled><span aria-hidden="true"></span>Edit one test</button></li>
+          <li><button value="repeat" disabled><span aria-hidden="true"></span>Run again</button></li>
+        </ol>
       </figcaption>
     </figure>
     <section class="frame split playground" id="demo" hidden>
