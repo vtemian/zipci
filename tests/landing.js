@@ -40,6 +40,15 @@ try {
     }
   }
   const action = phase => $('#benchmark button[value="' + phase + '"]');
+  const demo = $("#demo");
+  const launch = $('[aria-controls="demo"]');
+  if (!launch.offsetWidth || demo.open || demo.offsetWidth) throw Error("Build demo should start closed");
+  async function closeDemo() {
+    const closed = new Promise(resolve => demo.addEventListener("close", resolve, {once: true}));
+    $(".dismiss").click();
+    await closed;
+    if (demo.open || demo.offsetWidth) throw Error("Build demo stayed open");
+  }
   const deadline = performance.now() + 2500;
   while (!$("#benchmark").dataset.phase && performance.now() < deadline) {
     await new Promise(requestAnimationFrame);
@@ -83,6 +92,10 @@ try {
     if (automatic.playState !== "paused") throw Error("Inspection did not pause playback");
     leave();
     if (automatic.playState !== "running") throw Error("Leaving a job did not resume playback");
+    launch.click();
+    if (!demo.matches(":modal") || automatic.playState !== "paused") throw Error("Replay continued behind demo");
+    await closeDemo();
+    if (automatic.playState !== "running") throw Error("Closing the demo did not resume playback");
     move();
     await finish(automatic);
     const [lift] = tile.getAnimations();
@@ -226,14 +239,21 @@ try {
   checkPath(0, 0);
   if (!tip.hidden || wave.hasAttribute("aria-describedby")) throw Error("Escape left a stale inspector");
   wave.blur();
+  launch.focus();
+  launch.click();
+  if (!demo.matches(":modal") || !$(".graph").offsetWidth) throw Error("Cannot open the build demo");
   await build(".run", "Passed Passed Passed Passed");
   checkPreview("Orbit");
   $(".expand").click();
-  if (!$("dialog").open || $("dialog iframe").contentDocument.querySelector("h1")?.textContent !== "Orbit") {
+  if (!$("#demo dialog").open || $("#demo dialog iframe").contentDocument.querySelector("h1")?.textContent !== "Orbit") {
     throw Error("Expanded preview unavailable");
   }
-  $("dialog button").click();
-  if ($("dialog").open) throw Error("Preview stayed expanded");
+  $("#demo dialog button").click();
+  if ($("#demo dialog").open || !demo.open) throw Error("Closing preview should return to demo");
+  checkPreview("Orbit");
+  await closeDemo();
+  if (document.activeElement !== launch) throw Error("Focus did not return to the demo button");
+  launch.click();
   checkPreview("Orbit");
   $(".view").click();
   if (!$(".graph").offsetWidth || frame.offsetWidth) throw Error("Pipeline unavailable");
@@ -269,6 +289,7 @@ try {
   checkPhase("repeat", 0);
   checkCleared();
   if ($("[data-state]")) throw Error("Reset did not clear the build");
+  await closeDemo();
   for (const step of ["worker", "connect", "local"]) {
     $("#" + step).click();
     const visible = [...document.querySelectorAll(".terminal .snippet")].filter(node => getComputedStyle(node).visibility === "visible");

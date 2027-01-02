@@ -166,7 +166,7 @@ demo.onkeydown = event => {
   }
 };
 
-demo.hidden = false;
+demo.querySelector(".dismiss").onclick = () => demo.close();
 
 function bindCopy(button, field) {
   const status = button.querySelector("span");
@@ -405,7 +405,7 @@ function showBenchmark() {
   // Keep a deliberate pause independent of temporary holds. Both the run
   // and the gap between steps resume at the same instant they stopped.
   function syncPlayback() {
-    const hold = paused || inspecting || document.hidden || visibleRatio < 0.001;
+    const hold = paused || inspecting || demo.open || document.hidden || visibleRatio < 0.001;
     figure.classList.toggle("held", hold);
     if (!clock || clock.playState === "finished") return;
     if (hold) {
@@ -538,6 +538,20 @@ function showBenchmark() {
   for (const button of actions) button.onclick = () => runPhase(button);
   figure.hidden = false;
   observer.observe(wave);
+  return syncPlayback;
 }
 
-showBenchmark();
+const syncReplay = showBenchmark();
+const launch = document.querySelector('[aria-controls="demo"]');
+launch.hidden = false;
+launch.onclick = () => {
+  demo.showModal();
+  syncReplay();
+};
+demo.onclose = syncReplay;
+// Keep links to the old inline example working.
+function openLinkedDemo() {
+  if (location.hash === "#demo" && !demo.open) launch.click();
+}
+window.addEventListener("hashchange", openLinkedDemo);
+openLinkedDemo();
