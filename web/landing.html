@@ -50,23 +50,15 @@
         </defs>
       </svg>
       <figcaption>
-        <button class="playback" aria-label="Pause benchmark" hidden>
-          <svg aria-hidden="true" viewBox="0 0 32 32">
-            <circle cx="16" cy="16" r="14"/>
-            <circle class="progress" cx="16" cy="16" r="14" pathLength="100" transform="rotate(-90 16 16)"/>
-            <path class="pause" d="M13 11.5v9m6-9v9" stroke-width="3"/>
-            <path class="play" d="m13 10 9 6-9 6z" fill="currentColor" stroke="none"/>
-          </svg>
-        </button>
         <fieldset>
-          <legend class="hidden">Change in a 240-job benchmark</legend>
-          <label><input class="hidden" name="phase" type="radio" value="cold">First run</label>
-          <label><input class="hidden" name="phase" type="radio" value="root" checked>Shared file</label>
-          <label><input class="hidden" name="phase" type="radio" value="leaf">Single job</label>
-          <label><input class="hidden" name="phase" type="radio" value="repeat">No changes</label>
+          <legend class="hidden">Run the 240-job demo</legend>
+          <button value="cold" class="next">First run</button>
+          <button value="root" disabled>Change views.py</button>
+          <button value="leaf" disabled>Edit one test</button>
+          <button value="repeat" disabled>Run again</button>
         </fieldset>
         <div class="readout">
-          <output aria-atomic="true"><span class="ran"></span> <span class="cached"></span> <span class="median"></span></output>
+          <output aria-atomic="true"><span class="ran">240 jobs</span> <span class="cached">4 in parallel</span> <span class="median"></span></output>
           <a href="https://github.com/vtemian/zipci/blob/main/docs/lab.md#measured-on-2026-12-24">240-job benchmark ↗</a>
         </div>
       </figcaption>

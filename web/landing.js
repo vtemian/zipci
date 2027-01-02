@@ -209,11 +209,8 @@ function showBenchmark() {
   const wave = figure.querySelector(".wave");
   const controls = figure.querySelector("fieldset");
   const motion = matchMedia("(prefers-reduced-motion: no-preference)");
-  const playback = figure.querySelector(".playback");
-  const phases = [...controls.querySelectorAll("input")];
+  const actions = [...controls.querySelectorAll("button")];
   const cells = [];
-  let paused = false;
-  let visible = false;
 
   // Move whole columns together. A delayed half-cosine carries the crest across
   // the graph while the smaller, stationary ridges keep each layer distinct.
@@ -256,8 +253,9 @@ function showBenchmark() {
 
   // Median wall times for the 901136d build, five trials on one worker (docs/lab.md).
   const times = {cold: "1.998 s", root: "279 ms", leaf: "73.9 ms", repeat: "39 ms"};
-  function draw() {
-    const phase = controls.querySelector(":checked").value;
+  function runPhase(button) {
+    const phase = button.value;
+    figure.dataset.phase = phase;
     let ran = 0;
     for (const {tile, layer, column} of cells) {
       const runs = phase === "cold" ||
@@ -269,47 +267,22 @@ function showBenchmark() {
     figure.querySelector(".ran").textContent = ran + " ran";
     figure.querySelector(".cached").textContent = (cells.length - ran) + " cached";
     figure.querySelector(".median").textContent = times[phase] + " median";
+
+    // After the first run, all edits are available. Highlight the next example.
+    const next = (actions.indexOf(button) + 1) % actions.length;
+    for (const action of actions) {
+      action.disabled = false;
+      action.classList.toggle("next", action === actions[next]);
+      if (action === button) action.setAttribute("aria-current", "step");
+      else action.removeAttribute("aria-current");
+    }
   }
 
-  function syncPlayback() {
-    const auto = !paused && motion.matches;
-    figure.classList.toggle("playing", auto && visible && !document.hidden);
-    figure.querySelector("output").setAttribute("aria-live", auto ? "off" : "polite");
-    playback.hidden = !motion.matches;
-    playback.setAttribute("aria-label", paused ? "Play benchmark" : "Pause benchmark");
-  }
-
-  // The progress ring is the clock. Pausing it also freezes the time left in this phase.
-  playback.onanimationiteration = () => {
-    if (!figure.classList.contains("playing")) return;
-    const index = phases.findIndex(input => input.checked);
-    phases[(index + 1) % phases.length].checked = true;
-    draw();
-  };
-  playback.onclick = () => {
-    paused = !paused;
-    syncPlayback();
-  };
-  function pause() {
-    paused = true;
-    syncPlayback();
-  }
-  controls.addEventListener("focusin", pause);
-  controls.onclick = pause;
-  controls.onchange = () => {
-    pause();
-    for (const ring of playback.querySelector(".progress").getAnimations()) ring.currentTime = 0;
-    draw();
-  };
-  motion.onchange = syncPlayback;
-  document.addEventListener("visibilitychange", syncPlayback);
+  for (const button of actions) button.onclick = () => runPhase(button);
   new IntersectionObserver(([entry]) => {
-    visible = entry.isIntersecting;
-    syncPlayback();
+    figure.classList.toggle("playing", entry.isIntersecting);
   }).observe(figure);
 
-  syncPlayback();
-  draw();
   figure.hidden = false;
 }
 

@@ -28,11 +28,14 @@ try {
     if (!$(".wave").getBoundingClientRect().width) throw Error("Missing job diagram");
     if (jobs.length !== 240 || document.querySelectorAll(".wave .executed").length !== ran ||
         $(".readout output").textContent !== ran + " ran " + (240 - ran) + " cached " + median + " median") {
-      throw Error("Benchmark differs from the graph workload in docs/lab.md");
+      throw Error("Unexpected graph result for " + ran + " jobs: " + $(".readout output").textContent);
     }
   }
-  checkPhase(21, "279 ms");
-  const playback = $(".playback");
+  const action = phase => $('#benchmark button[value="' + phase + '"]');
+  action("root").click();
+  if (!action("root").disabled || $(".executed") || !action("cold").classList.contains("next")) {
+    throw Error("The demo must start with an empty cache");
+  }
   const tile = $(".wave > g > g");
   const move = () => tile.firstChild.dispatchEvent(new PointerEvent("pointermove", {bubbles: true}));
   move();
@@ -45,32 +48,18 @@ try {
     $(".wave").dispatchEvent(new PointerEvent("pointerleave"));
     move();
     if (!tile.getAnimations().length) throw Error("Returning to the tile did not lift it");
-    if (playback.hidden || $(".readout output").getAttribute("aria-live") !== "off") throw Error("Missing playback controls");
-    // Let the viewport observer start playback, then skip to the next tick.
-    const deadline = performance.now() + 1500;
-    while (!$("#benchmark").classList.contains("playing") && performance.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    const [clock] = $(".progress").getAnimations();
-    clock.currentTime = clock.effect.getTiming().duration - 50;
-    while (!$('input[value="leaf"]').checked && performance.now() < deadline) {
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-    checkPhase(1, "73.9 ms");
-    playback.click();
-    if (playback.ariaLabel !== "Play benchmark" || $("#benchmark").classList.contains("playing")) throw Error("Pause failed");
-    playback.click();
-    if (playback.ariaLabel !== "Pause benchmark") throw Error("Resume failed");
-    $('input[value="leaf"]').click();
-    if (playback.ariaLabel !== "Play benchmark") throw Error("Reselecting a run did not stop playback");
-  } else if (tile.getAnimations().length || !playback.hidden || $("#benchmark").classList.contains("playing")) {
-    throw Error("Unexpected playback with reduced motion");
+  } else if (tile.getAnimations().length) {
+    throw Error("Unexpected tile lift with reduced motion");
   }
-  for (const [phase, ran, median] of [
-    ["cold", 240, "1.998 s"], ["leaf", 1, "73.9 ms"], ["repeat", 0, "39 ms"], ["root", 21, "279 ms"],
+  for (const [phase, ran, median, next] of [
+    ["cold", 240, "1.998 s", "root"], ["root", 21, "279 ms", "leaf"],
+    ["leaf", 1, "73.9 ms", "repeat"], ["repeat", 0, "39 ms", "cold"],
   ]) {
-    $('input[name="phase"][value="' + phase + '"]').click();
+    action(phase).click();
     checkPhase(ran, median);
+    if (!action(next).classList.contains("next") || action(phase).ariaCurrent !== "step") {
+      throw Error("Wrong next run after " + phase);
+    }
   }
   await build(".run", "Passed Passed Passed Passed");
   checkPreview("Orbit");
@@ -112,7 +101,7 @@ try {
   checkPreview("<img src=x> & Orbit");
   if (frame.contentDocument.querySelector("img")) throw Error("Source became markup");
   $(".reset").click();
-  checkPhase(21, "279 ms");
+  checkPhase(0, "39 ms");
   checkCleared();
   if ($("[data-state]")) throw Error("Reset did not clear the build");
   for (const step of ["worker", "connect", "local"]) {
